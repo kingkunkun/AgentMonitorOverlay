@@ -85,9 +85,9 @@ export interface Topic {
  * (远程, step 2, 2026-10-29): this computer's copy of a session that runs on a paired device; what is sent to it goes
  * there through the team server (features/remote/).
  */
-export type SessionRuntime = "codex" | "claude" | "dsh" | "remote";
+export type SessionRuntime = "codex" | "claude" | "dsh" | "gemini" | "remote";
 /** How the runtime is named next to a profile ("Codex · DeepSeek", "DSH · DeepSeek"). */
-export const RUNTIME_LABELS: Record<SessionRuntime, string> = { codex: "Codex", claude: "Claude", dsh: "DSH", remote: "远程" };
+export const RUNTIME_LABELS: Record<SessionRuntime, string> = { codex: "Codex", claude: "Claude", dsh: "DSH", gemini: "Gemini CLI", remote: "远程" };
 export type SessionKind = "main" | "fork" | "sub";
 
 /**
@@ -141,7 +141,7 @@ export interface SessionOptions {
   model?: string;
   effort?: string;
   permission?: string;
-  /** Explicit Codex collaboration mode; applied through turn/start on the next turn. */
+  /** Explicit Codex collaboration mode or Antigravity Planning workflow; applies on the next turn. */
   plan?: boolean;
   /**
    * Codex: run at the model's fast speed tier (stage 13, 「Fast」; `ModelOption.fast`). Absent = never chosen (the

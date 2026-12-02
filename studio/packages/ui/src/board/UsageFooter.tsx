@@ -15,7 +15,7 @@ import { useDeviceTokenVisible } from "../lib/deviceTokenVisible.js";
 // Bottom of the left column: whether the Host runs and how much of the Claude subscription is used. One line folded
 // (the highest use of the account in use); click for every window with what is left and when it resets.
 
-// 只显示 Claude (2026-11-23, the user): GPT 订阅和渠道余额（DeepSeek 等）不再出现在左下角，额度页仍能看全部。
+// 左下角显示 Claude 和 Gemini；GPT 订阅及其他渠道在额度页查看。
 // 本机总 Token 的数值默认是 ***，设置 → 界面 里打开后才显示。
 
 // Claude 多账号 (2026-11-03, the user): the Claude subscription shows one entry per account, each with 切换 (refused
@@ -83,7 +83,10 @@ export function UsageFooter({ link, live, sessions = [] }: { link: HostLink; liv
     const p = profiles?.find((x) => x.id === id);
     return p ? p.runtime === "claude" : id.startsWith("claude");
   };
-  const shown = usage.filter((u) => isClaude(u.profileId) && quotaOf(settings, u.profileId).footer).map((u) => ({ ...u, windows: shownWindows(settings, u) }));
+  const shown = usage.filter((u) => (isClaude(u.profileId) || u.profileId === "gemini-antigravity") && quotaOf(settings, u.profileId).footer).map((u) => ({ ...u, windows: shownWindows(settings, u) }));
+  const geminiIds = new Set(profiles?.filter((p) => p.runtime === "gemini").map((p) => p.id));
+  const geminiDays = device.stats?.days.filter((d) => d.source === "studio" && geminiIds.has(d.profileId)) ?? [];
+  const geminiTokens = geminiDays.reduce((sum, d) => sum + d.input + d.cached + d.output + d.unclassified, 0);
   const accounts = shown.filter((u) => u.account);
   const [switching, setSwitching] = useState<string | null>(null);
   const [switchError, setSwitchError] = useState<string | null>(null);
@@ -96,7 +99,7 @@ export function UsageFooter({ link, live, sessions = [] }: { link: HostLink; liv
       call(link, "GET /api/usage", {}, undefined, refresh ? { refresh: "1" } : {})
         .then((list) => {
           // A plain read without numbers keeps the numbers known from before.
-          setUsage((cur) => list.map((u) => (u.windows.length || refresh ? u : { ...(cur.find((c) => keyOf(c) === keyOf(u)) ?? u), ...(u.account ? { account: u.account } : {}) })));
+          setUsage((cur) => list.map((u) => (u.windows.length || refresh || u.profileId === "gemini-antigravity" ? u : { ...(cur.find((c) => keyOf(c) === keyOf(u)) ?? u), ...(u.account ? { account: u.account } : {}) })));
           if (refresh) writeStoredJson(STORED_KEY, list);
         })
         .catch(() => undefined)
@@ -164,7 +167,11 @@ export function UsageFooter({ link, live, sessions = [] }: { link: HostLink; liv
                 }
               />
             ) : (
-              <UsageAccount key={keyOf(u)} usage={u} now={now} />
+              <UsageAccount key={keyOf(u)} usage={u} now={now}>
+                {u.profileId === "gemini-antigravity" && <div className="usage-win-line" data-testid="gemini-token-usage" title="WorkStudio 内已记录的 Token，不代表 Google 账号额度。">
+                  <span>WorkStudio Token</span><b className="usage-left">{geminiDays.length ? (tokenOn ? fmtTokens(geminiTokens) : "***") : device.error ?? (device.stats ? "暂无记录" : "读取中…")}</b>
+                </div>}
+              </UsageAccount>
             ),
           )}
           {accounts.length > 1 && busy && <span className="usage-note">有 Claude 会话正在进行，结束（或停止）后才能切换。</span>}
@@ -178,7 +185,7 @@ export function UsageFooter({ link, live, sessions = [] }: { link: HostLink; liv
           </button>
         </div>
       )}
-      <button type="button" className="usage-toggle" aria-expanded={open} onClick={toggle} title={open ? "收起 Claude 额度" : "展开 Claude 额度"}>
+      <button type="button" className="usage-toggle" aria-expanded={open} onClick={toggle} title={open ? "收起额度与用量" : "展开额度与用量"}>
         <span className={live ? "dot live" : "dot"} aria-hidden="true" />
         <span data-testid="host-status">{live ? "Host 运行中" : "Host 重新连接中…"}</span>
         <span className="usage-peaks">
@@ -252,7 +259,7 @@ function AccountCard({ usage: u, now, action }: { usage: AccountUsage; now: Date
 }
 
 /** One subscription account in the open list: its windows (what is left, when it resets); `action`: 切换. Also the 远程 line's (RemoteBanner). */
-export function UsageAccount({ usage: u, now, action }: { usage: AccountUsage; now: Date; action?: ReactNode }) {
+export function UsageAccount({ usage: u, now, action, children }: { usage: AccountUsage; now: Date; action?: ReactNode; children?: ReactNode }) {
   const other = !!u.account && !u.account.current;
   return (
     <div className={other ? "usage-acct other" : "usage-acct"} data-testid="usage-account" data-account={u.account?.id} data-current={u.account ? (u.account.current ? "1" : "0") : undefined}>
@@ -291,6 +298,7 @@ export function UsageAccount({ usage: u, now, action }: { usage: AccountUsage; n
           );
         })}
         {u.note && <span className="usage-note">{u.note}</span>}
+        {children}
       </div>
     </div>
   );

@@ -15,6 +15,9 @@ export interface AcpSpawn {
   env: NodeJS.ProcessEnv;
   /** Where the process's stderr goes (appended). */
   logFile?: string;
+  /** Name used in transport errors. An alternate agent may omit stderr from those errors. */
+  label?: string;
+  exposeStderr?: boolean;
 }
 
 export class AcpError extends Error {
@@ -41,6 +44,7 @@ export interface AcpEvents {
 }
 
 export class AcpConnection extends EventEmitter<AcpEvents> {
+  private readonly label: string;
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly pending = new Map<number, Pending>();
   private readonly log: WriteStream | null;
@@ -56,6 +60,7 @@ export class AcpConnection extends EventEmitter<AcpEvents> {
     private readonly onRequest: (method: string, params: unknown) => Promise<unknown>,
   ) {
     super();
+    this.label = spec.label ?? "DSH";
     this.child = spawn(spec.command, [...spec.args], { cwd: spec.cwd, env: spec.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     lowerAgentPriority(this.child.pid);
     if (spec.logFile) {
@@ -76,8 +81,8 @@ export class AcpConnection extends EventEmitter<AcpEvents> {
       const done = (code: number | null) => {
         if (this.exitCode !== undefined) return;
         this.exitCode = code;
-        const last = this.stderrTail.trim().split(/\r?\n/).slice(-8).join(" | ").slice(-800);
-        const err = new AcpError(`DSH 进程已退出（${code ?? "被终止"}）${last ? `：${last}` : ""}`, -32000);
+        const last = spec.exposeStderr === false ? "" : this.stderrTail.trim().split(/\r?\n/).slice(-8).join(" | ").slice(-800);
+        const err = new AcpError(`${this.label} 进程已退出（${code ?? "被终止"}）${last ? `：${last}` : ""}`, -32000);
         for (const p of this.pending.values()) {
           if (p.timer) clearTimeout(p.timer);
           p.reject(err);
@@ -104,12 +109,12 @@ export class AcpConnection extends EventEmitter<AcpEvents> {
 
   /** A request; `timeoutMs` 0 waits as long as it takes (a prompt runs until its turn ends). */
   request<T = unknown>(method: string, params: unknown, timeoutMs = 120_000): Promise<T> {
-    if (!this.alive) return Promise.reject(new AcpError("DSH 进程已退出", -32000));
+    if (!this.alive) return Promise.reject(new AcpError(`${this.label} 进程已退出`, -32000));
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       const timer = timeoutMs > 0 ? setTimeout(() => {
         this.pending.delete(id);
-        reject(new AcpError(`DSH 没有回应 ${method}（${Math.round(timeoutMs / 1000)} 秒）`, -32001));
+        reject(new AcpError(`${this.label} 没有回应 ${method}（${Math.round(timeoutMs / 1000)} 秒）`, -32001));
       }, timeoutMs) : null;
       this.pending.set(id, { method, resolve: resolve as (v: unknown) => void, reject, timer });
       this.write({ jsonrpc: "2.0", id, method, params });

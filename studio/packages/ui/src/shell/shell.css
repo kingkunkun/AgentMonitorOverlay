@@ -27,10 +27,7 @@
   .zone-clock .hourglass .sand-stream { animation: none; opacity: 0.6; }
 }
 .brand { display: flex; align-items: center; gap: 10px; min-width: calc(var(--nav-w) - 32px); }
-/* The viewfinder mark (design/icon/viewfinder.svg). */
 .brand-mark { width: 34px; height: 34px; display: block; flex: none; }
-/* 「AMO 娘」 (2026-10-29 evening, the user: bigger): she is wide, so drawn larger and let into the bar's padding. */
-.brand-mark.mascot { width: 48px; height: 48px; margin: -7px -3px -7px -7px; }
 .brand-name { font-family: var(--font-display); font-weight: 700; font-size: var(--fs-title); }
 .brand-sep { color: var(--text-dim); }
 .brand-scope { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }

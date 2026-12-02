@@ -1,14 +1,20 @@
 import { useState } from "react";
 import type { ModelProfile } from "@amo-studio/protocol";
 import type { HostLink } from "../host/client.js";
-import { useChoicesFor } from "../lib/choices.js";
+import { storedChoices, useChoicesFor } from "../lib/choices.js";
 import { commonPicks, normalPick, samePick, tileCount, type ModelPick } from "../lib/recents.js";
 import { pickable } from "../lib/profiles.js";
 import { Mark, ModelMenu, ModelTile, pickLabel } from "../chat/pickers.js";
+import { useSettings } from "../settings/useSettings.js";
+import { visibleModelGroups } from "../chat/model-groups.js";
 
 /** The 常用 tiles: recent picks first; the current pick always among them. */
-export function tilePicks(profiles: readonly ModelProfile[], current: ModelPick, count = tileCount()): ModelPick[] {
-  const picks = commonPicks(pickable(profiles, current.profileId), count);
+export function tilePicks(profiles: readonly ModelProfile[], current: ModelPick, hidden?: Readonly<Record<string, readonly string[]>>, count = tileCount()): ModelPick[] {
+  const picks = commonPicks(pickable(profiles, current.profileId), hidden ? Number.MAX_SAFE_INTEGER : count).filter((t) => {
+    const off = hidden?.[t.profileId];
+    const model = t.model ?? (off?.length ? storedChoices(t.profileId)?.models.find((m) => m.isDefault)?.id : undefined);
+    return !model || !off?.includes(model) || samePick(t, normalPick(current));
+  }).slice(0, count);
   if (current.profileId && !picks.some((p) => samePick(p, normalPick(current)))) picks.splice(Math.max(picks.length - 1, 0), 1, current);
   return picks;
 }
@@ -33,7 +39,8 @@ export function ModelRow({
   small?: boolean;
   compact?: boolean;
 }) {
-  const tiles = tilePicks(profiles, pick);
+  const hidden = useSettings(link)?.hiddenModels;
+  const tiles = tilePicks(profiles, pick, hidden);
   const [menu, setMenu] = useState<{ x: number; y: number; profileId: string } | null>(null);
   // Model names for tiles that name a model, every model when the drawer is open, and the right-clicked account's.
   const choices = useChoicesFor(link, [
@@ -42,6 +49,8 @@ export function ModelRow({
     ...(menu ? [menu.profileId] : []),
   ]);
   const profile = (id: string) => profiles.find((p) => p.id === id);
+  const keep = { profileId: pick.profileId, model: pick.model ?? choices.get(pick.profileId)?.models.find((m) => m.isDefault)?.id };
+  const group = (id: string) => visibleModelGroups([{ profileId: id, label: profile(id)?.label ?? "", models: choices.get(id)?.models ?? [] }], hidden, keep).groups[0]!;
   return (
     <>
       <div className="model-row" role="group" aria-label="模型">
@@ -63,7 +72,7 @@ export function ModelRow({
         ))}
         {!compact && onToggleDrawer && (
           <button type="button" className="more-models" aria-expanded={drawer} onClick={onToggleDrawer} data-testid="all-models">
-            {drawer ? "收起" : "全部型号"}
+            {drawer ? "收起" : "更多型号"}
           </button>
         )}
       </div>
@@ -72,7 +81,7 @@ export function ModelRow({
           x={menu.x}
           y={menu.y}
           profile={profile(menu.profileId)}
-          models={choices.get(menu.profileId)?.models ?? (choices.has(menu.profileId) ? [] : null)}
+          models={choices.has(menu.profileId) ? group(menu.profileId).models : null}
           current={pick.profileId === menu.profileId ? pick.model : undefined}
           onPick={(m) => {
             onPick({ profileId: menu.profileId, model: m.isDefault ? null : m.id });
@@ -85,6 +94,7 @@ export function ModelRow({
         <div className="model-drawer" data-testid="model-drawer">
           {pickable(profiles, pick.profileId).map((p) => {
             const c = choices.get(p.id);
+            const g = group(p.id);
             return (
               <div className="drawer-row" key={p.id} role="group" aria-label={p.label}>
                 <span className="drawer-acct">
@@ -92,12 +102,14 @@ export function ModelRow({
                   {p.label}
                 </span>
                 {c === undefined && <span className="drawer-note">正在读取…</span>}
-                {c === null && (
+                {c === null && p.runtime !== "gemini" && (
                   <button type="button" className="chip small" aria-pressed={samePick(pick, { profileId: p.id, model: null })} onClick={() => onPick({ profileId: p.id, model: null })}>
                     默认
                   </button>
                 )}
-                {c?.models.map((m) => {
+                {c === null && p.runtime === "gemini" && <span className="drawer-note">请先在设置 → 模型 → Gemini 登录和检测</span>}
+                {g.hiddenCount && !g.models.length ? <span className="drawer-note">此渠道的型号已隐藏</span> : null}
+                {g.models.map((m) => {
                   const pressed = pick.profileId === p.id && (pick.model === m.id || (pick.model === null && !!m.isDefault));
                   return (
                     <button key={m.id} type="button" className="chip small" aria-pressed={pressed} title={m.description} onClick={() => onPick({ profileId: p.id, model: m.isDefault ? null : m.id })}>

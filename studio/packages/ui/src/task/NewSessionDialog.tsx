@@ -60,7 +60,7 @@ export function NewSessionDialog({ link, task, profiles, remote, busy, onClose, 
   function choose(next: ModelPick, keep?: Omit<SessionOptions, "model">) {
     setPick(next);
     const { mcp: _mcp, ...rest } = keep ?? {};
-    setOptions(rest);
+    setOptions({ ...(next.profileId === pick.profileId && options.plan !== undefined ? { plan: options.plan } : {}), ...rest });
   }
 
   const label = (id: string) => profiles.find((p) => p.id === id)?.label ?? id;
@@ -72,7 +72,7 @@ export function NewSessionDialog({ link, task, profiles, remote, busy, onClose, 
     const send = mcpToSend(mcp, mcpWant);
     const opts: SessionOptions = remote
       ? { ...(send ? { mcp: send } : {}) }
-      : { ...(pick.model ? { model: pick.model } : {}), ...(options.effort ? { effort: options.effort } : {}), ...(options.fast !== undefined && model?.fast ? { fast: options.fast } : {}), ...(options.permission ? { permission: options.permission } : {}), ...(send ? { mcp: send } : {}) };
+      : { ...(pick.model ? { model: pick.model } : {}), ...(options.effort ? { effort: options.effort } : {}), ...(options.fast !== undefined && model?.fast ? { fast: options.fast } : {}), ...(choices?.geminiPlanning && options.plan !== undefined ? { plan: options.plan } : {}), ...(options.permission ? { permission: options.permission } : {}), ...(send ? { mcp: send } : {}) };
     if (!remote) {
       rememberProfile(pick.profileId);
       rememberPick(pick);
@@ -153,6 +153,10 @@ export function NewSessionDialog({ link, task, profiles, remote, busy, onClose, 
             <>
               <ModelRow link={link} profiles={profiles} pick={pick} onPick={(next) => choose(next)} drawer={drawer} onToggleDrawer={() => setDrawer((v) => !v)} small />
               <div className="cbar">
+                {choices?.geminiPlanning && <div className="tray-row" role="group" aria-label="Gemini 工作流">
+                  <button type="button" className="chip small" aria-pressed={!options.plan} onClick={() => setOptions((o) => ({ ...o, plan: false }))}>Fast</button>
+                  <button type="button" className="chip small" aria-pressed={!!options.plan} onClick={() => setOptions((o) => ({ ...o, plan: true }))}>Planning</button>
+                </div>}
                 {model && model.efforts.length > 0 && <EffortBars efforts={model.efforts} value={options.effort ?? null} fallback={model.defaultEffort} onChange={(effort) => setOptions((o) => ({ ...o, effort }))} small />}
                 <FastToggle fast={model?.fast} value={options.fast} onChange={(fast) => setOptions((o) => ({ ...o, fast }))} small />
               </div>

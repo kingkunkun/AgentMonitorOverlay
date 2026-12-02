@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { TASK_COLUMNS, type RemoteState, type Session, type Task, type TaskColumn, type Topic, type Workspace } from "@amo-studio/protocol";
+import { useEffect, useState } from "react";
+import { inTurn, TASK_COLUMNS, type RemoteState, type Session, type Task, type TaskColumn, type Topic, type Workspace } from "@amo-studio/protocol";
 import { useTopicsVisible } from "../lib/topicsVisible.js";
 import type { HostLink } from "../host/client.js";
 import { copyStatus, grantsOf, useRemote, type CopyStatus } from "../remote/remote.js";
@@ -56,7 +56,7 @@ interface BoardProps {
   /** Checklist progress per task id (tasks made from a pack template). */
   checklist?: ReadonlyMap<string, { done: number; total: number }>;
   /** 归档已完成: 归档 at the right of the 完成 column's head archives its cards, the one on a topic group's head that group's (2026-10-28; a right-click menu before). */
-  onArchive?(tasks: readonly Task[]): void;
+  onArchive?(tasks: readonly Task[], idleOnly: boolean): Promise<readonly Task[]>;
   /** 远程 (step 2): where copies of remote tasks run and whether they can be reached; what this computer granted. */
   link?: HostLink;
 }
@@ -82,6 +82,10 @@ export function Board({ tasks, sessions, workspaces, topics, scope, onOpen, onMo
   const groupOn = useGroupByTopic();
   const [dragging, setDragging] = useState<Task | null>(null);
   const [over, setOver] = useState<TaskColumn | null>(null);
+  const [selecting, setSelecting] = useState(false);
+  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const [archiving, setArchiving] = useState(false);
+  const [archiveMessage, setArchiveMessage] = useState<{ text: string; error: boolean }>();
 
   // The board holds every folder's tasks (2026-11-23). Picking a project on the left, or opening a chat in one, used to
   // narrow it to that project, so a task run in another folder seemed gone; the folder bar on top narrows it now. A
@@ -105,9 +109,50 @@ export function Board({ tasks, sessions, workspaces, topics, scope, onOpen, onMo
     }),
   );
   const filterCount = (f: QuickFilter) => visible.filter((t) => matchesFilter(f, factsOf.get(t.id)!)).length;
-  const archive = (list: readonly Task[]) => {
-    if (list.length) onArchive?.(list);
-  };
+  const rows = mode === "timeline" ? visible.filter((t) => matchesFilter(filter, factsOf.get(t.id)!)) : visible;
+  const isSelectable = (task: Task) => !task.remote && !sessionsOf(task).some((s) => !s.archivedAt && inTurn(s.status));
+  const selectable = selecting ? rows.filter(isSelectable) : [];
+  const picked = selectable.filter((t) => selected.has(t.id));
+  const scopeKey = boardScope.kind === "topic" ? boardScope.id : "";
+  useEffect(() => setSelected(new Set()), [mode, folder, filter, scopeKey]);
+  function closeSelection() {
+    setSelecting(false);
+    setSelected(new Set());
+  }
+  async function archive(list: readonly Task[], idleOnly = false) {
+    if (!onArchive || !list.length || archiving) return;
+    setArchiving(true);
+    setArchiveMessage(undefined);
+    try {
+      const failed = await onArchive(list, idleOnly);
+      const done = list.length - failed.length;
+      setArchiveMessage(failed.length
+        ? { error: true, text: `已归档 ${done} 项，${failed.length} 项未能归档：${failed.slice(0, 3).map((t) => t.title || "未命名任务").join("、")}${failed.length > 3 ? "等" : ""}` }
+        : { error: false, text: `已归档 ${done} 项` });
+      if (!failed.length) closeSelection();
+      else if (idleOnly) setSelected(new Set(failed.map((t) => t.id)));
+    } catch {
+      setArchiveMessage({ error: true, text: "归档失败，请重试。" });
+    } finally {
+      setArchiving(false);
+    }
+  }
+  function checkbox(task: Task, testId: string) {
+    if (!selecting) return null;
+    const allowed = isSelectable(task);
+    const title = allowed ? `选择 ${task.title || "未命名任务"}` : task.remote ? "远程任务不能批量归档" : "等待此任务结束后再归档";
+    return <label className="board-checkbox" title={title}>
+      <input type="checkbox" aria-label={title} data-testid={testId} disabled={!allowed || archiving} checked={allowed && selected.has(task.id)} onChange={(e) => {
+        const checked = e.currentTarget.checked;
+        setSelected((old) => {
+          const next = new Set(old);
+          if (checked) next.add(task.id);
+          else next.delete(task.id);
+          return next;
+        });
+      }} />
+    </label>;
+  }
   // 按专题分组: wherever the board holds more than one topic's tasks (not in a topic's own board).
   const canGroup = topicsOn && boardScope.kind !== "topic";
   const grouped = canGroup && groupOn;
@@ -137,6 +182,7 @@ export function Board({ tasks, sessions, workspaces, topics, scope, onOpen, onMo
           </div>
         )}
         <span className="board-tools-gap" />
+        {onArchive && !selecting && <button type="button" className="board-chip" disabled={archiving || !rows.some(isSelectable)} onClick={() => { setArchiveMessage(undefined); setSelecting(true); }} data-testid="board-select">多选</button>}
         {mode === "columns" && canGroup && (
           <label className="board-toggle" title="每一列里，任务按专题分组排列；没归专题的排在最后">
             <input type="checkbox" checked={groupOn} onChange={(e) => setGroupByTopic(e.target.checked)} data-testid="board-group-topics" />
@@ -144,11 +190,18 @@ export function Board({ tasks, sessions, workspaces, topics, scope, onOpen, onMo
           </label>
         )}
       </div>
+      {selecting && <div className="board-selection" role="group" aria-label="批量归档">
+        <span data-testid="board-selection-count">已选 {picked.length} 项</span>
+        <button type="button" className="board-chip" disabled={archiving || !selectable.length || picked.length === selectable.length} onClick={() => setSelected(new Set(selectable.map((t) => t.id)))} data-testid="board-select-all">全选当前列表</button>
+        <button type="button" className="board-chip" disabled={archiving} onClick={closeSelection} data-testid="board-select-clear">取消</button>
+        <span className="board-tools-gap" />
+        <button type="button" className="bar-btn labeled soft-danger" disabled={archiving || !picked.length} onClick={() => void archive(picked, true)} data-testid="board-archive-selected"><ArchiveIcon size={14} />{archiving ? "归档中…" : "归档所选"}</button>
+      </div>}
+      {archiveMessage && <span className={archiveMessage.error ? "form-error" : "settings-hint"} role={archiveMessage.error ? "alert" : "status"}>{archiveMessage.text}</span>}
     </div>
   );
 
   if (mode === "timeline") {
-    const rows = visible.filter((t) => matchesFilter(filter, factsOf.get(t.id)!));
     return (
       <section className="board-tl" aria-label="看板" data-testid="board-timeline">
         {head}
@@ -163,6 +216,7 @@ export function Board({ tasks, sessions, workspaces, topics, scope, onOpen, onMo
                 <TimelineRow
                   key={task.id}
                   task={task}
+                  selection={checkbox(task, "timeline-select")}
                   at={atOf(task)}
                   sessions={sessionsOf(task)}
                   facts={factsOf.get(task.id)!}
@@ -188,8 +242,9 @@ export function Board({ tasks, sessions, workspaces, topics, scope, onOpen, onMo
   }
 
   const card = (task: Task) => (
+    <div className="board-column-card" key={task.id}>
+      {checkbox(task, "card-select")}
     <TaskCard
-      key={task.id}
       task={task}
       sessions={sessionsOf(task)}
       teamWaiting={waitingOf(task)}
@@ -202,7 +257,7 @@ export function Board({ tasks, sessions, workspaces, topics, scope, onOpen, onMo
       onOpen={onOpen}
       remote={remote}
       // A copy of a remote task has the column its own computer gives it.
-      draggable={!!onMove && !task.remote}
+      draggable={!!onMove && !task.remote && !selecting}
       onDragStart={() => setDragging(task)}
       onDragEnd={() => {
         setDragging(null);
@@ -212,6 +267,7 @@ export function Board({ tasks, sessions, workspaces, topics, scope, onOpen, onMo
       decisions={decisions?.get(task.id) ?? 0}
       {...(checklist?.get(task.id) ? { checklist: checklist.get(task.id)! } : {})}
     />
+    </div>
   );
 
   return (
@@ -219,7 +275,7 @@ export function Board({ tasks, sessions, workspaces, topics, scope, onOpen, onMo
       {head}
       {TASK_COLUMNS.map((col) => {
         const cards = visible.filter((t) => t.column === col);
-        const archivable = col === "done" && !!onArchive;
+        const archivable = col === "done" && !!onArchive && !selecting;
         return (
           <div
             className={over === col && dragging && dragging.column !== col ? "column drop" : "column"}
@@ -245,7 +301,7 @@ export function Board({ tasks, sessions, workspaces, topics, scope, onOpen, onMo
               <span className="column-name">{COLUMN_NAMES[col]}</span>
               <span className="column-count">{cards.length}</span>
               {archivable && cards.length > 0 && (
-                <button type="button" className="bar-btn labeled soft-danger column-archive" title={`归档全部已完成（${cards.length}）：任务和它们的会话一起归档；在「已归档」里能打开、恢复`} onClick={() => archive(cards)} data-testid="archive-done-all">
+                <button type="button" className="bar-btn labeled soft-danger column-archive" disabled={archiving} title={`归档全部已完成（${cards.length}）：任务和它们的会话一起归档；在「已归档」里能打开、恢复`} onClick={() => void archive(cards)} data-testid="archive-done-all">
                   <ArchiveIcon size={14} />
                   全部归档
                 </button>
@@ -260,7 +316,7 @@ export function Board({ tasks, sessions, workspaces, topics, scope, onOpen, onMo
                       <span className="topic-group-count">{g.tasks.length}</span>
                       <span className="topic-group-rule" />
                       {archivable && (
-                        <button type="button" className="bar-btn soft-danger group-archive" aria-label={`归档「${g.topic?.title ?? "未归专题"}」这一组`} title={`归档「${g.topic?.title ?? "未归专题"}」这一组（${g.tasks.length}）：任务和它们的会话一起归档`} onClick={() => archive(g.tasks)} data-testid="archive-done-group">
+                        <button type="button" className="bar-btn soft-danger group-archive" disabled={archiving} aria-label={`归档「${g.topic?.title ?? "未归专题"}」这一组`} title={`归档「${g.topic?.title ?? "未归专题"}」这一组（${g.tasks.length}）：任务和它们的会话一起归档`} onClick={() => void archive(g.tasks)} data-testid="archive-done-group">
                           <ArchiveIcon size={13} />
                         </button>
                       )}
@@ -497,6 +553,7 @@ function TaskCard({
 /** 时间线的一行: status, title, folder, column, when it last moved; 完成 beside it while it waits in 待审阅. */
 function TimelineRow({
   task,
+  selection,
   at,
   sessions,
   facts,
@@ -511,6 +568,7 @@ function TimelineRow({
   checklist,
 }: {
   task: Task;
+  selection: React.ReactNode;
   /** Its latest activity (timeline.activityAt). */
   at: string;
   sessions: Session[];
@@ -541,6 +599,7 @@ function TimelineRow({
 
   return (
     <div className={className} data-testid="timeline-row" data-task-id={task.id}>
+      {selection}
       <button type="button" className="tl-card" onClick={() => onOpen(task)} data-testid="task-card" data-task-id={task.id} {...(copy ? { "data-remote": copy.state } : {})}>
         <span className="tl-status">{facts.running ? <RunIndicator status="running" /> : <span className="dot" style={{ background: look?.dot ?? "var(--muted-dot)" }} />}</span>
         <span className="tl-main">

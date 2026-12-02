@@ -9,6 +9,8 @@ import { ClaudeRuntime } from "./runtime/claude/claude-runtime.js";
 import { ClaudeAccounts } from "./runtime/claude/accounts.js";
 import { CLAUDE_CODE_MISSING, findClaudeCode } from "./runtime/claude/executable.js";
 import { DshRuntime } from "./runtime/dsh/dsh-runtime.js";
+import { GeminiRuntime } from "./runtime/gemini/gemini-runtime.js";
+import { geminiCommand, geminiMissing } from "./runtime/gemini/install.js";
 import type { FolderAccess } from "./runtime/dsh/folder-access.js";
 import { dshUnavailable } from "./runtime/dsh/install.js";
 import { localClaudeHome as localClaudeHomeOf } from "./runtime/claude/claude-login.js";
@@ -186,6 +188,7 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
   let manager: CodexServerManager | undefined;
   let claude: ClaudeRuntime | undefined;
   let dsh: DshRuntime | undefined;
+  let gemini: GeminiRuntime | undefined;
   try {
     // An earlier Host's 「asked to stop」 mark: this one has not been asked.
     rmSync(paths.exit, { force: true });
@@ -220,7 +223,7 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
       // DSH sessions need a built clone (设置 → 模型), Claude sessions a Claude Code (the portable build ships none); until
       // then the profile stays out of the pickers.
       unavailable: (p) =>
-        p.runtime === "dsh" && !options.dshAgent ? (dshUnavailable(liveKv) ?? undefined) : p.runtime === "claude" && !findClaudeCode() ? CLAUDE_CODE_MISSING : undefined,
+        p.runtime === "gemini" && !geminiCommand(p.id) ? geminiMissing(p.id) : p.runtime === "dsh" && !options.dshAgent ? (dshUnavailable(liveKv) ?? undefined) : p.runtime === "claude" && !findClaudeCode() ? CLAUDE_CODE_MISSING : undefined,
     });
     const profiles = channels.profiles;
     manager = options.servers
@@ -313,7 +316,8 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
       ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
       ...(options.dshAutoStallMs !== undefined ? { autoStallMs: options.dshAutoStallMs } : {}),
     });
-    const runtime = new RuntimeRouter(store, profiles, { codex, claude, dsh });
+    const geminiRuntime = gemini = new GeminiRuntime(store, profiles);
+    const runtime = new RuntimeRouter(store, profiles, { codex, claude, dsh, gemini });
     const liveStore = store;
     const claudeConfigFile = options.claudeConfigFile ?? personClaudeConfig(localClaudeHome, !!options.localClaudeHome || !!(options.claudeBaseEnv ?? process.env).CLAUDE_CONFIG_DIR?.trim());
     const service = new HostService(store, runtime, profiles, {
@@ -327,6 +331,7 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
       ...(options.codexEnv?.CODEX_HOME ? { codexHome: options.codexEnv.CODEX_HOME } : {}),
       claudeAccounts,
       channels,
+      recheckGemini: (profileId) => geminiRuntime.recheck(profileId),
       translateText: async (profile, model, input) => {
         const day = localDate(Date.now())!;
         return translateText(await translationEndpoint(profile, channels.codexProviders, credentials, servers, options.codexEnv ?? process.env), model, input, fetch, (allInput, cached, output) => {
@@ -431,6 +436,7 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
         await service.stats.stopSampling();
         await finalClaude.closeAll();
         await finalDsh.closeAll();
+        await geminiRuntime.closeAll();
         const s = finalManager ?? options.servers;
         if (keepServers) s?.detachAll?.();
         else await s?.stopAll?.();
@@ -444,6 +450,7 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
     await downloads?.close();
     await http?.close();
     await dsh?.closeAll();
+    await gemini?.closeAll();
     await manager?.stopAll();
     store?.close();
     release();

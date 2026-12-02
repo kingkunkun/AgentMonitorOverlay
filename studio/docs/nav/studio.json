@@ -573,7 +573,7 @@
         { "label": "内置 profile", "path": "studio/packages/host/src/runtime/profiles.ts", "anchor": "BUILTIN" },
         { "label": "额度栏", "path": "studio/packages/ui/src/board/UsageFooter.tsx" }
       ],
-      "related": ["runtime.claude", "runtime.codex", "runtime.dsh", "flow.remoteUsage", "studio.config"],
+      "related": ["runtime.claude", "runtime.codex", "runtime.dsh", "runtime.gemini", "flow.remoteUsage", "studio.config"],
       "next": ["studio/plans/done/stage-14.md"]
     },
     {
@@ -663,14 +663,14 @@
       "label": "runtime 公共层：路由、发送、自动压缩",
       "aliases": ["runtime", "RuntimeRouter", "RuntimeBase", "agent-env", "自动压缩", "auto compact", "items"],
       "category": "runtime",
-      "purpose": "三个模型后端（Codex、Claude、DSH）共用的接口和路由：RuntimeRouter 按 profile 把会话交给对应 runtime（远程副本交给 remote runtime）；会话行（items）、自动压缩、agent 命令的环境变量和 PATH。",
+      "purpose": "模型后端共用的接口和路由：RuntimeRouter 按 profile 把会话交给对应 runtime（远程副本交给 remote runtime）；会话行（items）、自动压缩、agent 命令的环境变量和 PATH。",
       "anchors": [
         { "label": "接口和路由", "path": "studio/packages/host/src/runtime/runtime.ts", "anchor": "export class RuntimeRouter" },
         { "label": "会话行", "path": "studio/packages/host/src/runtime/items.ts" },
         { "label": "自动压缩", "path": "studio/packages/host/src/runtime/compact.ts" },
         { "label": "agent 命令的环境", "path": "studio/packages/host/src/runtime/agent-env.ts" }
       ],
-      "related": ["runtime.claude", "runtime.codex", "runtime.dsh", "studio.sessions"],
+      "related": ["runtime.claude", "runtime.codex", "runtime.dsh", "runtime.gemini", "studio.sessions"],
       "next": ["studio/plans/host-structure.md"]
     },
     {
@@ -725,6 +725,20 @@
       ],
       "related": ["runtime.common", "studio.channels"],
       "next": ["studio/plans/done/stage-17-dsh.md"]
+    },
+    {
+      "id": "runtime.gemini",
+      "label": "Gemini CLI 渠道与运行时",
+      "aliases": ["Gemini", "Gemini CLI", "Google 登录", "GeminiRuntime"],
+      "category": "runtime",
+      "purpose": "通过 Gemini CLI 已登录的 Google 账号发起对话，使用 ACP 的模型清单、模型切换、用量回执和工具审批。只接续 WorkStudio 自己建立的会话。",
+      "anchors": [
+        { "label": "GeminiRuntime", "path": "studio/packages/host/src/runtime/gemini/gemini-runtime.ts", "anchor": "export class GeminiRuntime" },
+        { "label": "CLI 探测", "path": "studio/packages/host/src/runtime/gemini/install.ts", "anchor": "export function findGemini" },
+        { "label": "设置中的登录与检测", "path": "studio/packages/ui/src/settings/GeminiSection.tsx", "anchor": "export function GeminiSection" }
+      ],
+      "related": ["runtime.common", "studio.channels", "studio.sessions"],
+      "next": ["studio/packages/host/src/runtime/gemini/gemini-runtime.test.ts"]
     },
     {
       "id": "app.shell",

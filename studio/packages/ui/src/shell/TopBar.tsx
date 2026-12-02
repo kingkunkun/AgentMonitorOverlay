@@ -83,7 +83,6 @@ export function TopBar({
   needs,
   scopeName,
   focus,
-  mark = "./icon.svg",
   remote,
   duty,
   cooperationLink,
@@ -93,8 +92,6 @@ export function TopBar({
   duty?: { on: number; total: number; running: boolean; open(): void };
   /** 远程 (2026-10-29): the button that opens the remote page (remote/remote.ts remoteButton says what it shows). */
   remote?: { shown: boolean; label: string; waiting: boolean; sync?: { done: number; total: number }; current: boolean; open(): void };
-  /** The top-left icon: 「AMO 娘」's while she is the 桌宠 (focus/mascot.ts), else the app's viewfinder. */
-  mark?: string | undefined;
   /** 后退 / 前进 (2026-10-19). */
   nav?: { canBack: boolean; canForward: boolean; go(dir: -1 | 1): void };
   onView(view: View): void;
@@ -108,7 +105,7 @@ export function TopBar({
   return (
     <header className="topbar">
       <div className="brand">
-        <img className={mark.includes("/mascot/") ? "brand-mark mascot" : "brand-mark"} src={mark} alt="" aria-hidden="true" data-testid="brand-mark" />
+        <img className="brand-mark" src="./shin-chan.svg" alt="" aria-hidden="true" data-testid="brand-mark" />
         <span className="brand-name">WorkStudio</span>
         {scopeName && (
           <>

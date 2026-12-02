@@ -13,7 +13,7 @@ import { useOpenDecisions } from "./collab/DecisionPanel.js";
 import { useChecklist } from "./collab/ChecklistPanel.js";
 import { usePendingProposals } from "./planning/ProposalsPanel.js";
 import { useTodos } from "./planning/TodoTab.js";
-import { SettingsDialog, type SettingsPage } from "./settings/SettingsDialog.js";
+import { SettingsDialog, type SettingsPage, type SettingsTarget } from "./settings/SettingsDialog.js";
 import { useSettings } from "./settings/useSettings.js";
 import { DevUiBar } from "./settings/DevUi.js";
 import { setQuickModels } from "./lib/recents.js";
@@ -113,10 +113,13 @@ export function App() {
     return () => setDutyOpener(null);
   }, []);
   // Open, and on which page when something asked for one; `at` remounts it there.
-  const [settingsOpen, setSettingsOpen] = useState<false | { page?: SettingsPage; at: number }>(false);
+  const [settingsOpen, setSettingsOpen] = useState<false | (SettingsTarget & { at: number })>(false);
   // 设置 on a page asked for from deep inside (the composer's MCP tray: 管理 MCP…).
   useEffect(() => {
-    const open = (e: Event) => setSettingsOpen({ page: (e as CustomEvent<SettingsPage>).detail, at: Date.now() });
+    const open = (e: Event) => {
+      const { detail } = e as CustomEvent<SettingsPage | SettingsTarget>;
+      setSettingsOpen({ ...(typeof detail === "string" ? { page: detail } : detail), at: Date.now() });
+    };
     window.addEventListener(OPEN_SETTINGS_EVENT, open);
     return () => window.removeEventListener(OPEN_SETTINGS_EVENT, open);
   }, []);
@@ -233,7 +236,7 @@ export function App() {
 
   // A place come back to that is gone (a deleted task, an archived topic or project): the board, everything in scope.
   const ready = host.kind === "ready" ? host.state : null;
-  // 「AMO 娘」 (2026-10-26): while she is the 桌宠, the top-left icon and the window's are hers (focus/mascot.ts).
+  // The pet still controls the operating system's window icon.
   const seenHere = useSessionSeen();
   const seen = ready ? withGrants(seenHere, ready.tasks, ready.sessions) : seenHere;
   const mascot = useMascotIcon(ready?.sessions ?? null, seen);
@@ -305,7 +308,6 @@ export function App() {
     <FeaturesProvider disabled={disabled}>
     <div className="app">
       <TopBar
-        mark={mascot?.src}
         onView={setView}
         needs={needs}
         scopeName={scopeName}
@@ -360,6 +362,7 @@ export function App() {
           state={state}
           settings={settings}
           {...(settingsOpen.page ? { page: settingsOpen.page } : {})}
+          {...(settingsOpen.modelView ? { modelView: settingsOpen.modelView } : {})}
           onClose={() => setSettingsOpen(false)}
           onOpenRemote={() => {
             setSettingsOpen(false);

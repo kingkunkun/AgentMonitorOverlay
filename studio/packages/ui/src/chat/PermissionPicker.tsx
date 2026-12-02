@@ -3,6 +3,8 @@ import type { PermissionOption } from "@amo-studio/protocol";
 
 type PermissionKind = "ask" | "auto" | "full";
 export function permissionView(p: PermissionOption, codex = false) {
+  if (p.id === "yolo") return { label: p.label, caption: p.label, description: p.description, kind: "full" as const };
+  if (p.id === "auto_edit") return { label: p.label, caption: p.label, description: p.description, kind: "auto" as const };
   const full = ["full-auto", "full-access", "bypassPermissions", "danger-full-access"].includes(p.id);
   if (full) return { label: "完全访问权限", caption: "完全访问", description: "可不受限制地访问互联网和你电脑上的任何文件", kind: "full" as const };
   if (codex && p.id === "workspace-write") return { label: "请求批准", caption: "请求批准", description: "编辑外部文件和使用互联网时始终询问", kind: "ask" as const };
@@ -19,7 +21,7 @@ export function PermissionIcon({ kind = "ask" }: { kind?: PermissionKind }) {
 /** Keep the runtime ids intact: the three primary choices are only aliases for capabilities the channel supplies. */
 export function PermissionMenu({ permissions, value, disabled, onPick, children }: { permissions: readonly PermissionOption[]; value?: string; disabled?: boolean; onPick(id: string): void; children?: ReactNode }) {
   const codex = permissions.some((p) => p.id === "auto-review");
-  const mainIds = codex ? ["workspace-write", "auto-review", "full-auto"] : ["default", "auto", "bypassPermissions"];
+  const mainIds = codex ? ["workspace-write", "auto-review", "full-auto"] : permissions.some((p) => p.id === "yolo") ? ["default", "auto_edit", "plan", "yolo"] : ["default", "auto", "bypassPermissions"];
   const primary = mainIds.flatMap((id) => permissions.filter((p) => p.id === id));
   const extra = permissions.filter((p) => !mainIds.includes(p.id));
   const [more, setMore] = useState(false);

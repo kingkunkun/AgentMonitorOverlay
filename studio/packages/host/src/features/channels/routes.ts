@@ -8,6 +8,8 @@ export function channelsRoutes(service: HostService): Route[] {
     route("GET /api/channels", () => service.channels.list()),
     route("GET /api/claude-code", () => service.channels.claudeCode()),
     route("POST /api/claude-code/check", () => service.channels.checkClaudeCode()),
+    route("POST /api/gemini/check", ({ body }) => service.channels.checkGemini(obj(body ?? {}).profileId)),
+    route("POST /api/gemini/login", ({ body }) => service.channels.loginGemini(obj(body ?? {}).profileId)),
     route("POST /api/channels", ({ body }) => service.channels.create(obj(body) as ChannelInput)),
     route("POST /api/channels/balance-test", ({ body }) => service.channels.testBalance(obj(body))),
     route("POST /api/channels/models-test", ({ body }) => service.channels.siteModels(obj(body))),

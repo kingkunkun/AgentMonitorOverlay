@@ -8,7 +8,7 @@ import { compareModelVersions } from "@amo-studio/protocol";
 import { applyModelPrefs, readModelPrefs, writeModelPrefs } from "../../core/model-prefs.js";
 import { newId } from "../../store/store.js";
 import type { CredentialStore } from "../../runtime/credentials.js";
-import { HostError, sessionOptions, boundedText, PRESETS_KEY, MAX_PRESETS, WRITABLE_CREDENTIALS, DISABLED_FEATURES_KEY, EXPERIMENTAL_FEATURES_KEY, TEAM_AUTO_SEND_KEY, QUOTA_DISPLAY_KEY, QUICK_MODELS_KEY, PROJECT_GROUPS_KEY, TOPIC_GROUPS_KEY, SUBSESSION_NOTES_KEY } from "../../core/shared.js";
+import { HostError, sessionOptions, boundedText, PRESETS_KEY, MAX_PRESETS, WRITABLE_CREDENTIALS, DISABLED_FEATURES_KEY, EXPERIMENTAL_FEATURES_KEY, TEAM_AUTO_SEND_KEY, QUOTA_DISPLAY_KEY, QUICK_MODELS_KEY, HIDDEN_MODELS_KEY, MAX_HIDDEN_MODELS, PROJECT_GROUPS_KEY, TOPIC_GROUPS_KEY, SUBSESSION_NOTES_KEY } from "../../core/shared.js";
 import { Feature } from "../../core/feature.js";
 
 /** Studio settings, 常用预设, model credentials, model choices and subscription usage. */
@@ -42,6 +42,7 @@ export class ConfigFeature extends Feature<"claudeAccounts" | "scratchpad"> {
       modelPrefs: readModelPrefs(this.store),
       quotaDisplay: this.quotaDisplay(),
       quickModels: this.quickModels(),
+      hiddenModels: this.hiddenModels(),
       projectGroups: this.projectGroups(),
       topicGroups: this.topicGroups(),
       subsessionNotes: this.subsessionNotes(),
@@ -227,6 +228,23 @@ export class ConfigFeature extends Feature<"claudeAccounts" | "scratchpad"> {
     }
   }
 
+  /** 设置 → 模型 → 显示模型, without profiles that are gone (and without empty lists). */
+  hiddenModels(): Record<string, string[]> {
+    try {
+      const v = JSON.parse(this.store.getKv(HIDDEN_MODELS_KEY)?.value ?? "{}") as unknown;
+      if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+      const out: Record<string, string[]> = {};
+      for (const [profileId, ids] of Object.entries(v as Record<string, unknown>)) {
+        if (!this.profiles.some((p) => p.id === profileId) || !Array.isArray(ids)) continue;
+        const list = ids.filter((id): id is string => typeof id === "string" && id.length > 0);
+        if (list.length) out[profileId] = list;
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
   /** 设置 → 额度: per profile, whether its quota shows at the bottom of the left column and in Focus. */
   private quotaDisplay(): Record<string, QuotaDisplay> {
     try {
@@ -291,7 +309,7 @@ export class ConfigFeature extends Feature<"claudeAccounts" | "scratchpad"> {
    * Moves the common space to another folder, replaces the 常用预设 list, turns optional features on or off, sets the
    * scratchpad shortcut (便签) and/or how the Claude subscription signs in (sessions started from then on).
    */
-  updateSettings(input: { commonDir?: unknown; devUiDir?: unknown; presets?: unknown; disabledFeatures?: unknown; experimentalFeatures?: unknown; teamAutoSend?: unknown; shellHelp?: unknown; scratchpadShortcut?: unknown; modelPrefs?: unknown; scratchpadSafeNewlines?: unknown; quotaDisplay?: unknown; quickModels?: unknown; autoCompactTokens?: unknown; autoCompactProfiles?: unknown; projectGroups?: unknown; topicGroups?: unknown; subsessionNotes?: unknown }): StudioSettings {
+  updateSettings(input: { commonDir?: unknown; devUiDir?: unknown; presets?: unknown; disabledFeatures?: unknown; experimentalFeatures?: unknown; teamAutoSend?: unknown; shellHelp?: unknown; scratchpadShortcut?: unknown; modelPrefs?: unknown; scratchpadSafeNewlines?: unknown; quotaDisplay?: unknown; quickModels?: unknown; hiddenModels?: unknown; autoCompactTokens?: unknown; autoCompactProfiles?: unknown; projectGroups?: unknown; topicGroups?: unknown; subsessionNotes?: unknown }): StudioSettings {
     if (input.subsessionNotes !== undefined) this.store.setKv(SUBSESSION_NOTES_KEY, JSON.stringify(this.checkSubsessionNotes(input.subsessionNotes)));
     if (input.projectGroups !== undefined) this.store.setKv(PROJECT_GROUPS_KEY, JSON.stringify(this.checkProjectGroups(input.projectGroups)));
     if (input.topicGroups !== undefined) this.store.setKv(TOPIC_GROUPS_KEY, JSON.stringify(this.checkTopicGroups(input.topicGroups)));
@@ -308,6 +326,27 @@ export class ConfigFeature extends Feature<"claudeAccounts" | "scratchpad"> {
         if (!out.some((x) => x.profileId === profileId && x.model === model)) out.push({ profileId, model });
       }
       this.store.setKv(QUICK_MODELS_KEY, JSON.stringify(out));
+    }
+    if (input.hiddenModels !== undefined) {
+      const patch = input.hiddenModels;
+      if (!patch || typeof patch !== "object" || Array.isArray(patch)) throw new HostError("bad_request", "hiddenModels must map profile ids to lists of model ids");
+      const next = this.hiddenModels();
+      for (const [id, v] of Object.entries(patch as Record<string, unknown>)) {
+        if (!this.profiles.some((p) => p.id === id)) throw new HostError("bad_request", `unknown profile ${id}`);
+        if (v === null || v === undefined) {
+          delete next[id];
+          continue;
+        }
+        if (!Array.isArray(v) || v.length > MAX_HIDDEN_MODELS) throw new HostError("bad_request", `hiddenModels.${id} must be a list of at most ${MAX_HIDDEN_MODELS} model ids`);
+        const ids: string[] = [];
+        for (const x of v as unknown[]) {
+          if (typeof x !== "string" || !x || x.length > 200) throw new HostError("bad_request", `hiddenModels.${id} holds model ids (text, at most 200 characters)`);
+          if (!ids.includes(x)) ids.push(x);
+        }
+        if (ids.length) next[id] = ids;
+        else delete next[id];
+      }
+      this.store.setKv(HIDDEN_MODELS_KEY, JSON.stringify(next));
     }
     if (input.quotaDisplay !== undefined) {
       const patch = input.quotaDisplay;
@@ -412,16 +451,19 @@ export class ConfigFeature extends Feature<"claudeAccounts" | "scratchpad"> {
     return applyModelPrefs(ordered, readModelPrefs(this.store)[profileId]);
   }
 
-  /** Quota use of the subscription profiles (GPT login, Claude token), in profile order. */
+  /** Account quotas in profile order. Gemini's separate read should not queue behind other runtimes. */
   async usage(refresh: boolean): Promise<AccountUsage[]> {
-    const out: AccountUsage[] = [];
-    for (const p of this.profiles) {
-      const u = this.runtime.usage ? await this.runtime.usage(p.id, refresh).catch(() => null) : null;
-      // Claude with several accounts: one entry per account (Claude 多账号, 2026-11-03).
-      if (Array.isArray(u)) out.push(...u);
-      else if (u) out.push(u);
-    }
-    return out;
+    const gemini = this.profiles.find((p) => p.runtime === "gemini");
+    const read = (id: string) => this.runtime.usage?.(id, refresh).catch(() => null);
+    const pending = gemini && read(gemini.id);
+    const other = new Map<string, AccountUsage | AccountUsage[] | null>();
+    // Preserve sequencing for profiles that can share a runtime or account.
+    for (const p of this.profiles) if (p !== gemini) other.set(p.id, await read(p.id) ?? null);
+    const geminiUsage = await pending;
+    return this.profiles.flatMap((p) => {
+      const u = p === gemini ? geminiUsage : other.get(p.id);
+      return Array.isArray(u) ? u : u ? [u] : [];
+    });
   }
 
   /** Which credentials the profiles need, and whether each is stored (the values never leave the Host). */

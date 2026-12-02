@@ -4,6 +4,8 @@ import type { ChannelBalance, ChannelInput, ClaudeCodeStatus, ModelChannel, Mode
 import { askBalance } from "../../runtime/balance.js";
 import { claudeCodeStatus } from "../../runtime/claude/executable.js";
 import { ChannelError, balanceConfig, type ChannelRegistry } from "../../runtime/channels.js";
+import { ANTIGRAVITY_PROFILE, geminiCommand, geminiMissing } from "../../runtime/gemini/install.js";
+import { withoutHostEnv } from "../../runtime/agent-env.js";
 import { listSiteModels } from "../../runtime/site-models.js";
 import { claudeEndpoint, codexEndpoint } from "../../runtime/endpoints.js";
 import { LOCAL_CODEX_PROXY } from "../../runtime/codex/local-proxy.js";
@@ -51,6 +53,39 @@ export class ChannelsFeature extends Feature {
     this.options.channels?.refresh();
     this.changed();
     return claudeCodeStatus();
+  }
+
+  private geminiProfile(profileId: unknown): string {
+    const id = profileId ?? "gemini-default";
+    if (typeof id !== "string" || ![ANTIGRAVITY_PROFILE, "gemini-default"].includes(id) || !this.profiles.some((p) => p.id === id && p.runtime === "gemini")) {
+      throw new HostError("bad_request", "找不到 Gemini 渠道。");
+    }
+    return id;
+  }
+
+  async checkGemini(profileId: unknown) {
+    const id = this.geminiProfile(profileId);
+    const recheck = this.options.recheckGemini;
+    if (!recheck) throw new HostError("bad_request", "当前 Host 没有 Gemini CLI 渠道。");
+    try {
+      return await this.wrap(() => recheck(id));
+    } finally {
+      this.options.channels?.refresh();
+      this.changed();
+    }
+  }
+
+  loginGemini(profileId: unknown): { ok: true } {
+    const id = this.geminiProfile(profileId);
+    const cli = geminiCommand(id);
+    if (!cli) throw new HostError("bad_request", geminiMissing(id));
+    const launcher = this.options.launcher;
+    const title = cli.antigravity ? "Antigravity CLI" : "Gemini CLI";
+    if (!launcher || process.platform !== "win32") throw new HostError("bad_request", `请在本机终端运行 ${cli.antigravity ? "agy" : "gemini"} 并登录。`);
+    const command = "& " + [cli.command, ...cli.args, ...(cli.antigravity ? ["acp", "--login"] : [])].map((p) => `'${p.replace(/'/g, "''")}'`).join(" ");
+    const env = Object.fromEntries(Object.entries(withoutHostEnv(process.env)).flatMap(([k, v]) => v === undefined ? [] : [[k, v]]));
+    launcher.launch({ command, cwd: homedir(), env, envMode: "replace", title: `${title} 登录` });
+    return { ok: true };
   }
 
   create(input: ChannelInput): ModelChannel {

@@ -12,6 +12,7 @@ export function profileMark(p: ModelProfile | undefined): { text: string; tone: 
   if (key.includes("deepseek")) return { text: "DS", tone: "ds" };
   if (key.includes("glm")) return { text: "Z", tone: "glm" };
   if (p?.runtime === "claude") return { text: "C", tone: "cl" };
+  if (p?.runtime === "gemini") return { text: "Ge", tone: "gemini" };
   return { text: "G", tone: "gpt" };
 }
 

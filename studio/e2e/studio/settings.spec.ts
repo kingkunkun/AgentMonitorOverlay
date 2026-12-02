@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
-import type { ClaudeAccountsState, Session, Task, Workspace, Topic, StateSnapshot, StudioSettings } from "@amo-studio/protocol";
+import type { AccountUsage, ClaudeAccountsState, Session, Task, Workspace, Topic, StateSnapshot, StudioSettings } from "@amo-studio/protocol";
 import { launchStudio, screenshot, type Studio } from "../support/studio.js";
 
 // 设置: the theme (dark, light, or following the system; remembered, shared with Focus), the common space, and how the
@@ -12,6 +12,30 @@ let studio: Studio | undefined;
 test.afterEach(async () => {
   await studio?.close();
   studio = undefined;
+});
+
+test("Gemini account quota displays its actual windows and explains absent daily quota", async () => {
+  studio = await launchStudio();
+  const { page, app } = studio;
+  const updatedAt = new Date().toISOString();
+  const resetsAt = new Date(Date.now() + 3 * 86400_000).toISOString();
+  const usage: AccountUsage = {
+    profileId: "gemini-antigravity", label: "Gemini", updatedAt,
+    windows: [{ label: "每周额度", usedPercent: 24, resetsAt }, { label: "5 小时额度", usedPercent: 60, resetsAt: null }],
+    note: "Google 未提供每日额度。",
+  };
+  await page.route(/\/api\/usage(?:\?|$)/, async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    await route.fulfill({ json: [usage], headers: { "access-control-allow-origin": "*" } });
+  });
+  await page.getByTestId("host-status").click();
+  const card = page.getByTestId("usage-account").filter({ hasText: "Gemini" });
+  await expect(card.getByTestId("usage-window").filter({ hasText: "每周额度" })).toContainText("剩 76%");
+  await expect(card.getByTestId("usage-window").filter({ hasText: "5 小时额度" })).toContainText("剩 40%");
+  await expect(card.getByTestId("usage-reset")).toBeVisible();
+  await expect(card).toContainText("Google 未提供每日额度");
+  await expect(card.getByTestId("gemini-token-usage")).toContainText("WorkStudio Token");
+  await screenshot(app, "settings", "gemini-quota", page);
 });
 
 const bg = (page: import("@playwright/test").Page) => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
