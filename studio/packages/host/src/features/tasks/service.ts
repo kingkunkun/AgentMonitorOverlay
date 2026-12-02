@@ -234,9 +234,12 @@ export class TasksFeature extends Feature<"canvases" | "config" | "mcp" | "remot
   }
 
   /** Archives the task with all its sessions (forks and subagents included). */
-  async archiveTask(id: Id): Promise<Task> {
+  async archiveTask(id: Id, idleOnly = false): Promise<Task> {
     const task = this.requireTask(id);
     if (task.archivedAt) return task;
+    if (idleOnly && (task.remote || this.store.listSessions({ taskId: id }).some((s) => !s.archivedAt && inTurn(s.status)))) {
+      throw new HostError("conflict", "此任务不能批量归档，可能仍有会话在运行或等待处理。");
+    }
     // A copy of a remote task (远程 step 2): it goes from this computer, the task stays where it runs.
     if (task.remote) {
       this.f.remote.dropCopy(task);

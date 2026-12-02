@@ -7,17 +7,26 @@ import { quotaOf } from "../lib/quota.js";
 
 // 设置 → 额度 (2026-10-15): every account whose quota Studio can follow — the subscriptions' use (GPT, Claude) and the
 // balance of channels whose site tells it (设置 → 模型) — and where each shows: the bottom of the left column, Focus.
-// 2026-11-23 (the user): the bottom of the left column shows the Claude subscription only; the others are read here.
+// The left column shows Claude and Gemini; the other accounts are read here.
 
 export function QuotaPage({ link, settings }: { link: HostLink; settings: StudioSettings | null }) {
   const profiles = useProfiles(link);
   const [usage, setUsage] = useState<AccountUsage[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   useEffect(() => {
     call(link, "GET /api/usage")
       .then(setUsage)
       .catch(() => setUsage([]));
   }, [link]);
+
+  async function refresh() {
+    setRefreshing(true);
+    setError(null);
+    try { setUsage(await call(link, "GET /api/usage", {}, undefined, { refresh: "1" })); }
+    catch { setError("暂时无法刷新账号额度。"); }
+    finally { setRefreshing(false); }
+  }
 
   async function save(profileId: string, next: QuotaDisplay) {
     setError(null);
@@ -32,7 +41,8 @@ export function QuotaPage({ link, settings }: { link: HostLink; settings: Studio
   return (
     <section className="settings-section" aria-label="额度">
       <span className="settings-heading">额度</span>
-      <span className="settings-hint">Studio 能跟踪的额度：GPT、Claude 订阅的用量，和设置了余额查询的渠道（在 设置 → 模型 里给渠道选查询方式）。左下角只显示 Claude 订阅，点开能看每个窗口剩多少、什么时候重置；其他额度在这里看。</span>
+      <span className="settings-hint">左下角可显示 Claude 和 Gemini 的账号额度。点开可查看各周期的剩余比例和重置时间。GPT 及其他渠道的额度在这里查看。</span>
+      <div><button type="button" className="btn-ghost small" disabled={refreshing || usage === null} onClick={() => void refresh()}>{refreshing ? "正在读取…" : "刷新额度"}</button></div>
       {profiles && usage && rows.length === 0 && <span className="settings-hint">还没有能跟踪的额度。</span>}
       <div className="quota-list">
         {rows.map((p) => (
@@ -58,6 +68,7 @@ export function QuotaPage({ link, settings }: { link: HostLink; settings: Studio
 
 function usageText(u: AccountUsage, display: QuotaDisplay): string {
   const parts = u.windows.filter((w) => display.modelWeekly || !w.model).flatMap((w) => (w.usedPercent === null ? [] : [`${w.label} 剩 ${Math.max(0, 100 - w.usedPercent)}%`]));
+  if (u.profileId === "gemini-antigravity" && u.note) parts.push(u.note);
   return parts.length ? parts.join(" · ") : (u.note ?? "还没有读到用量");
 }
 
@@ -65,7 +76,7 @@ function usageText(u: AccountUsage, display: QuotaDisplay): string {
 function QuotaRow({ link, profile, usage, models, display, onChange }: { link: HostLink; profile: ModelProfile; usage: AccountUsage | undefined; models: string[]; display: QuotaDisplay; onChange(d: QuotaDisplay): void }) {
   const { balance } = useBalance(link, profile);
   const now = usage ? usageText(usage, display) : balance ? balanceText(balance) : profile.balance ? "正在查询…" : "—";
-  const inFooter = !!usage && profile.runtime === "claude";
+  const inFooter = !!usage && (profile.runtime === "claude" || profile.id === "gemini-antigravity");
   return (
     <div className="quota-row" data-testid="quota-row" data-id={profile.id}>
       <Mark profile={profile} small />

@@ -25,11 +25,17 @@ export function boardView(panels: readonly BoardPanel[]): ViewDef<"board"> {
             scope={scope}
             onOpen={(task) => setView({ kind: "task", taskId: task.id })}
             onMove={(task, column) => void call(link, "PATCH /api/tasks/:id", { id: task.id }, { column }).catch(() => undefined)}
-            onArchive={(tasks) =>
-              void (async () => {
-                for (const task of tasks) await call(link, "POST /api/tasks/:id/archive", { id: task.id }).catch(() => undefined);
-              })()
-            }
+            onArchive={async (tasks, idleOnly) => {
+              const failed = [];
+              for (const task of tasks) {
+                try {
+                  await call(link, "POST /api/tasks/:id/archive", { id: task.id }, undefined, idleOnly ? { idleOnly: "1" } : {});
+                } catch {
+                  failed.push(task);
+                }
+              }
+              return failed;
+            }}
             mail={mailByTask(data.unreadMail, state.sessions)}
             decisions={data.decisionsByTask}
             checklist={checklistByTask(data.checklist)}

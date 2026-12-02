@@ -136,3 +136,4 @@ kbd {
 }
 .draft-title::placeholder { font-family: var(--font-ui); font-size: var(--fs-sm); font-weight: 400; color: var(--text-faint); }
 .draft-title:focus { outline: none; border-color: var(--border-strong); }
+.mark-gemini { background: #3f5f9f; color: #fff; }

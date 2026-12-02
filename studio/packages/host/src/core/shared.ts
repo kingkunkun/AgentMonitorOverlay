@@ -16,6 +16,10 @@ export const TEAM_AUTO_SEND_KEY = "settings:team-auto-send";
 export const QUOTA_DISPLAY_KEY = "settings:quota-display";
 /** 设置 → 模型 → 快速选择: the model tiles, in order. */
 export const QUICK_MODELS_KEY = "settings:quick-models";
+/** 设置 → 模型 → 显示模型 (2026-12-01): per profile, the models the model pickers leave out. */
+export const HIDDEN_MODELS_KEY = "settings:hidden-models";
+/** How many model ids one profile may hide: far more than any CLI lists, and a bound for what the Host stores. */
+export const MAX_HIDDEN_MODELS = 500;
 /** 设置 → 子会话: the person's notes on models as sub-sessions (2026-10-26). */
 export const SUBSESSION_NOTES_KEY = "settings:subsession-notes";
 /** 项目分组: the left column's project groups. */

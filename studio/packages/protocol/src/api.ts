@@ -165,6 +165,8 @@ export interface ProfileChoices {
   models: ModelOption[];
   permissions: PermissionOption[];
   defaultPermission: string;
+  /** Antigravity exposes a native Planning workflow. Fast uses the selected execution permission. */
+  geminiPlanning?: boolean;
   /** Where the model list came from ("cli", or "builtin" when the CLI could not be asked). */
   source: "cli" | "builtin";
 }
@@ -386,6 +388,12 @@ export interface StudioSettings {
    * Empty: the models used last, then each profile's default.
    */
   quickModels: QuickModel[];
+  /**
+   * 设置 → 模型 → 显示模型 (2026-12-01, the user: the model list is too long to find anything): per profile id, the
+   * models the model pickers leave out. Absent or empty: every model shows, as before. A new model the CLI starts
+   * offering shows until the person hides it, and a session's own model still shows while it is in use.
+   */
+  hiddenModels: Record<string, string[]>;
   /**
    * 自动压缩点 (设置 → 模型, 2026-10-17): the context size, in tokens, at which Claude and Codex sessions summarise their
    * conversation by themselves; null leaves it to each CLI (near the model's whole window).
@@ -747,6 +755,8 @@ export interface HostRoutes
   /** Restores the project and the tasks that were archived with it. */
   "POST /api/workspaces/:id/unarchive": { req: void; res: { workspace: Workspace; tasks: Task[] } };
   "GET /api/settings": { req: void; res: StudioSettings };
+  "POST /api/gemini/check": { req: { profileId: string } | void; res: ProfileChoices };
+  "POST /api/gemini/login": { req: { profileId: string } | void; res: { ok: true } };
   /** The Claude Code that Claude sessions run on (2026-10-24). */
   "GET /api/claude-code": { req: void; res: ClaudeCodeStatus };
   /** Looks for it again (e.g. just installed); the channels on Claude Code follow (`profiles.updated`). */
@@ -812,7 +822,7 @@ export interface HostRoutes
   /** The file itself; also accepts `?token=` so an <img> can load it. */
   "GET /api/attachments/:id": { req: void; res: Blob };
   /** `commonDir`: moves the common space to this folder (created if missing; it must not be a registered project). */
-  "PUT /api/settings": { req: { commonDir?: string; devUiDir?: string | null; presets?: SessionPreset[]; disabledFeatures?: OptionalFeature[]; experimentalFeatures?: ExperimentalFeature[]; teamAutoSend?: boolean; shellHelp?: boolean; scratchpadShortcut?: string; modelPrefs?: Record<string, ModelPrefs | null>; scratchpadSafeNewlines?: boolean; quotaDisplay?: Record<string, QuotaDisplay | null>; quickModels?: QuickModel[]; autoCompactTokens?: number | null; autoCompactProfiles?: Record<string, AutoCompactChoice | null>; projectGroups?: Array<Omit<ProjectGroup, "id"> & { id?: Id }>; topicGroups?: Array<Omit<TopicGroup, "id"> & { id?: Id }>; subsessionNotes?: SubsessionNote[] }; res: StudioSettings };
+  "PUT /api/settings": { req: { commonDir?: string; devUiDir?: string | null; presets?: SessionPreset[]; disabledFeatures?: OptionalFeature[]; experimentalFeatures?: ExperimentalFeature[]; teamAutoSend?: boolean; shellHelp?: boolean; scratchpadShortcut?: string; modelPrefs?: Record<string, ModelPrefs | null>; scratchpadSafeNewlines?: boolean; quotaDisplay?: Record<string, QuotaDisplay | null>; quickModels?: QuickModel[]; hiddenModels?: Record<string, string[]>; autoCompactTokens?: number | null; autoCompactProfiles?: Record<string, AutoCompactChoice | null>; projectGroups?: Array<Omit<ProjectGroup, "id"> & { id?: Id }>; topicGroups?: Array<Omit<TopicGroup, "id"> & { id?: Id }>; subsessionNotes?: SubsessionNote[] }; res: StudioSettings };
   /** Models (with reasoning efforts) and permission settings of a profile, asked from its CLI. */
   "GET /api/profiles/:id/choices": { req: void; res: ProfileChoices };
   "GET /api/credentials": { req: void; res: CredentialStatus[] };
@@ -937,7 +947,7 @@ export interface HostRoutes
   /** Renames the session in its runtime too (Codex thread name, Claude session title). */
   "PATCH /api/sessions/:id": { req: { title: string }; res: Session };
   /** Switches the session's model, effort or permissions (null clears back to the default). Codex: from the next turn. */
-  "PATCH /api/sessions/:id/options": { req: { model?: string | null; effort?: string | null; permission?: string | null; fast?: boolean | null }; res: Session };
+  "PATCH /api/sessions/:id/options": { req: { model?: string | null; effort?: string | null; permission?: string | null; fast?: boolean | null; plan?: boolean }; res: Session };
   "POST /api/sessions/:id/continue": { req: { profileId: string; model?: string | null }; res: Session };
   /** Archives the session together with its forks and subagents; returns every session changed. */
   "POST /api/sessions/:id/archive": { req: void; res: Session[] };

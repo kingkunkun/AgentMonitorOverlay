@@ -9,6 +9,29 @@ test.afterEach(async () => {
   studio = undefined;
 });
 
+test("bulk archive acts on selected idle tasks in the current folder", async () => {
+  studio = await launchStudio({ mockModel: false, boardMode: "timeline" });
+  const { page } = studio;
+  const target = await studio.api<Workspace>("POST", "/api/workspaces", { path: studio.workspace("archive_target"), name: "archive_target" });
+  const other = await studio.api<Workspace>("POST", "/api/workspaces", { path: studio.workspace("archive_other"), name: "archive_other" });
+  for (const title of ["归档任务甲", "归档任务乙"]) await studio.api("POST", "/api/tasks", { workspaceId: target.id, title });
+  await studio.api("POST", "/api/tasks", { workspaceId: other.id, title: "保留任务" });
+  await page.getByTestId("board-folder").filter({ hasText: "archive_target" }).click();
+  await page.getByTestId("board-select").click();
+  await page.getByTestId("timeline-select").first().check();
+  await expect(page.getByTestId("board-selection-count")).toHaveText("已选 1 项");
+  await page.getByTestId("board-select-all").click();
+  await expect(page.getByTestId("board-selection-count")).toHaveText("已选 2 项");
+  await screenshot(studio.app, "studio", "board-bulk-archive", page);
+  await page.getByTestId("board-archive-selected").click();
+  await expect(page.getByText("已归档 2 项", { exact: true })).toBeVisible();
+  const state = await studio.api<{ tasks: Task[] }>("GET", "/api/state");
+  expect(state.tasks.filter((t) => t.archivedAt).map((t) => t.title).sort()).toEqual(["归档任务乙", "归档任务甲"]);
+  await page.getByTestId("board-mode-columns").click();
+  await page.getByTestId("board-select").click();
+  await expect(page.getByTestId("card-select")).toHaveCount(1);
+});
+
 test("the tilde key opens the board without taking text input or switching under a dialog", async () => {
   studio = await launchStudio({ mockModel: false, boardMode: "timeline" });
   const { page } = studio;

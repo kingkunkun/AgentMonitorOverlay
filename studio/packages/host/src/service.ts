@@ -144,6 +144,7 @@ export class HostService extends EventEmitter<HostServiceEvents> {
       claudeAccounts?: ClaudeAccounts;
       /** The person's own model channels (设置 → 模型); `profiles` is its list. */
       channels?: ChannelRegistry;
+      recheckGemini?: (profileId: string) => Promise<import("@amo-studio/protocol").ProfileChoices>;
       translateText?: (profile: ModelProfile, model: string, input: import("@amo-studio/protocol").TranslationRequest) => Promise<string>;
       /** DeepSeek on a DSH clone (stage 17): 设置 → 模型 →「检查」 runs through it. */
       dsh?: DshRuntime;

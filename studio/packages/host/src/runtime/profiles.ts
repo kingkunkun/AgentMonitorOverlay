@@ -45,6 +45,8 @@ export const BUILTIN_PROFILES: readonly ModelProfile[] = [
   // DeepSeek account of the desktop app or with this key (2026-11-03, dsh/install.ts DSH_AUTH_KEY). Sessions of the
   // retired `codex-deepseek-flash` (DeepSeek on Codex, removed 2026-11-03) stay readable but cannot go on.
   { id: "dsh-deepseek", label: "DeepSeek", runtime: "dsh", provider: "deepseek-official", model: null, credentialId: "deepseek-v4" },
+  { id: "gemini-antigravity", label: "Gemini", runtime: "gemini", provider: null, model: null },
+  { id: "gemini-default", label: "Gemini CLI（旧版）", runtime: "gemini", provider: null, model: null },
 ];
 
 /** Built-in profiles whose site tells the balance (设置 → 模型, 左下角额度). */

@@ -13,6 +13,7 @@ import { ModelRow, tilePicks } from "./ModelRow.js";
 import { ChoicePicker } from "./ChoiceRow.js";
 import { GROUP_HEADINGS } from "./choices.js";
 import { useDraftChoices } from "./useDraftChoices.js";
+import { useSettings } from "../settings/useSettings.js";
 
 /**
  * 快速启动条 (Ctrl N, design/ui-directions/new-task.html): one line from anywhere — the sentence, the topic and the
@@ -50,6 +51,7 @@ export function QuickStart({
   const [picking, setPicking] = useState<"topic" | "project" | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const { choices } = useProfileChoices(link, draft.pick.profileId);
+  const hiddenModels = useSettings(link)?.hiddenModels;
   const model = choices ? activeModel(choices, draft.pick.model ? { model: draft.pick.model } : {}) : undefined;
   // No files here (the bar has no place for them): projects, tasks and their sessions.
   const mentions = useComposerMentions({
@@ -121,7 +123,7 @@ export function QuickStart({
               } else if (e.key === "Tab") {
                 // Tab walks the 常用 tiles.
                 e.preventDefault();
-                const tiles = tilePicks(profiles, draft.pick);
+                const tiles = tilePicks(profiles, draft.pick, hiddenModels);
                 const i = tiles.findIndex((t) => samePick(t, draft.pick));
                 const next = tiles[(i + (e.shiftKey ? tiles.length - 1 : 1)) % tiles.length];
                 if (next) update({ pick: next });

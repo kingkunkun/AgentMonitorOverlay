@@ -3,6 +3,7 @@ import { sessionMoving } from "../../core/shared.js";
 import { resolve } from "node:path";
 import { experimentalEnabled, inTurn, isCommon, type ModelOption, type SubsessionNote, type SubsessionSetup, type Workspace, asyncAnswerText, composeAnnotationRefs, composeRoleUpdate, formContent, type Attachment, type SessionOptions, type ProfileChoices, type ApprovalDecision, type ForkRequest, type ForkTurn, type Id, type QuestionAnswer, type QuestionReply, type Session, type SessionItem, type TerminalAttach } from "@amo-studio/protocol";
 import type { SendMode, SendOptions } from "../../runtime/runtime.js";
+import { ANTIGRAVITY_PROFILE } from "../../runtime/gemini/install.js";
 import type { TerminalHandle } from "../../terminal/launcher.js";
 import { HostError, isRemoteCopy, optionValue, boundedText, TERMINAL_TOKEN_ENV } from "../../core/shared.js";
 import { Feature } from "../../core/feature.js";
@@ -125,6 +126,11 @@ export class SessionsFeature extends Feature<"attachments" | "collab" | "config"
     const s = this.store.getSession(sessionId);
     if (!s) throw new HostError("not_found", `session ${sessionId} not found`);
     const next = patchOptions(s.options, patch);
+    // Codex must keep using its mode command, which also coordinates goal state.
+    if (s.runtime === "gemini" && s.profileId === ANTIGRAVITY_PROFILE && patch && typeof patch === "object" && "plan" in patch) {
+      if (typeof patch.plan !== "boolean") throw new HostError("bad_request", "plan must be true or false");
+      next.plan = patch.plan;
+    }
     return this.wrap(() => this.runtime.setOptions(sessionId, next));
   }
 
@@ -315,6 +321,7 @@ export class SessionsFeature extends Feature<"attachments" | "collab" | "config"
     // 远程分支 (2026-11-12): a copy's branch is made where the task runs; its copy comes back here (RemoteCopies.fork).
     if (s.runtime === "remote") return this.f.remote.forkCopy(s.id, (body && typeof body === "object" ? body : {}) as ForkRequest);
     if (s.runtime === "dsh") throw new HostError("bad_request", "DeepSeek 会话不能分支：DSH 不支持");
+    if (s.runtime === "gemini") throw new HostError("bad_request", "Gemini CLI 会话暂不支持分支。");
     const b = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
     const profileId = typeof b.profileId === "string" && b.profileId ? b.profileId : undefined;
     if (profileId && this.requireProfile(profileId).runtime !== s.runtime) throw new HostError("bad_request", "分支只能用同一个渠道的模型");
@@ -816,12 +823,14 @@ const PERMISSIONS: Record<PeerRuntime, Record<PermissionLevel, string>> = {
   // 帮我审批 and than Codex's and DSH's write, which run commands in their folder without asking.
   claude: { "read-only": "plan", write: "auto", full: "bypassPermissions" },
   dsh: { "read-only": "read-only", write: "workspace-write", full: "full-access" },
+  gemini: { "read-only": "plan", write: "auto_edit", full: "yolo" },
 };
 /** Each runtime's permission options, narrowest first (for 「不比开它的会话宽」 on the same CLI). */
 const PERMISSION_ORDER: Record<PeerRuntime, string[]> = {
   codex: ["read-only", "ask", "workspace-write", "auto-review", "on-request", "full-auto"],
   claude: ["plan", "default", "acceptEdits", "auto", "bypassPermissions"],
   dsh: ["read-only", "workspace-write", "full-access"],
+  gemini: ["plan", "default", "auto_edit", "yolo"],
 };
 
 function isPeerRuntime(runtime: string): runtime is PeerRuntime {

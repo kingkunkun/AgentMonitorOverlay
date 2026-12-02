@@ -19,6 +19,7 @@ import { AddFilesDialog } from "../attach/AddFilesDialog.js";
 import { DSH_FULL_ACCESS, SandboxHint } from "../settings/SandboxHint.js";
 import { draftText, submitDraft, useTaskDraft } from "./draft.js";
 import { ModelRow, tilePicks } from "./ModelRow.js";
+import { visibleModelGroups } from "../chat/model-groups.js";
 import { ChoicePicker } from "./ChoiceRow.js";
 import { PresetChips } from "./PresetChips.js";
 import { McpPick, mcpToSend, useMcpOffer } from "../mcp/McpPick.js";
@@ -115,6 +116,11 @@ export function NewTaskPage({ link, workspaces, topics, tasks, sessions = [], pr
   const presets = settings?.presets ?? [];
   const { choices } = useProfileChoices(link, draft.pick.profileId);
   const model = choices ? activeModel(choices, draft.pick.model ? { model: draft.pick.model } : {}) : undefined;
+  const modelChoices = visibleModelGroups(
+    draftProfiles.map((p) => ({ profileId: p.id, label: p.label, models: (p.id === draft.pick.profileId ? choices : draftChoices.get(p.id))?.models ?? [], loading: p.id !== draft.pick.profileId && !draftChoices.has(p.id) })),
+    settings?.hiddenModels,
+    { profileId: draft.pick.profileId, model: model?.id },
+  );
   // MCP of the first session (2026-11-17: the same choices as 新会话 and 分支), for the project and model picked; what the
   // person changes is kept in the draft's options, and only names of the list as read now go.
   const mcpOffer = useMcpOffer(!remoteMode && draft.pick.profileId ? () => call(link, "GET /api/mcp/offer", {}, undefined, { profile: draft.pick.profileId, ...(draft.projectId ? { workspace: draft.projectId } : {}) }) : null, `${draft.projectId ?? ""} ${draft.pick.profileId}`);
@@ -223,7 +229,7 @@ export function NewTaskPage({ link, workspaces, topics, tasks, sessions = [], pr
       // Not in 「在别的设备上」: its models are the other computer's.
       if (!e.altKey || e.ctrlKey || remoteMode) return;
       if (/^[1-6]$/.test(e.key)) {
-        const t = tilePicks(profiles, draft.pick)[Number(e.key) - 1];
+        const t = tilePicks(profiles, draft.pick, settings?.hiddenModels)[Number(e.key) - 1];
         if (t) {
           e.preventDefault();
           update({ pick: t });
@@ -368,6 +374,7 @@ export function NewTaskPage({ link, workspaces, topics, tasks, sessions = [], pr
                   <button type="button" onClick={() => { setAddMenu(false); setSketching(true); }}>绘图 <small>绘制草图</small></button>
                 </div>}
                 {isCodex && <ComposerModePicker mode={draft.asGoal ? "goal" : draft.options.plan ? "plan" : "execute"} open={modeMenu} onOpen={on => { setAddMenu(false); setModeMenu(on); }} disabled={busy} onPick={m => { update({ asGoal: m === "goal", options: { ...draft.options, plan: m === "plan" } }); setModeMenu(false); input.current?.focus(); }} note="选择目标模式后，发送的第一句话也会作为本次目标。" />}
+                {choices?.geminiPlanning && <ComposerModePicker gemini mode={(draft.options.plan ?? draft.options.permission === "plan") ? "plan" : "execute"} open={modeMenu} onOpen={on => { setAddMenu(false); setModeMenu(on); }} disabled={busy} onPick={m => { update({ options: { ...draft.options, plan: m === "plan" } }); setModeMenu(false); input.current?.focus(); }} />}
               </div>
               <DraftTranslation link={link} input={input} text={draft.text} disabled={busy} onReplace={text => update({ text })} />
               <HashPresetButton link={link} onPick={(text) => update({ text: `${text}${draft.text.trim() ? `\n\n${draft.text}` : ""}` })} />
@@ -386,7 +393,7 @@ export function NewTaskPage({ link, workspaces, topics, tasks, sessions = [], pr
                 }}
               />
               {choices && <PermissionPicker permissions={choices.permissions} value={draft.options.permission ?? choices.defaultPermission} disabled={busy} onPick={(permission) => update({ options: { ...draft.options, permission } })} />}
-              <ComposerModelPicker profileId={draft.pick.profileId} groups={draftProfiles.map((p) => ({ profileId: p.id, label: p.label, models: (p.id === draft.pick.profileId ? choices : draftChoices.get(p.id))?.models ?? [], loading: p.id !== draft.pick.profileId && !draftChoices.has(p.id) }))} onProfileModel={(profileId, id) => { const m = (profileId === draft.pick.profileId ? choices : draftChoices.get(profileId))?.models.find((m) => m.id === id); const cross = profileId !== draft.pick.profileId; update({ pick: { profileId, model: m?.isDefault ? null : id }, options: { ...draft.options, effort: draft.options.effort && m?.efforts.includes(draft.options.effort) ? draft.options.effort : undefined, permission: cross ? undefined : draft.options.permission, fast: cross ? false : draft.options.fast } }); setModelPopup(false); }} models={choices?.models ?? []} model={model} label={pickLabel(profiles.find((p) => p.id === draft.pick.profileId), model?.id ?? draft.pick.model, choices?.models).main} effort={draft.options.effort} fast={draft.options.fast} disabled={busy || !choices} fastUsage={<FastUsageHint link={link} profileId={draft.pick.profileId} />} open={modelPopup} onOpen={setModelPopup} onModel={(id) => { const m = choices?.models.find((m) => m.id === id); update({ pick: { ...draft.pick, model: m?.isDefault ? null : id }, options: { ...draft.options, effort: draft.options.effort && m?.efforts.includes(draft.options.effort) ? draft.options.effort : undefined } }); setModelPopup(false); }} onEffort={(effort) => update({ options: { ...draft.options, effort: effort ?? undefined } })} onFast={(fast) => update({ options: { ...draft.options, fast } })} footer={<button type="button" className="composer-other-accounts" onClick={() => { setModelPopup(false); setDrawer(true); }}>更多账号与模型 ›</button>} />
+              <ComposerModelPicker profileId={draft.pick.profileId} groups={modelChoices.groups} hidden={modelChoices.hidden} onProfileModel={(profileId, id) => { const m = (profileId === draft.pick.profileId ? choices : draftChoices.get(profileId))?.models.find((m) => m.id === id); const cross = profileId !== draft.pick.profileId; update({ pick: { profileId, model: m?.isDefault ? null : id }, options: { ...draft.options, effort: draft.options.effort && m?.efforts.includes(draft.options.effort) ? draft.options.effort : undefined, permission: cross ? undefined : draft.options.permission, fast: cross ? false : draft.options.fast } }); setModelPopup(false); }} models={choices?.models ?? []} model={model} label={pickLabel(profiles.find((p) => p.id === draft.pick.profileId), model?.id ?? draft.pick.model, choices?.models).main} effort={draft.options.effort} fast={draft.options.fast} disabled={busy || !choices} fastUsage={<FastUsageHint link={link} profileId={draft.pick.profileId} />} open={modelPopup} onOpen={setModelPopup} onModel={(id) => { const m = choices?.models.find((m) => m.id === id); update({ pick: { ...draft.pick, model: m?.isDefault ? null : id }, options: { ...draft.options, effort: draft.options.effort && m?.efforts.includes(draft.options.effort) ? draft.options.effort : undefined } }); setModelPopup(false); }} onEffort={(effort) => update({ options: { ...draft.options, effort: effort ?? undefined } })} onFast={(fast) => update({ options: { ...draft.options, fast } })} footer={<button type="button" className="composer-other-accounts" onClick={() => { setModelPopup(false); setDrawer(true); }}>更多账号与模型 ›</button>} />
               <button type="button" className="btn-primary draft-send" aria-label="发送并开始新聊天" title="发送" onClick={() => void submit(false)} disabled={busy || !draft.pick.profileId || !draft.text.trim() && attach.empty} data-testid="draft-start">{busy ? "…" : "↑"}</button>
             </div>
             {drawer && <div className="draft-account-picker"><button type="button" className="link-btn" onClick={() => setDrawer(false)}>收起账号列表</button><ModelRow link={link} profiles={profiles} pick={draft.pick} onPick={(pick) => { update({ pick }); setDrawer(false); }} drawer /></div>}

@@ -38,6 +38,12 @@
 .board.with-tools { grid-template-rows: auto 1fr; row-gap: 8px; }
 .board-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .board-tools-gap { flex: 1 1 0; }
+.board-selection { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 6px 0; font-size: 12px; }
+.board-checkbox { flex: 0 0 auto; display: grid; place-items: center; width: 28px; cursor: pointer; }
+.board-checkbox input { margin: 0; }
+.board-column-card { display: flex; min-width: 0; }
+.board-column-card > .card { flex: 1; min-width: 0; }
+.board-checkbox:has(input:checked) + :is(.tl-card, .card) { outline: 1px solid var(--running); outline-offset: -1px; }
 .board-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-cap); color: var(--text-dim); cursor: pointer; user-select: none; }
 .board-toggle input { margin: 0; accent-color: var(--primary); }
 

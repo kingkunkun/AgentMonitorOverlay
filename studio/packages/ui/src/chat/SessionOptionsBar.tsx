@@ -12,7 +12,9 @@ import { PermissionIcon, PermissionMenu, permissionView } from "./PermissionPick
 import { DSH_FULL_ACCESS, SandboxHint } from "../settings/SandboxHint.js";
 import { remoteMcpOld, SessionMcpTray, useSessionMcp } from "../mcp/SessionMcp.js";
 import { CodexAddMenu } from "./CodexAddMenu.js";
-import { SessionModePicker } from "./CodexModePicker.js";
+import { ComposerModePicker, SessionModePicker } from "./CodexModePicker.js";
+import { visibleModelGroups } from "./model-groups.js";
+import { useSettings } from "../settings/useSettings.js";
 
 // Under the composer: what the session runs with — model, effort, permissions — each one click away
 // (design/ui-directions/new-task.html, "会话中切换"). Clicking the model or the permissions opens that group above the
@@ -49,6 +51,7 @@ export function SessionOptionsBar({
   remote?: { name: string; mcp: boolean; writable: boolean };
 }) {
   const { choices } = useProfileChoices(link, session.profileId);
+  const settings = useSettings(link);
   const [tray, setTray] = useState<Tray>(null);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<{ text: string; error?: boolean } | null>(null);
@@ -59,9 +62,19 @@ export function SessionOptionsBar({
   const availableProfiles = pickable(profiles, session.profileId);
   const allChoices = useChoicesFor(link, tray === "model" && onContinued ? availableProfiles.map((p) => p.id) : []);
   const crossBusy = inTurn(session.status) || !!session.wake?.loop || !!session.wake?.limit || session.writer !== "workbench";
-  const modelGroups = onContinued ? availableProfiles.map((p) => ({ profileId: p.id, label: p.label, models: (p.id === session.profileId ? choices : allChoices.get(p.id))?.models ?? [], loading: p.id !== session.profileId && !allChoices.has(p.id), disabledReason: p.id !== session.profileId && crossBusy ? "请等待当前回复、审批或循环结束" : undefined })) : undefined;
+  // 设置 → 模型 → 显示模型: the list only holds the models the person kept; the session's own stays.
   const model = choices ? activeModel(choices, session.options) : undefined;
+  const shown = visibleModelGroups(
+    onContinued && availableProfiles.length
+      ? availableProfiles.map((p) => ({ profileId: p.id, label: p.label, models: (p.id === session.profileId ? choices : allChoices.get(p.id))?.models ?? [], loading: p.id !== session.profileId && !allChoices.has(p.id), disabledReason: p.id !== session.profileId && crossBusy ? "请等待当前回复、审批或循环结束" : undefined }))
+      : [{ profileId: session.profileId, label: profile?.label ?? "", models: choices?.models ?? [] }],
+    settings?.hiddenModels,
+    { profileId: session.profileId, model: model?.id },
+  );
+  const modelGroups = shown.groups;
   const when = session.runtime === "claude" ? "立即生效" : "下一轮生效";
+  const geminiPlanning = session.runtime === "gemini" && choices?.geminiPlanning;
+  const planning = session.options.plan ?? session.options.permission === "plan";
 
   useEffect(() => {
     if (!tray) return;
@@ -120,6 +133,19 @@ export function SessionOptionsBar({
   const setEffort = (effort: string | null) => void apply({ ...session.options, effort: effort ?? undefined }, "思考强度已改");
   const setFast = (on: boolean) => void apply(session.options, on ? "Fast 已开" : "Fast 已关", on);
   const setPermission = (id: string) => void apply({ ...session.options, permission: id }, `权限换成「${choices?.permissions.find((p) => p.id === id)?.label ?? id}」`);
+  async function setPlanning(plan: boolean) {
+    setTray(null);
+    if (plan === planning) return;
+    setBusy(true);
+    try {
+      await call(link, "PATCH /api/sessions/:id/options", { id: session.id }, { plan });
+      setNote({ text: `已切换到 ${plan ? "Planning" : "Fast"}，下一轮生效` });
+    } catch (err) {
+      setNote({ text: err instanceof Error ? err.message : String(err), error: true });
+    } finally {
+      setBusy(false);
+    }
+  }
 
   // Alt M: models, Alt P: permissions, Alt E: one effort up.
   useEffect(() => {
@@ -143,7 +169,7 @@ export function SessionOptionsBar({
 
   // The model by name also when it is the profile's default ("Opus 5.5", not just "Claude").
   const label = pickLabel(profile, model?.id ?? session.options.model ?? null, choices?.models);
-  const permission = choices?.permissions.find((p) => p.id === (session.options.permission ?? choices.defaultPermission));
+  const permission = choices?.permissions.find((p) => p.id === (session.options.permission === "plan" && geminiPlanning ? choices.defaultPermission : session.options.permission ?? choices.defaultPermission));
 
   const permissionDisplay = permission && permissionView(permission, choices?.permissions.some((p) => p.id === "auto-review"));
   return (
@@ -155,6 +181,7 @@ export function SessionOptionsBar({
         <SandboxHint link={link} workspaceId={session.workspaceId} active={session.runtime === "dsh" && (session.options.permission ?? choices.defaultPermission) === "workspace-write"} onUseFull={() => setPermission(DSH_FULL_ACCESS)} />
       </div>}
       {session.runtime === "codex" && <SessionModePicker key={`mode:${session.id}`} link={link} session={session} open={tray === "mode"} onOpen={on => setTray(on ? "mode" : null)} disabled={disabled || busy} />}
+      {geminiPlanning && <ComposerModePicker gemini mode={planning ? "plan" : "execute"} open={tray === "mode"} onOpen={on => setTray(on ? "mode" : null)} disabled={disabled || busy} onPick={m => void setPlanning(m === "plan")} note="切换从下一轮生效。Fast 会沿用所选审批权限。" />}
       {session.runtime === "codex" && <CodexAddMenu key={session.id} link={link} session={session} open={tray === "tools"} disabled={disabled} onClose={() => setTray(null)} onModes={() => setTray("mode")} onFiles={onFiles} onSketch={onSketch} onSkill={onSkill}>
         <div className="composer-popover-heading">工具</div>
         <button type="button" data-testid="switch-mcp" disabled={!!remote && !remote.mcp} title={remote && !remote.mcp ? remoteMcpOld(remote.name) : undefined} onClick={() => { mcp.refresh(); setTray("mcp"); }}>MCP{mcp.state ? ` · ${mcpOn} 个已启用` : ""}<span aria-hidden="true">›</span></button>
@@ -169,7 +196,7 @@ export function SessionOptionsBar({
         {!mine.length && session.runtime === "remote" && <p className="composer-popover-note">此会话暂无其他工具选项。</p>}
       </div>}
       {tray === "mcp" && <div className="tray" role="dialog" aria-label="MCP" data-testid="options-tray"><SessionMcpTray link={link} session={session} state={mcp.state} onState={mcp.setState} disabled={remote ? !remote.writable : disabled} {...(remote ? { remote: remote.name } : {})} /></div>}
-      <ComposerModelPicker groups={modelGroups} profileId={session.profileId} onProfileModel={(profileId, id, name) => void selectAcrossProfiles(profileId, id, name)} models={choices?.models ?? []} model={model} label={label.main} effort={session.options.effort} fast={session.options.fast} disabled={disabled || busy || !choices} fastUsage={<FastUsageHint link={link} profileId={session.profileId} />} open={tray === "model"} onOpen={(on) => setTray(on ? "model" : null)} onModel={setModel} onEffort={setEffort} onFast={setFast} footer={<p className="composer-popover-note">当前账号：{profile?.label ?? "默认"}。当前渠道内切换{when}；其他渠道在本轮结束后接续当前 WorkStudio 聊天文本，不自动传附件。</p>} />
+      <ComposerModelPicker groups={modelGroups} hidden={shown?.hidden} profileId={session.profileId} onProfileModel={(profileId, id, name) => void selectAcrossProfiles(profileId, id, name)} models={choices?.models ?? []} model={model} label={label.main} effort={session.options.effort} fast={session.options.fast} disabled={disabled || busy || !choices} fastUsage={<FastUsageHint link={link} profileId={session.profileId} />} open={tray === "model"} onOpen={(on) => setTray(on ? "model" : null)} onModel={setModel} onEffort={setEffort} onFast={setFast} footer={<p className="composer-popover-note">当前账号：{profile?.label ?? "默认"}。当前渠道内切换{when}；其他渠道在本轮结束后接续当前 WorkStudio 聊天文本，不自动传附件。</p>} />
       {note && <span className={note.error ? "form-error composer-options-note" : "applied composer-options-note"} role={note.error ? "alert" : "status"} data-testid="options-note">{note.error ? note.text : `✓ ${note.text}`}</span>}
     </div>
   );

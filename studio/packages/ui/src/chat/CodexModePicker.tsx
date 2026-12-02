@@ -10,16 +10,19 @@ const hints = { execute: "直接完成你交代的工作", plan: "先讨论方�
 const statuses: Record<string, string> = { active: "进行中", paused: "已暂停", blocked: "受阻", complete: "已完成", budgetLimited: "预算已用尽", usageLimited: "用量受限" };
 
 /** The same visible entry point on a new draft and an existing conversation. */
-export function ComposerModePicker({ mode, open, onOpen, onPick, disabled, goalDisabled, choicesLocked, nextTurn, note, children }: {
+export function ComposerModePicker({ mode, open, onOpen, onPick, disabled, goalDisabled, choicesLocked, nextTurn, note, children, gemini = false }: {
   mode: ComposerMode; open: boolean; onOpen(open: boolean): void; onPick(mode: ComposerMode): void;
-  disabled?: boolean; goalDisabled?: boolean; choicesLocked?: boolean; nextTurn?: boolean; note?: string; children?: React.ReactNode;
+  disabled?: boolean; goalDisabled?: boolean; choicesLocked?: boolean; nextTurn?: boolean; note?: string; children?: React.ReactNode; gemini?: boolean;
 }) {
+  const choices: readonly ComposerMode[] = gemini ? ["execute", "plan"] : ["execute", "plan", "goal"];
+  const label = (m: ComposerMode) => gemini && m !== "goal" ? (m === "plan" ? "Planning" : "Fast") : labels[m];
+  const hint = (m: ComposerMode) => gemini && m !== "goal" ? (m === "plan" ? "使用 Antigravity 规划模式，先拟定方案" : "直接执行，仍按所选权限审批") : hints[m];
   return <div className="composer-mode-picker">
-    <button type="button" className="composer-mode-trigger" data-mode={mode} aria-label={`切换模式：${labels[mode]}`} aria-expanded={open} aria-haspopup="dialog" disabled={disabled} onClick={() => onOpen(!open)}>{nextTurn ? "下轮：" : ""}{labels[mode]} <span aria-hidden="true">⌄</span></button>
+    <button type="button" className="composer-mode-trigger" data-mode={mode} aria-label={`切换模式：${label(mode)}`} aria-expanded={open} aria-haspopup="dialog" disabled={disabled} onClick={() => onOpen(!open)}>{nextTurn ? "下轮：" : ""}{label(mode)} <span aria-hidden="true">⌄</span></button>
     {open && <div className="composer-popover composer-mode-menu" role="dialog" aria-label="选择对话模式">
       <div className="composer-popover-heading">对话模式</div>
-      {(["execute", "plan", "goal"] as const).map(m => <button type="button" key={m} aria-label={labels[m]} aria-pressed={mode === m} disabled={disabled || choicesLocked || (m === "goal" && goalDisabled)} onClick={() => onPick(m)}>
-        <span><b>{labels[m]}</b><small>{hints[m]}</small></span><span aria-hidden="true">{mode === m ? "✓" : ""}</span>
+      {choices.map(m => <button type="button" key={m} aria-label={label(m)} aria-pressed={mode === m} disabled={disabled || choicesLocked || (m === "goal" && goalDisabled)} onClick={() => onPick(m)}>
+        <span><b>{label(m)}</b><small>{hint(m)}</small></span><span aria-hidden="true">{mode === m ? "✓" : ""}</span>
       </button>)}
       {note && <p className="composer-popover-note">{note}</p>}
       {children}

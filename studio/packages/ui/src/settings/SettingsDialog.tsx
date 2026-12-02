@@ -44,6 +44,7 @@ const PAGES = [
   { id: "maintenance", label: "维护" },
 ] as const;
 export type SettingsPage = (typeof PAGES)[number]["id"];
+export type SettingsTarget = { page?: SettingsPage; modelView?: "visible" };
 
 // The page last open, for the next time 设置 opens in this window.
 let lastPage: SettingsPage = "ui";
@@ -53,8 +54,9 @@ let lastPage: SettingsPage = "ui";
  * new tasks, and the common folder for sessions that belong to no single project: the scheduler's rounds, and the default
  * for cross-workspace sessions), 功能 and 便签.
  */
-export function SettingsDialog({ link, state, settings, page: startPage, onClose, onOpenRemote }: { link: HostLink; /** The window's live snapshot (值守's forms offer its tasks, projects and models). */ state: StateSnapshot; settings: StudioSettings | null; /** Opens on this page. */ page?: SettingsPage; onClose(): void; /** 远程 left 设置 for a page of its own (2026-10-29): the line on 界面 opens it. */ onOpenRemote?: () => void }) {
+export function SettingsDialog({ link, state, settings, page: startPage, modelView, onClose, onOpenRemote }: SettingsTarget & { link: HostLink; /** The window's live snapshot (值守's forms offer its tasks, projects and models). */ state: StateSnapshot; settings: StudioSettings | null; onClose(): void; /** 远程 left 设置 for a page of its own (2026-10-29): the line on 界面 opens it. */ onOpenRemote?: () => void }) {
   const [page, setPage] = useState<SettingsPage>(startPage ?? lastPage);
+  const [initialModelView, setInitialModelView] = useState(modelView);
   const [theme, setTheme] = useState<ThemePref>(themePref);
   const topicsOn = useTopicsVisible();
   const deviceTokenOn = useDeviceTokenVisible();
@@ -92,6 +94,7 @@ export function SettingsDialog({ link, state, settings, page: startPage, onClose
   }
 
   function open(next: SettingsPage) {
+    if (next !== page) setInitialModelView(undefined);
     lastPage = next;
     setPage(next);
     setMessage(null);
@@ -239,7 +242,7 @@ export function SettingsDialog({ link, state, settings, page: startPage, onClose
               </section>
             )}
 
-            {page === "models" && <ModelsPage link={link} settings={settings} />}
+            {page === "models" && <ModelsPage link={link} settings={settings} initialView={initialModelView} />}
             {page === "presets" && <HashPresetSettings link={link} />}
             {page === "subsession" && <SubsessionPage link={link} settings={settings} />}
             {page === "quota" && <QuotaPage link={link} settings={settings} />}

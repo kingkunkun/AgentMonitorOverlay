@@ -1,6 +1,40 @@
 import { expect, test } from "@playwright/test";
-import type { Session, SessionItem, StateSnapshot, Workspace } from "@amo-studio/protocol";
+import type { Session, SessionItem, StateSnapshot, StudioSettings, Workspace } from "@amo-studio/protocol";
 import { launchStudio, screenshot } from "../support/studio.js";
+
+test("model picker opens display settings and remembers the user's choices", async () => {
+  const studio = await launchStudio();
+  try {
+    const { page, app } = studio;
+    const ws = await studio.api<Workspace>("POST", "/api/workspaces", { path: studio.workspace("visibility") });
+    await studio.api("POST", "/api/tasks", { title: "模型显示设置", workspaceId: ws.id, firstSession: { profileId: "claude-mock", text: "hello" } });
+    await page.getByTestId("task-card").first().click();
+    await expect(page.getByTestId("msg-agent").last()).toContainText("MOCK: hello", { timeout: 30000 });
+    const showList = () => page.getByTestId("switch-model").click({ button: "right" });
+    const option = page.getByRole("option", { name: "Mock Model", exact: true });
+    await showList();
+    await expect(option).toBeVisible();
+    await page.getByRole("button", { name: "管理显示的模型", exact: true }).click();
+    const settings = page.getByRole("dialog", { name: "设置", exact: true });
+    const toggle = settings.getByRole("checkbox", { name: "Mock Model", exact: true });
+    await expect(settings.getByTestId("models-nav-visible")).toHaveAttribute("aria-current", "page");
+    await expect(toggle).toBeChecked();
+    await toggle.uncheck();
+    await expect.poll(async () => (await studio.api<StudioSettings>("GET", "/api/settings")).hiddenModels?.["codex-mock"]).toEqual(["mock-model"]);
+    await screenshot(app, "settings", "visible-models", page);
+    await settings.getByRole("button", { name: "关闭设置" }).click();
+    await showList();
+    await expect(option).toHaveCount(0);
+    await screenshot(app, "settings", "model-picker-manage", page);
+    await page.getByRole("button", { name: "管理显示的模型", exact: true }).click();
+    await expect(toggle).not.toBeChecked();
+    await toggle.check();
+    await expect.poll(async () => (await studio.api<StudioSettings>("GET", "/api/settings")).hiddenModels?.["codex-mock"] ?? []).toEqual([]);
+    await settings.getByRole("button", { name: "关闭设置" }).click();
+    await showList();
+    await expect(option).toBeVisible();
+  } finally { await studio.close(); }
+});
 
 test("Fast is visible with honest quota information and the shell uses chat/Focus labels without history arrows", async () => {
   const studio = await launchStudio();
