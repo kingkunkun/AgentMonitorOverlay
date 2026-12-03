@@ -300,7 +300,7 @@ function build(id) {
     execFileSync(join(studio, "node_modules", "rcedit", "bin", "rcedit-x64.exe"), [
       join(target, `${spec.name}.exe`),
       "--set-icon", icon,
-      "--set-version-string", "ProductName", spec.name,
+      "--set-version-string", "ProductName", spec.displayName ?? spec.name,
       "--set-version-string", "FileDescription", spec.description,
       "--set-version-string", "CompanyName", "AMO",
       "--set-version-string", "OriginalFilename", `${spec.name}.exe`,

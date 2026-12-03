@@ -11,7 +11,7 @@ BUILD=${3:?build number}
 UPLOAD=1
 [ "${4:-}" = "--no-upload" ] && UPLOAD=0
 
-ROOT=$HOME/workstudio-build
+ROOT=${WORKSTUDIO_BUILD_ROOT:-$HOME/workstudio-build}
 RUN=$ROOT/runs/$VERSION-$BUILD
 LOGS=$ROOT/logs/$VERSION-$BUILD
 mkdir -p "$RUN" "$LOGS"
@@ -57,9 +57,9 @@ KEYCHAIN_PASSWORD_FILE=$HOME/.workstudio/keychain-password
 if [ -f "$KEYCHAIN_PASSWORD_FILE" ]; then
   KC_PASSWORD=$(cat "$KEYCHAIN_PASSWORD_FILE")
   security unlock-keychain -p "$KC_PASSWORD" "$HOME/Library/Keychains/login.keychain-db" >>"$LOG" 2>&1 || fail "登录钥匙串解不开"
-  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASSWORD" "$HOME/Library/Keychains/login.keychain-db" >>"$LOG" 2>&1 || true
+  unset KC_PASSWORD
 fi
-say "  $PROFILE_NAME、$APP_ID、签名身份都在"
+say "  ${PROFILE_NAME}、${APP_ID}、签名身份都在"
 
 step 3 kotlin "编译共用 Kotlin（Shared.framework）"
 : >"$LOG"
@@ -72,7 +72,7 @@ step 4 archive "xcodebuild archive（先不签名）"
 ARCHIVE=$RUN/WorkStudio.xcarchive
 rm -rf "$ARCHIVE"
 run nice -n 10 xcodebuild archive -project "$MOBILE/iosApp/iosApp.xcodeproj" -scheme iosApp -configuration Release \
-  -destination 'generic/platform=iOS' -archivePath "$ARCHIVE" -derivedDataPath "$RUN/DerivedData" \
+  -destination 'generic/platform=iOS' -archivePath "$ARCHIVE" -derivedDataPath "$RUN/DerivedData" -jobs 2 \
   MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD" CODE_SIGNING_ALLOWED=NO
 APP_SRC=$(find "$ARCHIVE/Products/Applications" -maxdepth 1 -name '*.app' | head -n 1)
 [ -n "$APP_SRC" ] || fail "archive 里没有 .app"

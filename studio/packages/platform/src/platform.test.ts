@@ -66,7 +66,7 @@ describe("Platform", () => {
     await platform.install("studio");
     expect(platform.view().tools[0]).toMatchObject({ installed: "0.9.0", task: null, result: { tone: "ok", text: "已装好 0.9.0" } });
     expect(platform.view().tools[1]!.hint).toContain("Studio 里已经带了");
-    expect(platform.installedTools()).toEqual([{ id: "studio", name: "WorkStudio" }]);
+    expect(platform.installedTools()).toEqual([{ id: "studio", name: "AgentGlass" }]);
 
     // No data dir yet: not started, and the page is told to go to 目录.
     expect(await platform.open("studio")).toMatchObject({ ok: false, reason: "need-studio-dir" });
@@ -230,7 +230,7 @@ describe("Platform", () => {
     await platform.init();
     await platform.login(server.url, "小王", "secret");
     expect(platform.view().tools.map((t) => [t.id, t.name])).toEqual([
-      ["studio", "WorkStudio"],
+      ["studio", "AgentGlass"],
       ["relay", "AMO 中转"],
       ["reviewer", "AMO Reviewer（独立版）"],
     ]);

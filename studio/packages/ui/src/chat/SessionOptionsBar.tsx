@@ -16,7 +16,7 @@ import { CodexAddMenu } from "./CodexAddMenu.js";
 // Under the composer: what the session runs with — model, effort, permissions — each one click away
 // (design/ui-directions/new-task.html, "会话中切换"). Clicking the model or the permissions opens that group above the
 // composer. Same-account changes retain the runtime session; another channel continues this task in a new session
-// with WorkStudio text carried on the next send. Codex applies same-channel changes next turn, Claude at once.
+// with AgentGlass text carried on the next send. Codex applies same-channel changes next turn, Claude at once.
 
 type Tray = "model" | "permission" | "tools" | "mcp" | null;
 
@@ -162,7 +162,7 @@ export function SessionOptionsBar({
       </div>}
       {tray === "mcp" && <div className="tray" role="dialog" aria-label="MCP" data-testid="options-tray"><SessionMcpTray link={link} session={session} state={mcp.state} onState={mcp.setState} disabled={disabled} /></div>}
       <span className="composer-options-spacer" />
-      <ComposerModelPicker groups={modelGroups} profileId={session.profileId} onProfileModel={(profileId, id, name) => void selectAcrossProfiles(profileId, id, name)} models={choices?.models ?? []} model={model} label={label.main} effort={session.options.effort} fast={session.options.fast} disabled={disabled || busy || !choices} fastUsage={<FastUsageHint link={link} profileId={session.profileId} />} open={tray === "model"} onOpen={(on) => setTray(on ? "model" : null)} onModel={setModel} onEffort={setEffort} onFast={setFast} footer={<p className="composer-popover-note">当前账号：{profile?.label ?? "默认"}。当前渠道内切换{when}；其他渠道在本轮结束后接续当前 WorkStudio 聊天文本，不自动传附件。</p>} />
+      <ComposerModelPicker groups={modelGroups} profileId={session.profileId} onProfileModel={(profileId, id, name) => void selectAcrossProfiles(profileId, id, name)} models={choices?.models ?? []} model={model} label={label.main} effort={session.options.effort} fast={session.options.fast} disabled={disabled || busy || !choices} fastUsage={<FastUsageHint link={link} profileId={session.profileId} />} open={tray === "model"} onOpen={(on) => setTray(on ? "model" : null)} onModel={setModel} onEffort={setEffort} onFast={setFast} footer={<p className="composer-popover-note">当前账号：{profile?.label ?? "默认"}。当前渠道内切换{when}；其他渠道在本轮结束后接续当前 AgentGlass 聊天文本，不自动传附件。</p>} />
       {note && <span className={note.error ? "form-error composer-options-note" : "applied composer-options-note"} role={note.error ? "alert" : "status"} data-testid="options-note">{note.error ? note.text : `✓ ${note.text}`}</span>}
     </div>
   );

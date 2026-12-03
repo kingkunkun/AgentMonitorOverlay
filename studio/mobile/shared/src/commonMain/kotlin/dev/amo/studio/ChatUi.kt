@@ -185,7 +185,7 @@ private fun pending(e: Entry) = (e.type == "approval" || e.type == "question") &
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     if (panel == "permission") {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text("应如何批准 WorkStudio 操作？", style = MaterialTheme.typography.bodySmall, color = LocalAmoColors.current.dim, modifier = Modifier.weight(1f))
+                            Text("应如何批准 AgentGlass 操作？", style = MaterialTheme.typography.bodySmall, color = LocalAmoColors.current.dim, modifier = Modifier.weight(1f))
                             AmoTextButton(onClick = { morePermissions = !morePermissions }) { Text(if (morePermissions) "收起说明" else "了解更多") }
                         }
                         val permissions = available.objects("permissions")
@@ -227,7 +227,7 @@ private fun pending(e: Entry) = (e.type == "approval" || e.type == "question") &
                             if (effortValues.size > 1) Slider(value = index.toFloat(), onValueChange = { selectedEffort = effortValues[it.toInt().coerceIn(effortValues.indices)] }, valueRange = 0f..(effortValues.size - 1).toFloat(), steps = (effortValues.size - 2).coerceAtLeast(0))
                             else Text("此模型不提供思考强度选项。", style = MaterialTheme.typography.bodySmall, color = LocalAmoColors.current.dim)
                             if (selectedFast == true) currentModel?.optJSONObject("fast")?.let { fast -> Text(fast.str("description", "Fast 可能更快消耗额度。"), style = MaterialTheme.typography.bodySmall, color = LocalAmoColors.current.dim) }
-                            if (selectedProfile != session?.profileId) Text("继续当前 WorkStudio 聊天，原记录保留；不自动转发附件。", style = MaterialTheme.typography.bodySmall)
+                            if (selectedProfile != session?.profileId) Text("继续当前 AgentGlass 聊天，原记录保留；不自动转发附件。", style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
@@ -272,7 +272,7 @@ private fun mobilePermissionDescription(p: JSONObject, codex: Boolean) = when (p
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).padding(horizontal = 10.dp, vertical = 8.dp)) {
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(c.input).border(1.dp, c.line, RoundedCornerShape(24.dp)).padding(horizontal = 8.dp)) {
             Box(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 14.dp, bottom = 10.dp)) {
-                BasicTextField(draft, change, minLines = 1, maxLines = 6, textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface), cursorBrush = SolidColor(MaterialTheme.colorScheme.primary), modifier = Modifier.fillMaxWidth().testTag("chat-input"), decorationBox = { inner -> if (draft.isEmpty()) Text(if (writable) "和 WorkStudio 一起工作" else "现在发不了消息", color = c.dim, style = MaterialTheme.typography.bodyLarge); inner() })
+                BasicTextField(draft, change, minLines = 1, maxLines = 6, textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface), cursorBrush = SolidColor(MaterialTheme.colorScheme.primary), modifier = Modifier.fillMaxWidth().testTag("chat-input"), decorationBox = { inner -> if (draft.isEmpty()) Text(if (writable) "和 AgentGlass 一起工作" else "现在发不了消息", color = c.dim, style = MaterialTheme.typography.bodyLarge); inner() })
             }
             Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 leading(); Spacer(Modifier.weight(1f)); trailing()

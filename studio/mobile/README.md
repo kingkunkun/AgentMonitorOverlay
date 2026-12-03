@@ -1,6 +1,6 @@
-# WorkStudio 手机端
+# AgentGlass 手机端
 
-手机上的 WorkStudio 远程客户端。推荐连接电脑内置的独立手机服务，手机账号与团队账号互不影响；也保留原有团队设备协议兼容性。任务、模型调用和命令均在电脑 Host 执行。
+手机上的 AgentGlass 远程客户端。推荐连接电脑内置的独立手机服务，手机账号与团队账号互不影响；也保留原有团队设备协议兼容性。任务、模型调用和命令均在电脑 Host 执行。
 
 ## 工程结构（2026-11-02 起）
 
@@ -9,6 +9,12 @@
 - `shared/`：协议、数据层和 Compose 界面（KMP 模块，Compose Multiplatform 1.11.1）。聊天主题、项目列表、新聊天和 # 预设都在 `src/commonMain`，由 Android/iOS 共用；平台适配分别在 `androidMain`、`iosMain`。
 - `app/`：Android 外壳，只有 `MainActivity`、Manifest、图标和样式；applicationId、版本号、APK 路径和以前一样。
 - `iosApp/`：iOS 外壳，在 Mac 上编译、签名；Windows 的 Android 构建不代表 IPA 已验证。
+
+### iOS 打包
+
+把代码推到 GitHub 的 `kingkunkun/AgentMonitorOverlay` 的 `master`，然后在低配 Mac 的 [WorkStudio_iOS Job](http://172.16.8.160:8080/job/WorkStudio_iOS/) 选「Build with Parameters」。`VERSION` 是 TestFlight 版本号，构建号由 Job 分配。Job 每次都从 GitHub 拉取，并将实际提交号写入 Jenkins 日志和构建产物 `build.json`。拉取失败时本次构建停止。
+
+Job 使用现有 `workstudio` 描述文件给 `com.gorilla.workstudio` 签名，成功后自动上传 TestFlight，并把 IPA 放到 Jenkins 构建产物。Job 有独立缓存和产物目录。检测到其他项目打包时，WorkStudio 会跳过或退出自己的编译。
 
 ## 构建
 
@@ -27,22 +33,22 @@ Windows 在本目录执行：
 
 ## 使用
 
-1. 电脑 WorkStudio → 合作模式 → 手机远程：创建独立手机账号，密码 12–128 位。团队账号不用退出。
+1. 电脑 AgentGlass → 合作模式 → 手机远程：创建独立手机账号，密码 12–128 位。团队账号不用退出。
 2. 开启手机远程并允许局域网连接。手机填写电脑显示的 LAN IP:47950，登录刚创建的手机账号。
-3. 手机从在线设备列表选择名称带“手机远程”的电脑申请配对。本机创建并启用的同账号手机可自动配对，随后查看和接管本机 WorkStudio 聊天；原生导入记录不共享。
+3. 手机从在线设备列表选择名称带“手机远程”的电脑申请配对。本机创建并启用的同账号手机可自动配对，随后查看和接管本机 AgentGlass 聊天；原生导入记录不共享。
 4. 会话内可收发消息、审批、选择全部可用模型/思考强度/权限/Fast、# 提示词和 @ 团队成员。文件外发仍在电脑逐次确认，即使选择完全访问也不免除。
 5. 团队账号保持登录并开启 Work中转后，来信建立待回复聊天，仅同步给账号管理中勾选“同步团队来信”的手机账号，不自动运行模型。
 6. 在电脑重设密码、停用或删除账号会断开旧登录；关闭手机远程仅停手机连接，团队远程与登录不受影响。账号管理不在手机上开放。
 
 同一可达局域网不需要 Tailscale；没有公网入口时，5G 不能直接连接公司内网电脑。公司 Wi-Fi 隔离和 Windows 防火墙仍可能阻止连接，未自动修改公司网络。详细边界见 [局域网手机说明](../docs/cooperation-privacy-lan.md)。
 
-新版 Android 内部包为 0.2.3 / build 7，应用显示名 WorkStudio，Android/iOS 共用原创头像，来源与提示词见 [图标说明](assets/README.md)。电脑“设置 → 工具下载”可以启用独立下载服务，复制下载页或 APK 链接供同一局域网手机安装；连接工作台仍使用手机服务地址（通常为 47950）和独立手机账号。公司 Agent 管理与分活页面目前在桌面端。
+新版 Android 内部包为 0.2.3 / build 7，应用显示名 AgentGlass，Android/iOS 共用原创头像，来源与提示词见 [图标说明](assets/README.md)。电脑“设置 → 工具下载”可以启用独立下载服务，复制下载页或 APK 链接供同一局域网手机安装；连接工作台仍使用手机服务地址（通常为 47950）和独立手机账号。公司 Agent 管理与分活页面目前在桌面端。
 
 当前团队服务器是 HTTP；应用为此允许明文连接。需要传输加密时使用 HTTPS/WSS 或覆盖到服务器的 Tailscale 链路。应用不忽略 TLS 证书错误。
 
 ## 隐私与升级
 
-只下载未归档的 WorkStudio 自建聊天；升级清理旧聊天缓存后重新同步，账号和草稿单独保存。相同包名及签名覆盖安装保留登录，卸载、清除应用数据、主动退出或服务端撤销账号除外。手机没有文件上传、原生聊天扫描、剪贴板读取或个人数据权限；详见 [检查报告](../docs/mobile-privacy-audit.md)。
+只下载未归档的 AgentGlass 自建聊天；升级清理旧聊天缓存后重新同步，账号和草稿单独保存。相同包名及签名覆盖安装保留登录，卸载、清除应用数据、主动退出或服务端撤销账号除外。手机没有文件上传、原生聊天扫描、剪贴板读取或个人数据权限；详见 [检查报告](../docs/mobile-privacy-audit.md)。
 
 点击聊天直接进入正文与输入框，左上角打开项目抽屉；右下角模型面板支持搜索、思考强度、Fast 和权限选择。5G 方案见 [连接说明](../docs/cooperation-privacy-lan.md)。
 

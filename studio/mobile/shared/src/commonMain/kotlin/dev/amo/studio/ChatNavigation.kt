@@ -83,7 +83,7 @@ internal fun pendingChats(tasks: List<RemoteTask>): List<PendingChat> = tasks.fi
         searching -> "搜索"
         pendingMode -> "待处理"
         folderName.isNotBlank() -> folderName
-        else -> "WorkStudio"
+        else -> "AgentGlass"
     }
     ModalDrawerSheet(modifier = Modifier.fillMaxHeight().widthIn(max = 340.dp).testTag("chat-drawer"), drawerContainerColor = MaterialTheme.colorScheme.surfaceVariant) {
         Row(Modifier.fillMaxWidth().padding(start = if (folderName.isNotBlank()) 4.dp else 16.dp, end = 8.dp, top = 12.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {

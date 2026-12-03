@@ -246,7 +246,7 @@ function ScratchpadWindow({ link }: { link: HostLink }) {
           <span>
             <b>AMO 便签</b> {about.version ? `版本 ${about.version}` : "版本读不到"}
             {about.dev ? "（开发版）" : ""}
-            {about.viaStudio ? ` · 没有单独安装，随 WorkStudio ${about.viaStudio} 运行` : ""}
+            {about.viaStudio ? ` · 没有单独安装，随 AgentGlass ${about.viaStudio} 运行` : ""}
           </span>
           <button type="button" className="pad-icon" aria-label="关闭关于" title="关闭（Esc）" onClick={() => setAbout(null)}>
             ×
@@ -255,7 +255,7 @@ function ScratchpadWindow({ link }: { link: HostLink }) {
       )}
       {imported && (
         <div className="pad-notice" role="status" data-testid="pad-imported">
-          <span>已从 WorkStudio 搬过来原来的便签内容和图片，Studio 里的旧数据还留着。</span>
+          <span>已从 AgentGlass 搬过来原来的便签内容和图片，Studio 里的旧数据还留着。</span>
           <button type="button" className="pad-icon" aria-label="知道了" title="知道了" onClick={closeImported}>
             ×
           </button>
