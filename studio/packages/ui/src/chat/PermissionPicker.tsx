@@ -31,7 +31,7 @@ export function PermissionMenu({ permissions, value, disabled, onPick, children 
     </button>;
   };
   return <>
-    <div className="composer-popover-heading permission-heading"><span>应如何批准 WorkStudio 操作？</span><button type="button" className="permission-learn" aria-expanded={learn} onClick={() => setLearn(!learn)}>了解更多</button></div>
+    <div className="composer-popover-heading permission-heading"><span>应如何批准 AgentGlass 操作？</span><button type="button" className="permission-learn" aria-expanded={learn} onClick={() => setLearn(!learn)}>了解更多</button></div>
     {(primary.length ? primary : permissions).map(row)}
     {learn && <div className="permission-details">{(primary.length ? primary : permissions).map((p) => <p key={p.id}><b>{permissionView(p, codex).label}：</b>{p.description}</p>)}<p>权限仅作用于此会话；应用的本机文件外发确认仍然有效。</p>{primary.length > 0 && extra.length > 0 && <><button type="button" className="permission-more" aria-expanded={more} onClick={() => setMore(!more)}>更多权限<span aria-hidden="true">{more ? "⌃" : "⌄"}</span></button>{more && extra.map(row)}</>}</div>}
     {children}

@@ -11,12 +11,12 @@ export function PhoneRemoteSettings({ link, state, busy, run }: { link: HostLink
   const connectionAddresses = addresses.filter((a) => !automatic.includes(a));
   return <section className="phone-remote-settings" data-testid="phone-remote-settings">
     <h3>手机远程 · {server?.running ? "已开启" : "已关闭"}</h3>
-    <p className="muted">使用这台电脑的独立账号，与团队账号和团队远程开关互不影响。手机可查看完整 WorkStudio 聊天，并用本机模型接管执行；不导入原生客户端记录。</p>
+    <p className="muted">使用这台电脑的独立账号，与团队账号和团队远程开关互不影响。手机可查看完整 AgentGlass 聊天，并用本机模型接管执行；不导入原生客户端记录。</p>
     <button className="btn-ghost" data-testid="phone-remote-toggle" disabled={busy} onClick={() => void run(() => call(link, "PUT /api/cooperation/server", {}, { enabled: !server?.running, lan: server?.lan ?? false }))}>{server?.running ? "关闭手机远程" : "开启手机远程"}</button>{" "}
     <label><input type="checkbox" checked={server?.lan ?? false} disabled={busy} onChange={(e) => void run(() => call(link, "PUT /api/cooperation/server", {}, { enabled: server?.running ?? false, lan: e.target.checked }))} /> 允许同一局域网的手机连接</label>
     {server?.error && <p role="alert">{server.error}</p>}
     <p><button className="btn-ghost" data-testid="phone-manage-accounts" onClick={() => accounts.current?.scrollIntoView({ block: "start", behavior: "smooth" })}>管理手机账号</button></p>
-    {server?.running && <div className="phone-addresses"><p>手机连接地址（选一个即可）：</p><p className="muted">把地址填到手机 WorkStudio 的“服务器地址”，不需要在浏览器逐个打开。它们来自这台电脑的不同网卡，都是同一个手机服务；选择手机所在网络能访问的地址，虚拟网卡地址通常不可达。</p>{connectionAddresses.map((address) => <p key={address}><code>{address}</code></p>)}{!!automatic.length && <details><summary>自动分配地址（通常不用）</summary>{automatic.map((address) => <p key={address}><code>{address}</code></p>)}</details>}{!server.lan && <p className="muted">当前仅本机可访问，请勾选允许局域网连接。</p>}</div>}
+    {server?.running && <div className="phone-addresses"><p>手机连接地址（选一个即可）：</p><p className="muted">把地址填到手机 AgentGlass 的“服务器地址”，不需要在浏览器逐个打开。它们来自这台电脑的不同网卡，都是同一个手机服务；选择手机所在网络能访问的地址，虚拟网卡地址通常不可达。</p>{connectionAddresses.map((address) => <p key={address}><code>{address}</code></p>)}{!!automatic.length && <details><summary>自动分配地址（通常不用）</summary>{automatic.map((address) => <p key={address}><code>{address}</code></p>)}</details>}{!server.lan && <p className="muted">当前仅本机可访问，请勾选允许局域网连接。</p>}</div>}
     <div ref={accounts} className="phone-account-management">
     <h4>手机账号管理</h4><p className="muted">账号只能在这台电脑创建。拥有账号即可配对并接管本机聊天，请只给自己信任的手机使用。删除或停用账号会立即断开，电脑里的聊天不删除。</p>
     <div className="phone-account-create">

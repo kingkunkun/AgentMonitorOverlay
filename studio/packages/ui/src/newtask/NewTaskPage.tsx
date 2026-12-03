@@ -333,7 +333,7 @@ export function NewTaskPage({ link, workspaces, topics, tasks, sessions = [], pr
               value={draft.text}
               rows={3}
               aria-label="第一句话"
-              placeholder="向 WorkStudio 提问，输入 # 使用预设任务，@ 引用项目或文件"
+              placeholder="向 AgentGlass 提问，输入 # 使用预设任务，@ 引用项目或文件"
               onChange={(e) => {
                 update({ text: e.target.value });
                 mentions.track(e.target);

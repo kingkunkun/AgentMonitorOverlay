@@ -138,7 +138,7 @@ private fun taskTone(t: RemoteTask): Tone {
     Column(Modifier.fillMaxSize()) {
         if (pendingMode && insideFolder) TopBar("待处理", if (pending.isEmpty()) "都处理完了" else "${pending.size} 个会话等你审批或回答", back = { onFolder("") }) { IconAction(AmoIcons.Refresh, "刷新", "refresh", enabled = state.connected) { repo.refresh(force = true) } }
         else if (current != null && insideFolder) TopBar(current.name, current.summary, back = { onFolder("") }) { IconAction(AmoIcons.Refresh, "刷新", "refresh", enabled = state.connected) { repo.refresh(force = true) } }
-        else TopBar("WorkStudio", subtitle, back = drawer, navigationIcon = AmoIcons.Menu, navigationLabel = "聊天列表") { IconAction(AmoIcons.Edit, "新聊天", "task-create", enabled = state.connected && state.selectedPeer?.online == true, onClick = create) }
+        else TopBar("AgentGlass", subtitle, back = drawer, navigationIcon = AmoIcons.Menu, navigationLabel = "聊天列表") { IconAction(AmoIcons.Edit, "新聊天", "task-create", enabled = state.connected && state.selectedPeer?.online == true, onClick = create) }
         OutlinedTextField(query, { query = it }, placeholder = { Text(if (current != null) "在这个目录里搜" else "搜索聊天") }, leadingIcon = { Icon(AmoIcons.Search, null, modifier = Modifier.size(18.dp)) }, singleLine = true, shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp).testTag("chat-search"))
         LazyColumn(Modifier.weight(1f).testTag("tasks"), contentPadding = PaddingValues(bottom = 24.dp)) {
             if (!insideFolder && !searching) {
@@ -190,7 +190,7 @@ private fun taskTone(t: RemoteTask): Tone {
     val available = state.onlineDevices.filter { online -> state.peers.none { it.identity == online.identity } }
     Column {
         available.forEach { p -> ListRow(p.name, "点一下请求配对，然后在这台电脑上确认", Tone.Quiet, tag = "peer-available") { repo.requestPair(p.account, p.device) } }
-        if (available.isEmpty()) Empty(if (state.peers.any { it.role == "guest" }) "同账号没有别的在线电脑要配对。" else "没有找到同账号在线的电脑。请确认电脑上的 WorkStudio 开着、登录的是同一个账号。")
+        if (available.isEmpty()) Empty(if (state.peers.any { it.role == "guest" }) "同账号没有别的在线电脑要配对。" else "没有找到同账号在线的电脑。请确认电脑上的 AgentGlass 开着、登录的是同一个账号。")
         state.pairing.filter { it.str("state") != "allowed" }.forEach { pair -> Text(if (pair.str("state") == "refused") "配对请求被电脑拒绝了" else "配对请求已发出，等电脑确认", color = LocalAmoColors.current.dim, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) }
     }
 }
@@ -350,7 +350,7 @@ private fun taskTone(t: RemoteTask): Tone {
     var name by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 32.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Text("WorkStudio", style = MaterialTheme.typography.headlineMedium)
+        Text("AgentGlass", style = MaterialTheme.typography.headlineMedium)
         Text("登录电脑“手机远程”里创建的独立账号，即可查看聊天、发送任务、选择模型和审批。", color = LocalAmoColors.current.dim, style = MaterialTheme.typography.bodySmall)
         Text("登录保存在此设备并加密，覆盖安装无需重新输入；不要卸载或清除应用数据。", color = LocalAmoColors.current.dim, style = MaterialTheme.typography.bodySmall)
         Spacer(Modifier.height(4.dp))
@@ -364,7 +364,7 @@ private fun taskTone(t: RemoteTask): Tone {
         Field(name, { name = it }, "账号", "login-name")
         OutlinedTextField(password, { password = it }, label = { Text("密码") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth().testTag("login-password"))
         PrimaryButton(if (state.busy) "正在登录…" else "登录", "login-submit", !state.busy && server.isNotBlank() && name.isNotBlank() && password.isNotBlank(), Modifier.fillMaxWidth()) { repo.login(server.trim(), name.trim(), password); password = "" }
-        Text("地址和账号请在电脑 WorkStudio → 合作模式 → 手机远程中查看和创建；这套账号与团队账号独立，先在互通局域网连接。",color = LocalAmoColors.current.dim, style = MaterialTheme.typography.bodySmall)
+        Text("地址和账号请在电脑 AgentGlass → 合作模式 → 手机远程中查看和创建；这套账号与团队账号独立，先在互通局域网连接。",color = LocalAmoColors.current.dim, style = MaterialTheme.typography.bodySmall)
     }
 }
 

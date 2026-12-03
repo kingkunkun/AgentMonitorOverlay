@@ -347,7 +347,7 @@ test("Activity reminder previews the supplied artwork at half-screen height with
   const reminder = await opened; await expect(reminder.locator(".text")).toContainText("站起来，活动下");
   const layout = await reminder.evaluate(() => ({ viewport: innerHeight, image: document.querySelector("img")!.getBoundingClientRect().height, loaded: (document.querySelector("img") as HTMLImageElement).naturalWidth > 0 }));
   expect(layout.loaded).toBe(true); expect(layout.image).toBeCloseTo(layout.viewport / 2, 0);
-  const state = await app.evaluate(({ BrowserWindow }) => { const w = BrowserWindow.getAllWindows().find((w) => w.getTitle() === "WorkStudio 活动提醒")!; return { focused: w.isFocused(), focusable: w.isFocusable(), onTop: w.isAlwaysOnTop() }; });
+  const state = await app.evaluate(({ BrowserWindow }) => { const w = BrowserWindow.getAllWindows().find((w) => w.getTitle() === "AgentGlass 活动提醒")!; return { focused: w.isFocused(), focusable: w.isFocusable(), onTop: w.isAlwaysOnTop() }; });
   expect(state).toEqual({ focused: false, focusable: false, onTop: true });
   await reminder.locator(".tip").evaluate((el) => { for (const a of el.getAnimations()) { a.pause(); a.currentTime = 1000; } });
   await reminder.screenshot({ path: "screenshots/studio/activity-reminder.png" });

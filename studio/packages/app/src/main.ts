@@ -186,7 +186,7 @@ async function ask(options: { message: string; detail: string; yes: string }): P
     (g.__amoQuitAsked ??= []).push(options);
     return g.__amoQuitAnswers?.shift() ?? false;
   }
-  const r = await dialog.showMessageBox({ type: "warning", title: "完全退出 WorkStudio", message: options.message, detail: options.detail, buttons: [options.yes, "取消"], defaultId: 1, cancelId: 1, noLink: true });
+  const r = await dialog.showMessageBox({ type: "warning", title: "完全退出 AgentGlass", message: options.message, detail: options.detail, buttons: [options.yes, "取消"], defaultId: 1, cancelId: 1, noLink: true });
   return r.response === 0;
 }
 
@@ -242,7 +242,7 @@ async function quitCompletely(): Promise<void> {
       stopKeepAlive?.();
       mainWindow?.hide();
       focusWindow?.hide();
-      tray?.setToolTip("WorkStudio · 正在退出…");
+      tray?.setToolTip("AgentGlass · 正在退出…");
       trace?.note("host", `完全退出: the Host is stopping${answer.running ? ` (${answer.running} sessions interrupted)` : ""}`);
       if (conn.pid && !(await waitForExit(conn.pid, 30_000))) trace?.note("host", "完全退出: the Host still runs after 30 s; quitting anyway");
     }
@@ -301,9 +301,9 @@ async function leaveDevUi(): Promise<void> {
 }
 
 /** The menu on a right-click (2026-10-29, the user: like 便签's, not Windows' own; @amo-studio/traymenu). */
-const trayWindow = new TrayMenu({ label: "WorkStudio 菜单" });
+const trayWindow = new TrayMenu({ label: "AgentGlass 菜单" });
 async function openTrayMenu(): Promise<void> {
-  const entries: MenuEntry[] = [{ kind: "title", label: "WorkStudio" }];
+  const entries: MenuEntry[] = [{ kind: "title", label: "AgentGlass" }];
   for (const i of trayItems(await devUiOn())) entries.push("label" in i ? { kind: "item", label: i.label, strong: i.click === showMain, run: i.click } : { kind: "rule" });
   trayWindow.open(entries);
 }
@@ -325,7 +325,7 @@ function trayImage(): Electron.NativeImage {
 
 function createTray(): void {
   tray = new Tray(trayImage());
-  tray.setToolTip("WorkStudio");
+  tray.setToolTip("AgentGlass");
   tray.on("click", showMain);
   tray.on("right-click", () => void openTrayMenu());
 }
@@ -706,7 +706,7 @@ if (!app.requestSingleInstanceLock() || quitAsked(process.argv)) {
       if (!testMode) {
         const detail = err instanceof Error ? err.message : String(err);
         const text = err instanceof HostStartError ? (err.forPerson ?? `Studio 的后台（Host）没能启动：${detail}\n\n记录在 ${join(dataDir, "host.log")}。`) : `启动时出错：${detail}`;
-        dialog.showErrorBox("WorkStudio 没能启动", text);
+        dialog.showErrorBox("AgentGlass 没能启动", text);
       }
       app.exit(1);
     });
@@ -780,7 +780,7 @@ function createMainWindow(conn: HostConnection): BrowserWindow {
     ...bounds,
     // The smallest size: kept by the resize handler below, not by the window (2026-10-15 flicker; see there).
     ...(windowMinSize ? { minWidth: MAIN_MIN.width, minHeight: MAIN_MIN.height } : {}),
-    title: "WorkStudio",
+    title: "AgentGlass",
     icon: APP_ICON,
     // Before the page paints: the light (editorial) theme is the default.
     backgroundColor: "#efede8",

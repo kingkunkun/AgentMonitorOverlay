@@ -1,9 +1,4 @@
-# WorkStudio
-
-由人主导、agent 也能参与的项目推进工作台。看板管任务，画布看全局，每个任务下面是若干个和模型的会话（Codex、Claude、DeepSeek），你在工作台里对话、审阅、批注，需要时一键交给原版终端。
-
-- 愿景与架构：[../docs/next-gen-vision-architecture-2026-10.md](../docs/next-gen-vision-architecture-2026-10.md)；实际实现：[design/architecture.md](design/architecture.md)
-- 已确认的交互：[design/interaction-notes.md](design/interaction-notes.md)
+# AgentGlass
 
 ## 安装与首次启动（Portable）
 
@@ -56,7 +51,7 @@ Studio 的首次启动：
 
 **左栏排序**：项目和专题的条目可以拖到目标行上方或下方；选中一行后也可用 `Alt + ↑/↓` 调整。置顶项仍在前面，置顶组和普通组分别排序。拖动「项目」「专题」的标题还可以交换两个模块的上下位置。顺序保存在本机，刷新或重新打开同一 Studio 实例后沿用，改名后位置不变。
 
-**从其他工具打开 Review**：WorkStudio 开着时，别的 harness 或脚本可以让它打开某个文件夹的 Git Review（文件夹还不是项目时自动登记）。
+**从其他工具打开 Review**：AgentGlass 开着时，别的 harness 或脚本可以让它打开某个文件夹的 Git Review（文件夹还不是项目时自动登记）。
 
 ```
 studio\amo-review.cmd G:\PROJECT\game                          未提交的改动

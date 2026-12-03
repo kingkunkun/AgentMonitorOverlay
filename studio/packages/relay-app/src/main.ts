@@ -406,7 +406,7 @@ function wire(): void {
   });
   ipcMain.handle("relay:set-enabled", async (_e, enabled: unknown) => {
     if (typeof enabled !== "boolean") throw new Error("开关参数无效");
-    if (enabled && !(await readAccount())) throw new Error("请先在 WorkStudio 合作模式中登录账号");
+    if (enabled && !(await readAccount())) throw new Error("请先在 AgentGlass 合作模式中登录账号");
     updateCooperation({ relayEnabled: enabled });
     policyEnabled = enabled;
     await boot();
@@ -439,7 +439,7 @@ function wire(): void {
     if (identity) await writeIdentity(identity);
     else rmSync(settingsPath(home), { force: true });
   });
-  ipcMain.handle("relay:mcp", () => { if (bundledContent) throw new Error("隐私规则：请从 WorkStudio 任务中使用中转，不提供外部原生客户端接入"); return hookup(); });
+  ipcMain.handle("relay:mcp", () => { if (bundledContent) throw new Error("隐私规则：请从 AgentGlass 任务中使用中转，不提供外部原生客户端接入"); return hookup(); });
   // Tests never touch the person's clipboard (2026-10-30): what would be copied is kept here for them to read.
   ipcMain.handle("relay:copy", (_e, text: string) => (testMode ? void (copied = text) : clipboard.writeText(text)));
   ipcMain.on("relay:notify", (_e, n: { title: string; body: string; threadId: string }) => {
@@ -492,7 +492,7 @@ ${String(text)}`);
     return updateInfo();
   });
   ipcMain.handle("relay:apply-update", async () => {
-    if (bundledContent) throw new Error("Work中转随 WorkStudio 更新，请更新本机程序。");
+    if (bundledContent) throw new Error("Work中转随 AgentGlass 更新，请更新本机程序。");
     if (!server) throw new Error("没有连上服务器");
     const manifest = await fetchManifest(server);
     if (manifest.minShell > SHELL_VERSION) throw new Error(`这个版本${newShellText(buildMode)}`);
@@ -519,7 +519,7 @@ function updateLog(line: string): void {
 }
 
 async function updateShell(): Promise<void> {
-  if (bundledContent) throw new Error("Work中转随 WorkStudio 更新，请更新本机程序。");
+  if (bundledContent) throw new Error("Work中转随 AgentGlass 更新，请更新本机程序。");
   // Installed by the platform: its files are the platform's (Electron's hard-linked with the other tools), never
   // swapped from here. Content from before 10-28 may still offer the button; it gets this instead.
   if (byPlatform) throw new Error("这个 Work中转是 AMO 平台装的，桌面程序在 AMO 平台的「工具」里更新。");
