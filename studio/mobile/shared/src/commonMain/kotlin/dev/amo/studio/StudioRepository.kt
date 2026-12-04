@@ -101,11 +101,30 @@ class StudioRepository(private val platform: Platform) {
     private var syncAgain = false
     private var lastSync = 0L
     private fun key(peer: Peer, id: String) = "${peer.identity}/$id"
-    /** 登录过的服务器地址（2026-11-13）：只存地址，不存账号和口令；退出登录也保留。 */
+    /** 登录过的服务器地址，退出登录也保留。 */
     private fun savedServers(): List<String> {
         val saved = prefs.string("recent-servers") ?: return emptyList()
         return runCatching { val a = JSONArray(saved); (0 until a.length()).map { a.optString(it) }.filter { it.isNotBlank() } }.getOrDefault(emptyList())
     }
+    private fun savedLogins(): JSONObject =
+        prefs.string("remembered-logins")?.let { runCatching { JSONObject(it) }.getOrNull() } ?: JSONObject()
+
+    internal class RememberedLogin(val name: String, val password: String)
+
+    internal fun rememberedLogin(server: String): RememberedLogin? = runCatching {
+        val encrypted = savedLogins().getString(loginServer(server))
+        val saved = JSONObject(platform.decrypt(encrypted))
+        RememberedLogin(saved.getString("name"), saved.getString("password"))
+    }.getOrNull()
+
+    private fun loginServer(server: String): String {
+        val entered = server.trim().trimEnd('/')
+        val text = if (entered.contains("://")) entered else "http://$entered"
+        val url = parseUrl(text)
+        require(url != null && text.none { it.isWhitespace() } && !text.contains('?') && !text.contains('#') && url.protocol.name in listOf("http", "https") && url.host.isNotBlank() && url.user == null && url.password == null) { "服务器地址不正确" }
+        return url.toString().trimEnd('/')
+    }
+
     private fun update(f: (StudioState) -> StudioState) = mutable.update(f)
     private fun message(text: String?) = update { it.copy(message = text) }
     private class OperationEpoch(val value: Int) : AbstractCoroutineContextElement(Key) { companion object Key : CoroutineContext.Key<OperationEpoch> }
@@ -136,19 +155,22 @@ class StudioRepository(private val platform: Platform) {
         val epoch = generation
         update { it.copy(busy = true) }
         try {
-            val entered = server.trim().trimEnd('/')
-            val text = if (entered.contains("://")) entered else "http://$entered"
-            val url = parseUrl(text)
-            require(url != null && text.none { it.isWhitespace() } && !text.contains('?') && !text.contains('#') && url.protocol.name in listOf("http", "https") && url.host.isNotBlank() && url.user == null && url.password == null) { "服务器地址不正确" }
-            val base = url.toString().trimEnd('/')
+            val base = loginServer(server)
             val answer = http(base, null, "/api/login", JSONObject().put("name", name.trim()).put("password", password))
             if (epoch != generation || closed) return@launch
             val account = Account(base, answer.getString("name"), answer.getString("key"))
-            val encrypted = platform.encrypt(account.key)
+            val encryptedToken = platform.encrypt(account.key)
+            val encryptedLogin = platform.encrypt(JSONObject().put("name", account.name).put("password", password).toString())
             val recent = (listOf(base) + state.value.recentServers).distinct().take(3)
+            val previous = savedLogins()
+            val remembered = JSONObject()
+            for (address in recent) remembered.put(address, if (address == base) encryptedLogin else previous.opt(address))
             disconnect(); snapshots.clear(); histories.clear(); saveJob?.cancel()
-            prefs.put("account", JSONObject().put("server", base).put("name", account.name).put("token", encrypted).toString())
-            prefs.put("recent-servers", JSONArray(recent).toString())
+            prefs.edit(now = true) {
+                put("account", JSONObject().put("server", base).put("name", account.name).put("token", encryptedToken).toString())
+                put("recent-servers", JSONArray(recent).toString())
+                put("remembered-logins", remembered.toString())
+            }
             update { StudioState(account = account, deviceName = it.deviceName, theme = it.theme, pinnedTasks = it.pinnedTasks, resumeLast = it.resumeLast, recentServers = recent) }; restoreCache(account); connect()
         } finally { update { it.copy(busy = false) } }
     }

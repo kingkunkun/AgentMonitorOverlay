@@ -6,6 +6,7 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -15,6 +16,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -344,25 +346,32 @@ private fun taskTone(t: RemoteTask): Tone {
 // ---- 登录
 
 @Composable private fun Login(state: StudioState, repo: StudioRepository) {
-    // 记住登录过的地址（2026-11-13）：局域网和 Tailscale 可以来回切，不用每次重新记 IP。
-    val known = state.recentServers.map { it.removePrefix("http://").removePrefix("https://").trimEnd('/') }
+    val known = state.recentServers
     var server by rememberSaveable { mutableStateOf(known.firstOrNull().orEmpty()) }
-    var name by rememberSaveable { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
+    val initialLogin = remember(repo) { repo.rememberedLogin(server) }
+    var name by rememberSaveable { mutableStateOf(initialLogin?.name.orEmpty()) }
+    var password by remember { mutableStateOf(initialLogin?.takeIf { it.name == name }?.password.orEmpty()) }
+    fun changeServer(address: String) {
+        if (address == server) return
+        server = address
+        val saved = repo.rememberedLogin(address)
+        if (saved != null) name = saved.name
+        password = saved?.password.orEmpty()
+    }
     Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 32.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text("AgentGlass", style = MaterialTheme.typography.headlineMedium)
         Text("登录电脑“手机远程”里创建的独立账号，即可查看聊天、发送任务、选择模型和审批。", color = LocalAmoColors.current.dim, style = MaterialTheme.typography.bodySmall)
-        Text("登录保存在此设备并加密，覆盖安装无需重新输入；不要卸载或清除应用数据。", color = LocalAmoColors.current.dim, style = MaterialTheme.typography.bodySmall)
+        Text("登录成功后会在这台手机记住地址和账号，密码加密保存。下次登录时会自动填入。", color = LocalAmoColors.current.dim, style = MaterialTheme.typography.bodySmall)
         Spacer(Modifier.height(4.dp))
-        Field(server, { server = it }, "服务器地址", "login-server", hint = "比如 192.168.1.20:47950")
+        Field(server, ::changeServer, "服务器地址", "login-server", hint = "比如 192.168.1.20:47950")
         if (known.isNotEmpty()) {
             Text("最近用过", color = LocalAmoColors.current.dim, style = MaterialTheme.typography.bodySmall)
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                known.forEach { address -> Chip(address, server.trim().trimEnd('/') == address, null) { server = address } }
+                known.forEach { address -> Chip(address, server.trim().trimEnd('/') == address, null) { changeServer(address) } }
             }
         }
-        Field(name, { name = it }, "账号", "login-name")
-        OutlinedTextField(password, { password = it }, label = { Text("密码") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth().testTag("login-password"))
+        Field(name, { name = it; password = "" }, "账号", "login-name")
+        OutlinedTextField(password, { password = it }, label = { Text("密码") }, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), singleLine = true, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth().testTag("login-password"))
         PrimaryButton(if (state.busy) "正在登录…" else "登录", "login-submit", !state.busy && server.isNotBlank() && name.isNotBlank() && password.isNotBlank(), Modifier.fillMaxWidth()) { repo.login(server.trim(), name.trim(), password); password = "" }
         Text("地址和账号请在电脑 AgentGlass → 合作模式 → 手机远程中查看和创建；这套账号与团队账号独立，先在互通局域网连接。",color = LocalAmoColors.current.dim, style = MaterialTheme.typography.bodySmall)
     }

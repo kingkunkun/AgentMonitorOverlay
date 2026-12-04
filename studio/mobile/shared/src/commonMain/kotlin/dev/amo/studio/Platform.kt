@@ -20,14 +20,14 @@ interface Platform {
     val drafts: Prefs
     /** The client for the team server: HTTP and the devices WebSocket, with the platform's engine and timeouts. */
     fun httpClient(): HttpClient
-    /** The account key at rest, with a key that never leaves the phone's keystore (Android Keystore, iOS Keychain). */
+    /** Login credentials at rest, with a key that stays in the phone's keystore (Android Keystore, iOS Keychain). */
     fun encrypt(text: String): String
     fun decrypt(text: String): String
     /** Updating the app by itself from the team server; null where the store does it (iOS: TestFlight). */
     val updater: Updater?
 }
 
-/** Small settings: Android's SharedPreferences, iOS's NSUserDefaults. Never the account key in clear. */
+/** Small settings: Android's SharedPreferences, iOS's NSUserDefaults. Login secrets are encrypted first. */
 interface Prefs {
     fun string(key: String): String?
     fun boolean(key: String, fallback: Boolean): Boolean

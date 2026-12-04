@@ -1,6 +1,9 @@
 import { useRef, useState } from "react";
-import type { CooperationState, PhoneAccount } from "@amo-studio/protocol";
+import { PHONE_PASSWORD_MAX_LENGTH, PHONE_PASSWORD_MIN_LENGTH, type CooperationState, type PhoneAccount } from "@amo-studio/protocol";
 import { call, type HostLink } from "../host/client.js";
+
+const passwordHint = `密码（${PHONE_PASSWORD_MIN_LENGTH}–${PHONE_PASSWORD_MAX_LENGTH} 位）`;
+const validPassword = (password: string) => password.length >= PHONE_PASSWORD_MIN_LENGTH && password.length <= PHONE_PASSWORD_MAX_LENGTH;
 
 export function PhoneRemoteSettings({ link, state, busy, run }: { link: HostLink; state: CooperationState | null; busy: boolean; run(action: () => Promise<unknown>): Promise<void> }) {
   const [name, setName] = useState(""), [password, setPassword] = useState(""), [forward, setForward] = useState(false);
@@ -21,9 +24,9 @@ export function PhoneRemoteSettings({ link, state, busy, run }: { link: HostLink
     <h4>手机账号管理</h4><p className="muted">账号只能在这台电脑创建。拥有账号即可配对并接管本机聊天，请只给自己信任的手机使用。删除或停用账号会立即断开，电脑里的聊天不删除。</p>
     <div className="phone-account-create">
       <input aria-label="手机账号名称" placeholder="新手机账号" autoComplete="off" value={name} onChange={(e) => setName(e.target.value)} />
-      <input aria-label="手机账号密码" placeholder="密码（12–128 位）" type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+      <input aria-label="手机账号密码" placeholder={passwordHint} type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
       <label><input type="checkbox" checked={forward} onChange={(e) => setForward(e.target.checked)} /> 同步团队来信</label>
-      <button className="btn-primary" disabled={busy || !name.trim() || password.length < 12 || password.length > 128} onClick={() => void run(async () => { await call(link, "POST /api/cooperation/phone-accounts", {}, { name: name.trim(), password, forwardTeamInbox: forward }); setName(""); setPassword(""); setForward(false); })}>创建手机账号</button>
+      <button className="btn-primary" disabled={busy || !name.trim() || !validPassword(password)} onClick={() => void run(async () => { await call(link, "POST /api/cooperation/phone-accounts", {}, { name: name.trim(), password, forwardTeamInbox: forward }); setName(""); setPassword(""); setForward(false); })}>创建手机账号</button>
     </div>
     {(server?.accounts ?? []).map((account) => <PhoneAccountRow key={account.name} link={link} account={account} busy={busy} run={run} />)}
     </div>
@@ -38,7 +41,7 @@ function PhoneAccountRow({ link, account, busy, run }: { link: HostLink; account
     <strong>{account.name}</strong><span className="muted">{account.enabled ? "可登录" : "已停用"} · {account.devices} 台手机在线 · 全部本机聊天</span>
     <label><input type="checkbox" checked={account.forwardTeamInbox} disabled={busy} onChange={(e) => void run(() => patch({ forwardTeamInbox: e.target.checked }))} /> 同步团队来信</label>
     <div><button className="btn-ghost" disabled={busy} onClick={() => void run(() => patch({ enabled: !account.enabled }))}>{account.enabled ? "停用账号" : "启用账号"}</button>{" "}<button className="btn-ghost" disabled={busy} onClick={() => { setEditing(!editing); setPassword(""); }}>重设密码</button>{" "}<button className="btn-ghost danger" disabled={busy} onClick={() => setDeleting(!deleting)}>删除账号</button></div>
-    {editing && <div><input aria-label={`${account.name} 的新密码`} type="password" autoComplete="new-password" placeholder="新密码（12–128 位）" value={password} onChange={(e) => setPassword(e.target.value)} /><button className="btn-ghost" disabled={busy || password.length < 12 || password.length > 128} onClick={() => void run(async () => { await patch({ password }); setPassword(""); setEditing(false); })}>保存新密码并断开旧登录</button></div>}
+    {editing && <div><input aria-label={`${account.name} 的新密码`} type="password" autoComplete="new-password" placeholder={`新${passwordHint}`} value={password} onChange={(e) => setPassword(e.target.value)} /><button className="btn-ghost" disabled={busy || !validPassword(password)} onClick={() => void run(async () => { await patch({ password }); setPassword(""); setEditing(false); })}>保存新密码并断开旧登录</button></div>}
     {deleting && <div role="alert">删除“{account.name}”并断开它的手机？聊天记录保留。<button className="btn-ghost danger" disabled={busy} onClick={() => void run(() => call(link, "DELETE /api/cooperation/phone-accounts/:name", { name: account.name }))}>确认删除</button>{" "}<button className="btn-ghost" onClick={() => setDeleting(false)}>取消</button></div>}
   </div>;
 }
