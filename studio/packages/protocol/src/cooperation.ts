@@ -1,5 +1,7 @@
 // This fork keeps existing bookmark data but disables the feature at every entry point.
 export const BOOKMARKS_ENABLED: boolean = false;
+export const PHONE_PASSWORD_MIN_LENGTH = 6;
+export const PHONE_PASSWORD_MAX_LENGTH = 128;
 export interface TransferRequest { id: string; taskId: string; peer: string; path: string; createdAt: string }
 export interface PhoneAccount { name: string; enabled: boolean; forwardTeamInbox: boolean; devices: number }
 export interface CooperationState {

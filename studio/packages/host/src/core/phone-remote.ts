@@ -3,7 +3,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { networkInterfaces } from "node:os";
 import { RelayStore, startRelayServer, type RelayServer, type DeviceRef, type DeviceEvent, type NamedDevice } from "@amo-studio/relay";
-import { REMOTE_KINDS, isCommon, type HostEvent, type PhoneAccount, type CooperationState } from "@amo-studio/protocol";
+import { PHONE_PASSWORD_MAX_LENGTH, PHONE_PASSWORD_MIN_LENGTH, REMOTE_KINDS, isCommon, type HostEvent, type PhoneAccount, type CooperationState } from "@amo-studio/protocol";
 import type { HostService } from "../service.js";
 import type { Store } from "../store/store.js";
 import { PHONE_REMOTE_PREFIX } from "../store/kv-keys.js";
@@ -76,7 +76,11 @@ export class PhoneRemote {
     this.disconnect(name); this.openDb().deletePhoneMember(name);
     this.host.store.db.prepare("DELETE FROM kv WHERE key LIKE ?").run(this.namespace(name) + "%");
   }
-  private password(value: string): void { if (typeof value !== "string" || value.length < 12 || value.length > 128) throw new HostError("bad_request", "手机账号密码需为 12–128 位"); }
+  private password(value: string): void {
+    if (typeof value !== "string" || value.length < PHONE_PASSWORD_MIN_LENGTH || value.length > PHONE_PASSWORD_MAX_LENGTH) {
+      throw new HostError("bad_request", `手机账号密码需为 ${PHONE_PASSWORD_MIN_LENGTH}–${PHONE_PASSWORD_MAX_LENGTH} 位`);
+    }
+  }
   private namespace(name: string): string { return PHONE_REMOTE_PREFIX + createHash("sha256").update(name).digest("hex") + ":"; }
   scopedStore(name: string): Store {
     const prefix = this.namespace(name), store = this.host.store;
@@ -89,7 +93,7 @@ export class PhoneRemote {
   async start(lan: boolean): Promise<void> {
     await this.stop(); this.lan = lan;
     try {
-      this.server = await startRelayServer({ store: this.openDb(), localPhoneOnly: true, host: lan ? "0.0.0.0" : "127.0.0.1", port: this.port, name: "WorkStudio 手机远程", minPasswordLength: 12 });
+      this.server = await startRelayServer({ store: this.openDb(), localPhoneOnly: true, host: lan ? "0.0.0.0" : "127.0.0.1", port: this.port, name: "WorkStudio 手机远程", minPasswordLength: PHONE_PASSWORD_MIN_LENGTH });
       this.error = null;
       // Older inbox tasks also obey selected-account routing before any phone receives grants.
       try { const mapping = JSON.parse(this.host.store.getKv("cooperation.inbox")?.value ?? "{}"); for (const item of Object.values(mapping) as Array<{ taskId?: string }>) if (item?.taskId) this.markTeamInbox(item.taskId); } catch { /* a malformed legacy map grants nothing extra */ }

@@ -108,18 +108,21 @@ it("team inbox becomes a non-running chat and reaches only selected phone accoun
 
 it("reset, disable, delete, server-off and restart revoke old sessions without deleting desktop chats or team login", async () => {
   const { cooperation, host, session, task } = await setup();
-  cooperation.createPhoneAccount({ name: "never-started", password: "phone-password-123" });
+  expect(() => cooperation.createPhoneAccount({ name: "too-short", password: "abc12" })).toThrow("6–128 位");
+  cooperation.createPhoneAccount({ name: "never-started", password: "abc123" });
   cooperation.deletePhoneAccount("never-started");
   expect(cooperation.state().server.accounts).toEqual([]);
   cooperation.createPhoneAccount({ name: "owner", password: "phone-password-123" }); await cooperation.setServer(true);
   const client = await phone(cooperation, "owner");
-  cooperation.updatePhoneAccount("owner", { password: "phone-password-new-123" });
+  expect(() => cooperation.updatePhoneAccount("owner", { password: "abc12" })).toThrow("6–128 位");
+  cooperation.updatePhoneAccount("owner", { password: "abc123" });
   expect((await client.post("/api/login", { name: "owner", password: "phone-password-123" })).status).toBe(401);
   expect((await fetch(client.base + "/api/devices/pairs?device=d_test_owner", { headers: { authorization: "Bearer " + client.key } })).status).toBe(401);
+  expect((await client.post("/api/login", { name: "owner", password: "abc123" })).status).toBe(200);
   cooperation.updatePhoneAccount("owner", { enabled: false });
-  expect((await client.post("/api/login", { name: "owner", password: "phone-password-new-123" })).status).toBe(403);
+  expect((await client.post("/api/login", { name: "owner", password: "abc123" })).status).toBe(403);
   cooperation.deletePhoneAccount("owner"); expect(cooperation.state().server.accounts).toEqual([]);
-  expect((await client.post("/api/login", { name: "owner", password: "phone-password-new-123" })).status).toBe(401);
+  expect((await client.post("/api/login", { name: "owner", password: "abc123" })).status).toBe(401);
   expect(host.store.getTask(task.id)).toBeDefined(); expect(host.store.getSession(session.id)).toBeDefined();
   await cooperation.setServer(false); expect(cooperation.state().server.running).toBe(false); expect(cooperation.state().account?.name).toBe("same-name");
   await cooperation.setServer(true); expect(cooperation.state().server.accounts).toEqual([]);
