@@ -24,11 +24,19 @@ export class Cooperation {
   ownDevice(account: string): boolean { return !!this.host.teamLink.account && this.host.teamLink.account.name === account && readCooperation(this.env).syncOwnDevices; }
   taskAllowed(taskId: string): boolean {
     const imported = new Set((this.host.store.db.prepare("SELECT value FROM kv WHERE key LIKE 'claude-adopted:%'").all() as Array<{ value: string }>).map((r) => r.value));
-    return !this.host.store.listSessions({ taskId }).some((session) => {
-      const seen = new Set<string>(); let current = session;
-      while (!seen.has(current.id)) { if (imported.has(current.id)) return true; seen.add(current.id); const parent = current.parentId ? this.host.store.getSession(current.parentId) : undefined; if (!parent) break; current = parent; }
-      return false;
-    });
+    if (!imported.size) return true;
+    const stack = this.host.store.listSessions({ taskId }).map((s) => s.id);
+    const seen = new Set<string>();
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (seen.has(id)) continue;
+      if (imported.has(id)) return false;
+      seen.add(id);
+      const session = this.host.store.getSession(id);
+      if (session?.parentId) stack.push(session.parentId);
+      if (session?.forkOf) stack.push(session.forkOf.sessionId);
+    }
+    return true;
   }
   get env() { return this.host.teamLink.env; }
   initializePrivacy(): void {
@@ -41,7 +49,7 @@ export class Cooperation {
   state(): CooperationState {
     const a = this.host.teamLink.account;
     const p = readCooperation(this.env);
-    return { account: a ? { name: a.name, server: a.server } : null, recentServers: recentServers({ env: this.env }), relayEnabled: p.relayEnabled, remoteEnabled: this.host.remote.enabled(), syncOwnDevices: p.syncOwnDevices, server: { ...this.phone.state(), lan: p.serverLan }, transfers: [...this.pending.values()].map((p) => p.request) };
+    return { account: a ? { name: a.name, server: a.server } : null, recentServers: recentServers({ env: this.env }), relayEnabled: p.relayEnabled, relayAttention: this.host.teamRelay.attention(), remoteEnabled: this.host.remote.enabled(), syncOwnDevices: p.syncOwnDevices, server: { ...this.phone.state(), lan: p.serverLan }, transfers: [...this.pending.values()].map((p) => p.request) };
   }
   async account(input: { action: string; server: string; name: string; password: string; passphrase?: string }): Promise<CooperationState> {
     if (input.action !== "login" && input.action !== "register") throw new HostError("bad_request", "账号操作无效");
@@ -68,12 +76,25 @@ export class Cooperation {
       }
     }
   }
+  /** Reading status often must not fetch the contents of every unchanged thread again. */
+  inboxToMirror<T extends { id: string; lastSeq: number }>(threads: readonly T[]): T[] {
+    const a = this.host.teamLink.account;
+    if (!a) return [];
+    const mapping = this.inboxMapping();
+    return threads.filter((t) => {
+      const old = mapping[`${a.server}\n${a.name}\n${t.id}`];
+      return !old || old.seq !== t.lastSeq || !this.host.store.getTask(old.taskId);
+    });
+  }
+  private inboxMapping(): Record<string, { taskId: string; seq: number }> {
+    return JSON.parse(this.host.store.getKv("cooperation.inbox")?.value ?? "{}") as Record<string, { taskId: string; seq: number }>;
+  }
   async mirrorInbox(threadId: string, title: string, seq: number, text: string): Promise<void> {
     if (!readCooperation(this.env).relayEnabled) return;
     const a = this.host.teamLink.account;
     if (!a) return;
     const key = `${a.server}\n${a.name}\n${threadId}`;
-    const mapping = JSON.parse(this.host.store.getKv("cooperation.inbox")?.value ?? "{}") as Record<string, { taskId: string; seq: number }>;
+    const mapping = this.inboxMapping();
     const old = mapping[key];
     if (old?.seq === seq && this.host.store.getTask(old.taskId)) return;
     let taskId = old?.taskId;

@@ -5,6 +5,27 @@ export const SCRATCHPAD_MAX_PAGES = 9;
 export const SCRATCHPAD_DEFAULT_PAGES = 3;
 export const SCRATCHPAD_MAX_TEXT = 200_000;
 export const SCRATCHPAD_MAX_IMAGES = 20;
+export const NOTE_RECORD_MAX_FILES = 20;
+
+export interface NoteRecordFile {
+  id: string;
+  name: string;
+  size: number;
+}
+
+/** A standalone Notes entry. The old pages did not store individual creation times. */
+export interface NoteRecord {
+  id: string;
+  text: string;
+  attachments: string[];
+  files?: NoteRecordFile[];
+  createdAt: string | null;
+}
+
+export interface NoteRecordList {
+  folder: string;
+  records: NoteRecord[];
+}
 
 /**
  * The default keyboard shortcut. It was old AMO's Ctrl+Alt+Space until 2026-10-26, when 豆包输入法 (whose voice key

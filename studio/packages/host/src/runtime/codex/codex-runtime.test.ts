@@ -1,13 +1,15 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Attachment, HostEvent, ModelProfile, Session, SessionItem, Workspace } from "@amo-studio/protocol";
 import { Store } from "../../store/store.js";
 import { describeReview, CodexRuntime } from "./codex-runtime.js";
 import { FakeServers } from "./fake-servers.test-support.js";
-import { CodexRpcClient } from "./rpc-client.js";
+import { CodexRpcClient, RpcError } from "./rpc-client.js";
+import { LOCAL_CODEX_PROXY } from "./local-proxy.js";
 
 const PROFILES: ModelProfile[] = [
   { id: "p-ds", label: "DS", runtime: "codex", provider: "amo-ds", model: "ds-model" },
   { id: "p-default", label: "Default", runtime: "codex", provider: null, model: null },
+  { id: "codex-default", label: "GPT", runtime: "codex", provider: LOCAL_CODEX_PROXY, model: null },
 ];
 
 let store: Store;
@@ -58,6 +60,36 @@ describe("CodexRuntime", () => {
     expect(fake.threads.get(s.runtimeRef!)!.modelProvider).toBe("amo-ds");
   });
 
+  it("loads a thread again before a turn when its AMO tools are out of date: unsubscribed, unloaded, resumed (AMO MCP 瘦身, 2026-11-26)", async () => {
+    let stale = false;
+    const asked: string[] = [];
+    // The client lists again a moment after resume answers: the turn waits for that (R3-9).
+    let callsWhenListed = -1;
+    const amoToolsListed = () => new Promise<boolean>((r) => setTimeout(() => ((callsWhenListed = methods().length), r(true)), 50));
+    const own = new CodexRuntime({ store, servers, profiles: PROFILES, amoToolsStale: (id) => (asked.push(id), stale), amoToolsListed });
+    // A thread with no turn yet cannot be resumed (no rollout): not even asked.
+    const s = await own.startSession({ taskId, topicId: null, profileId: "p-ds", workspace });
+    const fake = servers.fakes.get("p-ds")!;
+    const methods = () => fake.calls.map((c) => c.method).filter((m) => m.startsWith("thread/") || m === "turn/start");
+    await own.sendMessage(s.id, "one");
+    await until(idle(s.id), "first turn");
+    expect(asked).toEqual([]);
+    // Up to date: asked, nothing done.
+    const before = methods().length;
+    await own.sendMessage(s.id, "two");
+    await until(() => lastAgent(s.id)?.markdown === "FAKE: two" && idle(s.id)(), "second turn");
+    expect(asked).toEqual([s.id]);
+    expect(methods().slice(before)).toEqual(["turn/start"]);
+    // Out of date: unsubscribed (the fake unloads it, thread/closed), resumed, then the turn — on the same thread.
+    stale = true;
+    const at = methods().length;
+    await own.sendMessage(s.id, "three");
+    await until(() => lastAgent(s.id)?.markdown === "FAKE: three" && idle(s.id)(), "third turn");
+    expect(methods().slice(at)).toEqual(["thread/unsubscribe", "thread/resume", "turn/start"]);
+    expect(methods().slice(at, callsWhenListed)).toEqual(["thread/unsubscribe", "thread/resume"]);
+    expect(session(s.id).runtimeRef).toBe(s.runtimeRef);
+  });
+
   it("says which MCP servers that are on Codex cannot take (SSE), instead of leaving them out unsaid (2026-11-09)", async () => {
     (servers as FakeServers & { unsupportedMcp(): Array<{ name: string; type: string }> }).unsupportedMcp = () => [{ name: "gorilla-canvas", type: "sse" }];
     const s = await runtime.startSession({ taskId, topicId: null, profileId: "p-ds", workspace });
@@ -87,6 +119,23 @@ describe("CodexRuntime", () => {
     expect(session(s.id).options).toEqual({ fast: true, model: "fake-slow" });
   });
 
+  it("keeps whose word a message is on its row: one that starts a turn, a steered one, one typed in the attached terminal (R4-27)", async () => {
+    const s = await runtime.startSession({ taskId, topicId: null, profileId: "p-ds", workspace, text: "[[busy: 1500]]", by: { kind: "session", sessionId: "s-lead" } });
+    await until(() => items(s.id).some((i) => i.type === "tool" && i.status === "running"), "the command");
+    await runtime.sendMessage(s.id, "插一句", [], { by: { kind: "person" } });
+    await until(() => items(s.id).some((i) => i.type === "user" && i.text === "插一句" && !i.delivery) && idle(s.id)(), "idle");
+    await runtime.sendMessage(s.id, "没说是谁");
+    await until(() => items(s.id).some((i) => i.type === "user" && i.text === "没说是谁") && idle(s.id)(), "idle 2");
+    // Studio's own messages stay what they are while a terminal shares the session; only the terminal's are the person's.
+    runtime.setWriter(s.id, "terminal-shared");
+    const { url, token, threadId } = await runtime.attachInfo(s.id);
+    const tui = await CodexRpcClient.connect({ url, token });
+    await tui.request("turn/start", { threadId, input: [{ type: "text", text: "终端里打的", text_elements: [] }] });
+    await until(() => items(s.id).some((i) => i.type === "user" && i.text === "终端里打的") && idle(s.id)(), "the terminal's turn");
+    tui.close();
+    expect(items(s.id).flatMap((i) => (i.type === "user" ? [[i.text, i.by?.kind]] : []))).toEqual([["[[busy: 1500]]", "session"], ["插一句", "person"], ["没说是谁", undefined], ["终端里打的", "person"]]);
+  });
+
   it("never sends a speed tier on a profile whose models have none (DeepSeek)", async () => {
     const s = await runtime.startSession({ taskId, topicId: null, profileId: "p-ds", workspace, text: "one", options: { fast: true } });
     await until(idle(s.id), "idle");
@@ -106,6 +155,34 @@ describe("CodexRuntime", () => {
     expect(items(s.id).find((i) => i.type === "tool")).toMatchObject({ name: "shell", status: "completed" });
     expect(lastAgent(s.id)!.markdown).toBe("FAKE-RAN");
     await expect(runtime.respondApproval(s.id, "0", "decline")).rejects.toThrow(/not pending/);
+  });
+
+  it("lets through what the person's rules allow, without waiting (R5-3)", async () => {
+    const asked: unknown[] = [];
+    // Servers of its own: the other runtime of this file would take the request too.
+    const own = new FakeServers(PROFILES);
+    const ruled = new CodexRuntime({ store, servers: own, profiles: PROFILES, approvalRules: (ask) => (asked.push(ask), ask.text === "git status" ? [{ id: "pr-1", label: "git status …" }] : null) });
+    const s = await ruled.startSession({ taskId, topicId: null, profileId: "p-ds", workspace, text: "[[shell: git status]]" });
+    await until(idle(s.id), "idle");
+    expect(items(s.id).find((i) => i.type === "approval")).toMatchObject({ state: "accepted", rules: [{ id: "pr-1", label: "git status …" }] });
+    expect(lastAgent(s.id)!.markdown).toBe("FAKE-RAN");
+    expect(asked).toEqual([expect.objectContaining({ sessionId: s.id, kind: "command", text: "git status", shell: null, cwd: workspace.path })]);
+    // Not allowed: the person is asked as before.
+    await ruled.sendMessage(s.id, "[[shell: git push]]");
+    await until(() => session(s.id).status === "awaiting-approval", "awaiting-approval");
+    expect(items(s.id).filter((i) => i.type === "approval").at(-1)).toMatchObject({ state: "pending" });
+    await own.close();
+  });
+
+  it("asks in 帮我审批 even what a rule allows: the review agent wanted the person (R5-3)", async () => {
+    const asked: unknown[] = [];
+    const own = new FakeServers(PROFILES);
+    const ruled = new CodexRuntime({ store, servers: own, profiles: PROFILES, approvalRules: (ask) => (asked.push(ask), [{ id: "pr-1", label: "git status …" }]) });
+    const s = await ruled.startSession({ taskId, topicId: null, profileId: "p-ds", workspace, text: "[[shell: git status]]", options: { permission: "auto-review" } });
+    await until(() => session(s.id).status === "awaiting-approval", "awaiting-approval");
+    expect(items(s.id).find((i) => i.type === "approval")).toMatchObject({ state: "pending" });
+    expect(asked).toEqual([]);
+    await own.close();
   });
 
   it("完全访问 chosen mid-turn accepts what the turn waits for, and what it asks next (2026-10-22)", async () => {
@@ -160,6 +237,18 @@ describe("CodexRuntime", () => {
     expect(store.listSessions({ taskId }).filter((x) => x.kind === "fork")).toHaveLength(1);
     expect(servers.fakes.get("p-ds")!.threads.get(fork.runtimeRef!)!.modelProvider).toBe("amo-ds");
     expect(items(fork.id).some((i) => i.type === "notice")).toBe(false);
+  });
+
+  it("forks through a chosen turn, as a peer with its own title and options (分支, 2026-11-10)", async () => {
+    const s = await runtime.startSession({ taskId, topicId: null, profileId: "p-ds", workspace, text: "first" });
+    await until(idle(s.id), "first");
+    await runtime.sendMessage(s.id, "second");
+    await until(() => items(s.id).filter((i) => i.type === "turn" && i.state === "completed").length === 2, "second");
+    const first = items(s.id).find((i) => i.type === "turn")!;
+    const fork = await runtime.fork(s.id, { through: { turnId: first.type === "turn" ? first.turnId : "" }, peer: true, title: "只到第一轮", options: { effort: "low" } });
+    expect(fork).toMatchObject({ kind: "main", parentId: null, title: "只到第一轮", options: { effort: "low" } });
+    expect(servers.fakes.get("p-ds")!.threads.get(fork.runtimeRef!)!.turns).toHaveLength(1);
+    expect(servers.fakes.get("p-ds")!.threads.get(s.runtimeRef!)!.turns).toHaveLength(2);
   });
 
   it("adopts a fork made by another client and warns when its provider drifted", async () => {
@@ -251,6 +340,22 @@ describe("CodexRuntime", () => {
     expect(items(s.id).filter((i) => i.type === "user" && i.delivery)).toEqual([]);
   });
 
+  it("a message taken on to the next turn brings the thread to its AMO tools first, as a turn sent does (R3-9)", async () => {
+    let stale = false;
+    const own = new CodexRuntime({ store, servers, profiles: PROFILES, amoToolsStale: () => stale, amoToolsListed: async () => true });
+    const s = await own.startSession({ taskId, topicId: null, profileId: "p-ds", workspace, text: `[[busy: 10000]]` });
+    await until(() => items(s.id).some((i) => i.type === "tool" && i.status === "running"), "command running");
+    expect(await own.sendMessage(s.id, "after the load")).toEqual({ mode: "steer" });
+    // The running turn loaded a group meanwhile: the message it never read goes on with the new list.
+    stale = true;
+    const fake = servers.fakes.get("p-ds")!;
+    const methods = () => fake.calls.map((c) => c.method).filter((m) => m.startsWith("thread/") || m === "turn/start");
+    const at = methods().length;
+    await own.interrupt(s.id);
+    await until(() => idle(s.id)() && lastAgent(s.id)?.markdown === "FAKE: after the load", "taken on", 4000);
+    expect(methods().slice(at)).toEqual(["thread/unsubscribe", "thread/resume", "turn/start"]);
+  });
+
   it("重新发送 sends a message Codex never read as the same row", async () => {
     const s = await runtime.startSession({ taskId, topicId: null, profileId: "p-ds", workspace, text: "hello" });
     await until(idle(s.id), "idle");
@@ -330,6 +435,15 @@ describe("CodexRuntime", () => {
     expect(usage).toMatchObject({ note: null, windows: [{ label: "5 小时", usedPercent: 32 }, { label: "每周", usedPercent: 8 }] });
     expect(fake.calls.map((c) => c.method).filter((m) => m.startsWith("account/"))).toEqual(["account/rateLimits/read", "account/read", "account/rateLimits/read"]);
     expect(fake.calls.find((c) => c.method === "account/read")!.params).toEqual({ refreshToken: true });
+  });
+
+  it("reads the local ChatGPT quota with an older CLI when the model uses OpenCodex", async () => {
+    const { client } = await servers.ensure("codex-default");
+    const request = vi.spyOn(client, "request").mockRejectedValueOnce(new RpcError("account/rateLimits/read", -32600, "invalid type: map, expected unit"));
+    expect(await runtime.usage("codex-default", true)).toMatchObject({ windows: [{ usedPercent: 32 }, { usedPercent: 8 }] });
+    expect(request).toHaveBeenLastCalledWith("account/rateLimits/read", undefined);
+    expect(runtime.cachedUsage("codex-default")).toBeNull();
+    expect(await runtime.usage("p-ds", true)).toBeNull();
   });
 });
 

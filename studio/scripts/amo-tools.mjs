@@ -16,8 +16,7 @@ export const studio = resolve(dirname(fileURLToPath(import.meta.url)), "..");
  * of them as a change of the tool) }
  */
 export const TOOLS = {
-  // The executable and archive names are also used by existing launchers and release tooling.
-  studio: { name: "WorkStudio", displayName: "AgentGlass", zip: "AMO-Studio", pkg: "app", description: "AgentGlass", platform: true, packages: ["app", "host", "protocol", "locate", "account", "relay", "relay-app", "traymenu", "ui", "reviewer", "notes"] },
+  studio: { name: "WorkStudio", zip: "AMO-Studio", pkg: "app", description: "合流工作台", platform: true, packages: ["app", "host", "protocol", "locate", "account", "relay", "relay-app", "traymenu", "ui", "reviewer", "notes"] },
   reviewer: { name: "AMO Reviewer", zip: "AMO-Reviewer", pkg: "reviewer", description: "AMO Reviewer", platform: true, packages: ["reviewer", "host", "protocol", "locate", "account", "relay", "ui"] },
   notes: { name: "AMO Notes", zip: "AMO-Notes", pkg: "notes", description: "AMO 便签", platform: true, packages: ["notes", "protocol", "account", "ui"] },
   // The platform publishes itself the same way (2026-10-28); its first download is the zip on the service's page.
@@ -26,7 +25,9 @@ export const TOOLS = {
   // comes from its service (relay-release.mjs). The portable zip (relay-release --shell) is for clients unpacked by hand.
   // locate (2026-11-03): @amo-studio/relay needs @amo-studio/locate/download since the tool mirror (its index loads
   // server.js → mirror.js), so without it the client could not start; scripts/check-package.mjs found it.
-  relay: { name: "AMO Relay", zip: "AMO-Relay", pkg: "relay-app", description: "AMO 中转", platform: true, packages: ["relay-app", "relay", "locate", "account", "traymenu"] },
+  // protocol (2026-11-25): relay's cowork-protocol re-exports @amo-studio/protocol/matters since the 事项 (48203ee8);
+  // check-package stopped relay-service's shell zip on it.
+  relay: { name: "AMO Relay", zip: "AMO-Relay", pkg: "relay-app", description: "AMO 中转", platform: true, packages: ["relay-app", "relay", "protocol", "locate", "account", "traymenu"] },
 };
 
 export function tool(id) {

@@ -26,7 +26,7 @@ export interface NotesInfo {
   folder: string;
   defaultFolder: string;
   cacheDir: string;
-  usage: { pages: number; images: number; cache: number };
+  usage: { pages: number; images: number; files?: number; cache: number };
   shortcut: { wanted: string; active: string; error: string | null };
 }
 

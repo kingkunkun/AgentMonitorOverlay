@@ -1,4 +1,4 @@
-import { inTurn, type SessionOptions, type HostErrorCode, type HostEvent, type Session } from "@amo-studio/protocol";
+import { inTurn, readOrchestratorOptions, type SessionOptions, type HostErrorCode, type HostEvent, type Session } from "@amo-studio/protocol";
 
 /** Env var that carries the app-server token into an attached terminal; never put the token itself on a command line. */
 export const TERMINAL_TOKEN_ENV = "AMO_STUDIO_CODEX_TOKEN";
@@ -16,11 +16,22 @@ export const TEAM_AUTO_SEND_KEY = "settings:team-auto-send";
 export const QUOTA_DISPLAY_KEY = "settings:quota-display";
 /** 设置 → 模型 → 快速选择: the model tiles, in order. */
 export const QUICK_MODELS_KEY = "settings:quick-models";
+/** 设置 → 模型 → 显示模型 (2026-12-01): per profile, the models the model pickers leave out. */
+export const HIDDEN_MODELS_KEY = "settings:hidden-models";
+/** How many model ids one profile may hide: far more than any CLI lists, and a bound for what the Host stores. */
+export const MAX_HIDDEN_MODELS = 500;
 /** 设置 → 子会话: the person's notes on models as sub-sessions (2026-10-26). */
 export const SUBSESSION_NOTES_KEY = "settings:subsession-notes";
 /** 项目分组: the left column's project groups. */
 export const PROJECT_GROUPS_KEY = "settings:project-groups";
 export const TOPIC_GROUPS_KEY = "settings:topic-groups";
+/** 任务列表 (2026-12-01, plans/done/task-list.md): the 看板 tab shown, 快捷标签, 钉住的任务, 自动命名. */
+export const SHOW_BOARD_KEY = "settings:show-board";
+/** The left column's 专题, 小队 and 项目, in order (R5-10): JSON list of NavSection. */
+export const NAV_SECTIONS_KEY = "settings:nav-sections";
+export const QUICK_FILTERS_KEY = "settings:quick-filters";
+export const PINNED_TASKS_KEY = "settings:pinned-tasks";
+export const AUTO_TITLE_KEY = "settings:auto-title";
 export const MAX_PRESETS = 30;
 
 /**
@@ -61,9 +72,22 @@ export function sessionOptions(v: unknown): SessionOptions {
   if (permission) out.permission = permission;
   if (typeof o.fast === "boolean") out.fast = o.fast;
   if (typeof o.plan === "boolean") out.plan = o.plan;
+  if (o.orchestrator != null) {
+    const pair = readOrchestratorOptions(o.orchestrator, model);
+    if (!pair) throw new HostError("bad_request", "请选择 Orchestrator，并设置有效的规划模型、执行模型和思考强度。");
+    out.orchestrator = pair;
+  }
   if (o.mcp && typeof o.mcp === "object" && !Array.isArray(o.mcp)) {
     const mcp = Object.fromEntries(Object.entries(o.mcp).filter(([, v]) => typeof v === "boolean")) as Record<string, boolean>;
     if (Object.keys(mcp).length) out.mcp = mcp;
+  }
+  // AMO MCP 瘦身 (2026-11-26): group ids as given; mcp/groups.ts ignores ones it does not know (session_start checks them).
+  if (o.tools && typeof o.tools === "object" && !Array.isArray(o.tools)) {
+    const t = o.tools as Record<string, unknown>;
+    const ids = (v: unknown): string[] | undefined => (Array.isArray(v) ? [...new Set(v.filter((x): x is string => typeof x === "string" && /^[a-z]{1,30}$/.test(x)))].slice(0, 30) : undefined);
+    const only = ids(t.only);
+    const add = ids(t.add);
+    if (only || add?.length) out.tools = { ...(only ? { only } : {}), ...(add?.length ? { add } : {}) };
   }
   return out;
 }
@@ -71,7 +95,12 @@ export function sessionOptions(v: unknown): SessionOptions {
 // Application layer behind the Host API. HTTP handlers stay thin and call into this.
 
 export class HostError extends Error {
-  constructor(readonly code: HostErrorCode, message: string) {
+  /** `detail`: the raw words behind `message` (a tool's own error), for a 详情 the person can open (R5-11). */
+  constructor(
+    readonly code: HostErrorCode,
+    message: string,
+    readonly detail?: string,
+  ) {
     super(message);
     this.name = "HostError";
   }
@@ -104,3 +133,9 @@ export function boundedText(value: unknown, field: string, max: number): string 
  * 2026-11-03 (a computer that never had old AMO had no way to set it; 设置 → 模型 → DeepSeek).
  */
 export const WRITABLE_CREDENTIALS = new Set<string>(["deepseek-v4"]);
+
+/**
+ * 叫醒条件 (R3-4 A3, 2026-12-03, plans/desk-squads.md): a session reporting back only at a handoff (handoff_submit) or
+ * when stuck — kept beside its reportTo; absent: each turn, as before.
+ */
+export const REPORT_WHEN_KEY = "report-when:";

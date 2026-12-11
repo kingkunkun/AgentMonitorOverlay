@@ -12,6 +12,7 @@ import { useVsCode } from "./FileLinks.js";
 import { fileName, folderOf } from "./paths.js";
 import { openViewer } from "../viewer/open.js";
 import { readStored, writeStored } from "../lib/stored.js";
+import { ImageView } from "../viewer/ImageView.js";
 
 // The quick look (stage 12, S12-C, after DSH's document preview): a file beside the conversation without leaving it.
 // Code with line numbers and colours, scrolled to and marking a line; Markdown rendered or as source; images; a
@@ -28,6 +29,8 @@ export interface FilePreviewProps {
   column?: number | undefined;
   /** A change to show first (本轮改动); "打开文件" switches to the file as it is now. */
   diff?: FileDiff | undefined;
+  /** Whose viewer window 在查看器中打开 uses (R4-20). */
+  sessionId?: string | null;
   onClose(): void;
   /** More buttons for the header (after 复制路径). */
   extraActions?: ReactNode;
@@ -101,9 +104,8 @@ export function FileContent({
 }) {
   if (isImage(file.path))
     return (
-      <div className="fp-image">
-        <img src={`${rawFileUrl(link, file)}&v=${reload}`} alt={fileName(file.path)} data-testid="file-preview-image" />
-      </div>
+      // 图片缩放、拖拽、右键另存为 (2026-11-11): fitted when it opens, zoomed and dragged as in an image viewer.
+      <ImageView url={`${rawFileUrl(link, file)}&v=${reload}`} name={fileName(file.path)} imgTestId="file-preview-image" />
     );
   if (loaded.state === "loading") return <div className="fp-empty">读取中…</div>;
   if (loaded.state === "error")
@@ -125,7 +127,7 @@ export function FileContent({
   return <CodeView key={`${loaded.file.path}#${reload}`} text={loaded.file.text} path={file.path} line={line} endLine={endLine} />;
 }
 
-export function FilePreview({ link, file, line, endLine, column, diff, onClose, extraActions }: FilePreviewProps) {
+export function FilePreview({ link, file, line, endLine, column, diff, sessionId, onClose, extraActions }: FilePreviewProps) {
   const vscode = useVsCode(link);
   const panel = useRef<HTMLElement>(null);
   const [ratio, setRatio] = useState(savedRatio);
@@ -245,7 +247,7 @@ export function FilePreview({ link, file, line, endLine, column, diff, onClose, 
           type="button"
           className="btn-ghost small"
           title="在单独的查看器窗口里打开，可以写批注"
-          onClick={() => openViewer({ path: file.path, ...(file.workspaceId ? { workspaceId: file.workspaceId } : {}), ...(mode === "file" && at.line ? { line: at.line } : {}) })}
+          onClick={() => openViewer({ path: file.path, ...(sessionId ? { sessionId } : {}), ...(file.workspaceId ? { workspaceId: file.workspaceId } : {}), ...(mode === "file" && at.line ? { line: at.line } : {}) })}
           data-testid="fp-viewer"
         >
           在查看器中打开

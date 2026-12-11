@@ -1,16 +1,16 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { Protector } from "@amo-studio/account";
-import { listenInStudioRange, removeTempDir, startFakePlatformServer, type FakePlatformServer } from "@amo-studio/testkit";
+import { listenInStudioRange, removeTempDir, standInPort, startFakePlatformServer, type FakePlatformServer } from "@amo-studio/testkit";
 import { PlatformClient } from "./client.js";
 import { planLaunch, type LaunchSpec } from "./launch.js";
 import { trayMenu } from "./tray.js";
 import { FOCUS_RECHECK_MS, Platform, type PlatformOptions } from "./platform.js";
 import { channelFromArgs } from "./settings.js";
-import { sessionCount, stopStudio, studioHealth, studioRestart, waitForExit, type StudioStop } from "./system.js";
+import { sessionCount, stopStudio, studioHealth, studioRestart, parseProcesses, runningProcesses, waitForExit, type ProcessInfo, type StudioStop } from "./system.js";
 
 const fake: Protector = { protect: async (t) => Buffer.from(t).toString("base64"), unprotect: async (d) => Buffer.from(d, "base64").toString() };
 
@@ -262,10 +262,11 @@ describe("Platform", () => {
   // started — before asking Windows. Uses the relay published above.
   it("正在运行 and 关闭 go by what the tool says of itself and what the platform started; Windows only for the rest", async () => {
     let scans = 0;
+    let list: ProcessInfo[] = [];
     let exited: (left: number[]) => void = () => undefined;
     const { platform, env } = make({
       extra: {
-        runningPaths: async () => (scans++, []),
+        processes: async () => (scans++, list),
         launch: async () => process.pid,
         waitForExit: () => new Promise<number[]>((r) => (exited = r)),
       },
@@ -304,6 +305,18 @@ describe("Platform", () => {
     expect(await platform.open("relay")).toEqual({ ok: true });
     expect(relay().running).toBe(true);
     expect(JSON.parse(readFileSync(join(env.AMO_HOME, "launched.json"), "utf8")).relay).toEqual([{ pid: process.pid, exe: expect.stringMatching(/\\relay\\0\.9\.0\\AMO Relay\.exe$/) }]);
+    // Its pid is another program's by now (R4-4, 2026-12-07; here this test's process): not running, and 关闭 does not
+    // wait for that program. The program itself, also elevated (Windows tells no path then), counts; in the same list
+    // from another folder it does not.
+    const started = (JSON.parse(readFileSync(join(env.AMO_HOME, "launched.json"), "utf8")) as { relay: Array<{ exe: string }> }).relay[0]!.exe;
+    for (const [name, path, runs] of [["node.exe", process.execPath, false], ["AMO Relay.exe", null, true], ["svchost.exe", null, false], ["AMO Relay.exe", started, true], ["AMO Relay.exe", join(root, "elsewhere", "AMO Relay.exe"), false]] as const) {
+      list = [{ pid: process.pid, name, path, started: null }];
+      await platform.refresh();
+      expect([name, path, relay().running]).toEqual([name, path, runs]);
+    }
+    expect(await platform.close("relay")).toEqual({ ok: true });
+    expect(relay().result).toBeNull();
+    list = [];
     // A record outside the tool's folder (a relay unpacked by hand, Studio from the sources) does not count.
     writeFileSync(join(env.AMO_HOME, "launched.json"), "{}");
     writeFileSync(join(home, "running.json"), JSON.stringify({ pid: process.pid, exe: join(root, "elsewhere", "AMO Relay.exe") }));
@@ -313,6 +326,14 @@ describe("Platform", () => {
 });
 
 describe("launch and the machine", () => {
+  it("the running processes: pid, name and path of each; one Windows tells no path of has none", async () => {
+    expect(parseProcesses("4||System|\r\n812|2026-12-07T10:00:00.0000000Z|AMO 中转.exe|D:\\工具\\AMO 中转.exe\r\n\r\nnoise\r\n")).toEqual([{ pid: 4, name: "System", path: null, started: null }, { pid: 812, name: "AMO 中转.exe", path: "D:\\工具\\AMO 中转.exe", started: Date.parse("2026-12-07T10:00:00.000Z") }]);
+    if (process.platform !== "win32") return;
+    const own = (await runningProcesses()).find((p) => p.pid === process.pid);
+    expect(own).toEqual({ pid: process.pid, name: "node.exe", path: expect.stringMatching(/\\node\.exe$/i), started: expect.any(Number) });
+    expect(Math.abs(own!.started! - performance.timeOrigin)).toBeLessThan(10_000);
+  }, 30_000);
+
   it("plans a start: the real version folder, Studio's data dir, the platform's own variables dropped", () => {
     root = mkdtempSync(join(tmpdir(), "amo-platform-launch-"));
     mkdirSync(join(root, "1.0.0"));
@@ -481,18 +502,27 @@ describe("launch and the machine", () => {
 
   it("the Studio card: the Host's state and version; 重启 Studio — refused while sessions are at work, else the old one stops and the installed one opens (2026-10-29)", async () => {
     let health: Record<string, unknown> = { ok: true, pid: 4242, running: 0, version: "0.8.0" };
-    // The Host is a stand-in at 127.0.0.1:47999; the team server's requests go out for real.
+    // The Host is a stand-in (nothing listens there): its address answers from here, the team server's requests go out
+    // for real. Its port must not be the fake team server's (2026-11-16): that one takes a random free port of
+    // the spare range, and when it got its last one — this stand-in's fixed port until now — its own requests were answered from
+    // here with the Host's health, so 登录 said 「这个地址上不是 AMO 的团队服务器」 and the tool list stayed empty. One run
+    // in 50, and again on the retry (the server is started once for the file): 自动打包 of Studio 0.9.43 and 0.9.72.
+    const hostPort = standInPort(server.url);
+    const hostUrl = `http://127.0.0.1:${hostPort}`;
     const routed = ((url: string | URL, init?: RequestInit) =>
-      String(url).startsWith("http://127.0.0.1:47999/") ? Promise.resolve(new Response(JSON.stringify(health), { status: 200, headers: { "content-type": "application/json" } })) : fetch(url, init)) as typeof fetch;
+      String(url).startsWith(`${hostUrl}/`) ?Promise.resolve(new Response(JSON.stringify(health), { status: 200, headers: { "content-type": "application/json" } })) : fetch(url, init)) as typeof fetch;
     let stop: StudioStop = { ok: false, reason: "running", running: 1 };
     let left: number[] = [];
     const waited: Array<readonly number[]> = [];
     const killed: number[] = [];
     // While the restart waits: 打开 and 关闭 are refused (2026-11-05).
     let duringWait: Array<{ ok: boolean }> = [];
+    // Who has the old shell's pid, as Windows says.
+    let holder: ProcessInfo[] = [];
     const { platform, launched, picks, running } = make({
       extra: {
         fetch: routed,
+        processes: async () => [...holder, ...running.map((path) => ({ pid: 0, name: basename(path), path, started: null }))],
         stopStudio: async () => stop,
         waitForExit: async (pids) => {
           waited.push(pids);
@@ -510,14 +540,19 @@ describe("launch and the machine", () => {
     await platform.install("studio");
     // 2026-11-05 自动打包（Studio 0.9.43）里这条两次都失败在下面的 card().studio 上（card() 是 undefined），单独跑、全量重跑都过：
     // 登录或取频道没成功时工具列表是空的。先把它们说出来，下次失败能看出是哪一步。
+    // 2026-11-15 自动打包（Studio 0.9.72）里它又两次都失败了，但问题页只留错误的第一行，vitest 把对象缩成「{ …(4) }」，还是看不出是哪一步：
+    // 把实际的值（连同连接和安装的提示）放进断言的说明里，它在第一行。
+    // 2026-11-16 找到原因了（上面 hostPort 的说明：假团队服务器正好拿到 47999）；这条断言留着，别的原因再出现时照样能看出是哪一步。
     const before = platform.view();
-    expect({ loginError: before.loginError, connection: before.connection.state, tools: before.tools.map((t) => t.id), installed: before.tools.find((t) => t.id === "studio")?.installed }).toEqual({ loginError: null, connection: "online", tools: expect.arrayContaining(["studio"]), installed: "0.9.0" });
+    const studioTool = before.tools.find((t) => t.id === "studio");
+    const seen = { loginError: before.loginError, connection: before.connection, tools: before.tools.map((t) => t.id), installed: studioTool?.installed, result: studioTool?.result ?? null };
+    expect({ loginError: before.loginError, connection: before.connection.state, tools: before.tools.map((t) => t.id), installed: studioTool?.installed }, `登录、安装之后：${JSON.stringify(seen)}`).toEqual({ loginError: null, connection: "online", tools: expect.arrayContaining(["studio"]), installed: "0.9.0" });
     const card = () => platform.view().tools.find((t) => t.id === "studio")!;
     // No data dir: nothing to ask.
     expect(card().studio).toEqual({ hostUp: false, sessions: null, version: null, restart: "none", restarting: false });
     const data = join(root, "studio-data");
     mkdirSync(data, { recursive: true });
-    writeFileSync(join(data, "host.json"), JSON.stringify({ url: "http://127.0.0.1:47999", port: 47999, pid: 4242 }));
+    writeFileSync(join(data, "host.json"), JSON.stringify({ url: hostUrl, port: hostPort, pid: 4242 }));
     picks.push(data);
     await platform.pickStudioDataDir();
     expect(card().studio).toEqual({ hostUp: true, sessions: 0, version: "0.8.0", restart: "ready", restarting: false });
@@ -563,10 +598,37 @@ describe("launch and the machine", () => {
     expect(card().studio).toEqual({ hostUp: true, sessions: 0, version: "0.9.0", restart: "none", restarting: false });
     // 2026-11-05: the Host is gone, its shell hangs (windows closed, the process left): ended, and the new one opens.
     left = [4343];
+    const oldExe = "D:\\apps\\studio\\0.8.0\\AMO Studio.exe";
+    const at = Date.parse("2026-12-07T10:00:00.000Z");
+    writeFileSync(join(data, "shell.json"), JSON.stringify({ pid: 4343, exe: oldExe, startedAt: new Date(at).toISOString() }));
+    const oldShell: ProcessInfo = { pid: 4343, name: "AMO Studio.exe", path: oldExe, started: at - 1500 };
+    holder = [oldShell];
     await platform.restartStudio();
     expect(killed).toEqual([4343]);
     expect(launched).toHaveLength(2);
     expect(card().result).toEqual({ tone: "ok", text: "已重启 Studio，现在是 0.9.0（旧的 Studio 关掉窗口后 10 秒没退出，平台把它结束了；会话在后台里，不受影响）" });
+    // R4-4 (2026-12-07): the pid in a crashed shell's shell.json is another program's by now, or a later process of the
+    // same Studio: not ended, the new one opens.
+    for (const other of [{ ...oldShell, name: "notepad.exe", path: "C:\\Windows\\notepad.exe" }, { ...oldShell, started: at + 60_000 }]) {
+      left = [4343];
+      holder = [other];
+      launched.length = 0;
+      await platform.restartStudio();
+      expect(killed).toEqual([4343]);
+      expect(launched).toHaveLength(1);
+      expect(card().result).toEqual({ tone: "ok", text: "已重启 Studio，现在是 0.9.0" });
+    }
+    // Not sure — Windows does not answer, tells no path or no time, another folder's Studio —: nothing is ended, and the
+    // person is told.
+    for (const unsure of [[], [{ ...oldShell, path: null }], [{ ...oldShell, started: null }], [{ ...oldShell, path: oldExe.replace("0.8.0", "0.7.0") }]]) {
+      left = [4343];
+      holder = unsure;
+      await platform.restartStudio();
+      expect(killed).toEqual([4343]);
+      expect(launched).toHaveLength(1);
+      expect(card().result).toMatchObject({ tone: "error", text: expect.stringContaining("旧的 Studio 还没退出（进程 4343") });
+    }
+    holder = [];
     // A Host too old to say its version.
     health = { ok: true, pid: 5000, running: 0 };
     await platform.refreshStudio();

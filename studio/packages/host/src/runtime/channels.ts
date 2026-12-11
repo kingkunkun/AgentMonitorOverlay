@@ -2,10 +2,10 @@ import { randomBytes } from "node:crypto";
 import { AMO_CHANNEL_KEYS, CHANNEL_MODELS_MAX, type BalanceConfig, type BalanceTemplate, type ChannelInput, type ChannelKind, type ModelChannel, type ModelOption, type ModelProfile } from "@amo-studio/protocol";
 import type { ClaudeProviderDef } from "./claude/claude-env.js";
 import { CLAUDE_BUILTIN_MODELS, CLAUDE_EFFORTS } from "./choices.js";
-import type { CredentialReader, CredentialStore } from "./credentials.js";
+import { tooLongForCredential, type CredentialReader, type CredentialStore } from "./credentials.js";
 import type { CodexProviderDef } from "./profiles.js";
 import type { DshProviderDef } from "./dsh/dsh-runtime.js";
-import { DSH_ACCOUNT_ORIGIN, dshAccountFile, readDshAuth } from "./dsh/install.js";
+import { DSH_ACCOUNT_ORIGIN, DSH_IMAGE_MODELS, dshAccountFile, readDshAuth } from "./dsh/install.js";
 
 // The model profiles as the Host runs them (设置 → 模型, 2026-10-15): the built-in ones, then the person's own channels
 // — a third-party Claude endpoint run by Claude Code, a third-party Codex endpoint (Responses API) run by Codex, or a
@@ -27,6 +27,8 @@ interface StoredChannel {
   model: string | null;
   /** DSH: the site's own model names. */
   models?: string[];
+  /** DSH: which of them take pictures, once the person said so (2026-11-11); absent = DSH_IMAGE_MODELS among them. */
+  imageModels?: string[];
   smallModel?: string | null;
   claudeAuth?: "bearer" | "x-api-key";
   keyFrom: string | null;
@@ -81,6 +83,17 @@ function modelId(value: unknown, what: string): string | null {
   return v || null;
 }
 
+/** Which of a DSH channel's names take pictures: what the person ticked, else the ones DSH's own catalog says. */
+function channelImageModels(c: StoredChannel): string[] {
+  const models = c.models ?? [];
+  return c.imageModels ? c.imageModels.filter((m) => models.includes(m)) : models.filter((m) => DSH_IMAGE_MODELS.has(m));
+}
+
+/** The names of a DSH channel that take pictures, as sent: only the channel's own names count. */
+function imageList(value: unknown, models: readonly string[]): string[] {
+  return modelList(value).filter((m) => models.includes(m));
+}
+
 /** A DSH channel's model names: one word each, no repeats; [] when none. */
 export function modelList(value: unknown): string[] {
   if (value === null || value === undefined) return [];
@@ -100,6 +113,9 @@ export const dshRouteModel = (name: string) => (name.startsWith("deepseek-offici
 function secret(value: unknown, what: string): string {
   const v = typeof value === "string" ? value.trim() : "";
   if (v.length > 8192 || /\s/.test(v)) throw new ChannelError("bad_request", `这不像一个${what}：应是一整串不含空格和换行的字符`);
+  // Before anything is saved: a token too long for the store would fail after the key was already in (R5-11).
+  const long = tooLongForCredential(v, what);
+  if (long) throw new ChannelError("bad_request", long);
   return v;
 }
 
@@ -203,7 +219,10 @@ export class ChannelRegistry {
       channel.smallModel = modelId(input.smallModel, "快速模型");
       channel.claudeAuth = input.claudeAuth === "x-api-key" ? "x-api-key" : "bearer";
     }
-    if (kind === "dsh") channel.models = modelList(input.models);
+    if (kind === "dsh") {
+      channel.models = modelList(input.models);
+      if (input.imageModels !== undefined) channel.imageModels = imageList(input.imageModels, channel.models);
+    }
     this.checkLabel(channel.label, id);
     this.applySecrets(channel, input);
     this.save([...this.stored(), channel]);
@@ -222,6 +241,7 @@ export class ChannelRegistry {
       if (input.claudeAuth !== undefined) c.claudeAuth = input.claudeAuth === "x-api-key" ? "x-api-key" : "bearer";
     }
     if (c.kind === "dsh" && input.models !== undefined) c.models = modelList(input.models);
+    if (c.kind === "dsh" && input.imageModels !== undefined) c.imageModels = imageList(input.imageModels, c.models ?? []);
     if (input.balance !== undefined) c.balance = balanceConfig(input.balance);
     this.checkLabel(c.label, id);
     const keyBefore = this.keyOf(before);
@@ -267,6 +287,21 @@ export class ChannelRegistry {
     if (b.config.template === "deepseek" && p?.runtime === "dsh" && readDshAuth(this.options.kv, !!key) === "account")
       return { baseUrl: DSH_ACCOUNT_ORIGIN, config: { template: "deepseek-account" }, key: null, accessToken: null, accountFile: this.options.dshAccountFile ?? dshAccountFile() };
     return { ...b, key, accessToken: null };
+  }
+
+  /**
+   * 自动命名 (2026-12-01): how to ask the channel one question directly — its API (Anthropic Messages for DeepSeek and
+   * Claude channels, Responses for Codex ones), address, key and model (`model`, else the channel's own: DeepSeek its
+   * first model, Claude its 快速模型, Codex its model). Null when the channel is gone, has no key or no model.
+   */
+  directCall(id: string, model: string | null): { api: "messages" | "responses"; baseUrl: string; key: string; model: string; auth: "bearer" | "x-api-key" | "both" } | null {
+    const c = this.stored().find((x) => x.id === id);
+    if (!c) return null;
+    const key = this.keyOf(c);
+    const chosen = model ?? (c.kind === "dsh" ? (c.model ?? c.models?.[0] ?? null) : c.kind === "claude" ? (c.smallModel ?? c.model) : c.model);
+    if (!key || !chosen) return null;
+    if (c.kind === "codex") return { api: "responses", baseUrl: c.baseUrl, key, model: chosen, auth: "bearer" };
+    return { api: "messages", baseUrl: c.baseUrl, key, model: chosen, auth: c.kind === "claude" ? (c.claudeAuth ?? "bearer") : "both" };
   }
 
   /** The key and New API token a draft (the dialog's 测试) would use, falling back to what `id` has stored. */
@@ -365,7 +400,7 @@ export class ChannelRegistry {
       baseUrl: c.baseUrl,
       model: c.model,
       ...(c.kind === "claude" ? { smallModel: c.smallModel ?? null, claudeAuth: c.claudeAuth ?? "bearer" } : {}),
-      ...(c.kind === "dsh" ? { models: c.models ?? [] } : {}),
+      ...(c.kind === "dsh" ? { models: c.models ?? [], imageModels: channelImageModels(c) } : {}),
       keySaved: !!this.keyOf(c),
       keyFrom: c.keyFrom,
       balance: c.balance,
@@ -400,7 +435,7 @@ export class ChannelRegistry {
         // DSH talks to the channel's address with its key. Its models: the site's own names when the channel lists
         // them (DSH gets them as its catalog), else DSH's built-in ones; both as `deepseek-official/<name>`.
         const models = c.models ?? [];
-        dshProviders[c.id] = { baseUrl: c.baseUrl, ...(models.length ? { models } : {}) };
+        dshProviders[c.id] = { baseUrl: c.baseUrl, ...(models.length ? { models, imageModels: channelImageModels(c) } : {}) };
         const first = c.model ?? models[0];
         const model = first ? dshRouteModel(first) : null;
         next.push({ id: c.id, label: c.label, runtime: "dsh", provider: c.id, model, credentialId, ...flags });

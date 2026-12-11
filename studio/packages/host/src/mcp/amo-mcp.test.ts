@@ -86,15 +86,15 @@ afterAll(async () => {
 });
 
 describe("AMO MCP", () => {
-  it("lists twenty read-only tools and thirty-seven that write for the caller", async () => {
+  it("lists every tool to a caller it cannot tell (twenty-four read-only, fifty-four that write; company tools + amo_tools, cowork_start, window_*)", async () => {
     const client = await connect();
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([
-      "amo_guide", "amo_whoami", "board_list", "canvas_callout", "canvas_callout_close", "canvas_color", "canvas_depend", "canvas_group_create", "canvas_item_update", "canvas_items_post", "canvas_place", "canvas_read", "checklist_check", "company_group_read", "company_message_send", "company_self_improve", "company_work_read", "company_work_report", "decision_request", "duty_list", "duty_save", "duty_stop", "handoff_submit", "issue_get", "issue_list", "issue_released", "issue_reply", "issue_update",
-      "mailbox_read", "mailbox_send", "mcp_server_list", "mcp_server_save", "project_context", "prompt_template_delete", "prompt_template_list", "prompt_template_save", "review_open", "session_archive", "session_send", "session_start", "session_tree", "task_describe", "task_get", "task_message", "task_note_add", "task_plan_propose", "team_ask", "team_done", "team_followup", "team_members", "team_session", "team_sessions", "topic_doc_write", "topic_docs", "topic_get", "topic_list", "view_open",
+      "amo_guide", "amo_tools", "amo_whoami", "board_list", "canvas_callout", "canvas_callout_close", "canvas_color", "canvas_depend", "canvas_group_create", "canvas_item_update", "canvas_items_post", "canvas_place", "canvas_read", "checklist_check", "company_group_read", "company_message_send", "company_self_improve", "company_work_read", "company_work_report", "cowork_ask", "cowork_board", "cowork_mark", "cowork_matter", "cowork_note", "cowork_post", "cowork_read", "cowork_retract", "cowork_start", "decision_request", "duty_list", "duty_save", "duty_stop", "handoff_submit", "issue_get", "issue_list", "issue_released", "issue_reply", "issue_update",
+      "mailbox_mark", "mailbox_send", "mcp_server_list", "mcp_server_save", "project_add", "project_context", "project_group_delete", "project_group_save", "project_remove", "prompt_template_delete", "prompt_template_list", "prompt_template_save", "review_open", "session_archive", "session_rename", "session_send", "session_start", "session_tree", "task_describe", "task_get", "task_message", "task_note_add", "task_plan_propose", "task_rename", "team_ask", "team_done", "team_file_get", "team_followup", "team_members", "team_session", "team_sessions", "topic_doc_write", "topic_docs", "topic_get", "topic_list", "view_open", "window_close", "window_list", "window_open",
     ]);
     expect(tools.filter((t) => t.annotations?.readOnlyHint === true).map((t) => t.name).sort()).toEqual([
-      "amo_guide", "amo_whoami", "board_list", "canvas_read", "company_group_read", "company_work_read", "duty_list", "issue_get", "issue_list", "mcp_server_list", "project_context", "prompt_template_list", "session_tree", "task_get", "team_members", "team_session", "team_sessions", "topic_docs", "topic_get", "topic_list",
+      "amo_guide", "amo_whoami", "board_list", "canvas_read", "company_group_read", "company_work_read", "cowork_read", "duty_list", "issue_get", "issue_list", "mcp_server_list", "project_context", "prompt_template_list", "session_tree", "task_get", "team_file_get", "team_members", "team_session", "team_sessions", "topic_docs", "topic_get", "topic_list", "window_list",
     ]);
     await client.close();
   });
@@ -115,6 +115,9 @@ describe("AMO MCP", () => {
     expect(() => service.config.updateSettings({ experimentalFeatures: ["nope"] })).toThrow(/experimentalFeatures/);
     expect(() => service.config.updateSettings({ experimentalFeatures: "panorama" })).toThrow(/experimentalFeatures/);
     expect(service.config.updateSettings({ experimentalFeatures: ["panorama", "panorama"] }).experimentalFeatures).toEqual(["panorama"]);
+    // 脉络 (2026-11-09): kept in the list's order whatever order it was sent in.
+    expect(service.config.updateSettings({ experimentalFeatures: ["tracks", "panorama"] }).experimentalFeatures).toEqual(["panorama", "tracks"]);
+    expect(service.config.updateSettings({ experimentalFeatures: ["panorama"] }).experimentalFeatures).toEqual(["panorama"]);
     // One that was taken out again is ignored when read back.
     store.setKv("settings:experimental-features", JSON.stringify(["gone", "panorama"]));
     expect(service.config.experimentalFeatures()).toEqual(["panorama"]);
@@ -170,26 +173,37 @@ describe("AMO MCP", () => {
     await client.close();
   });
 
-  it("leaves mail for another session or task, and the recipient reads it once", async () => {
+  // 2026-11-25 (plans/mail-release.md): mailbox_read is gone — messages go into the conversation by themselves; what is
+  // left of it is marking (mailbox_mark, as cowork_mark) and 待你处理.
+  it("sends mail to another session or task; the recipient marks it 处理了 with mailbox_mark and sees what is left", async () => {
     const sender = await connect(MCP_TOKEN, identities.tokenFor(mainSessionId));
-    expect((await call(sender, "mailbox_send", { toSessionId: configSessionId, text: "导入接口改好了" })).data).toMatchObject({ to: { kind: "session", sessionId: configSessionId }, state: "unread" });
-    expect((await call(sender, "mailbox_send", { toTaskId: configTask.id, text: "记得同步配置键" })).data).toMatchObject({ to: { kind: "task" } });
+    // The receiving session says 先问: what is sent waits for the person (to the session, or to its task).
+    service.sessions.setAskFirst(configSessionId, true);
+    expect((await call(sender, "mailbox_send", { toSessionId: configSessionId, text: "导入接口改好了" })).data).toMatchObject({ seq: 1, matter: "事项 1「导入接口改好了」", to: { kind: "session", sessionId: configSessionId }, state: "waiting for the person" });
+    expect((await call(sender, "mailbox_send", { toTaskId: configTask.id, text: "记得同步配置键" })).data).toMatchObject({ to: { kind: "task" }, state: "waiting for the person" });
     expect((await call(sender, "mailbox_send", { text: "nobody" })).isError).toBe(true);
     expect((await call(sender, "mailbox_send", { toSessionId: mainSessionId, text: "me" })).isError).toBe(true);
+    // sent: its own still queued.
+    expect(((await call(sender, "mailbox_mark", { sent: true })).data as { queued: Array<{ seq: number }> }).queued.map((m) => m.seq)).toEqual([1, 2]);
+    // Not the sender's to mark.
+    expect((await call(sender, "mailbox_mark", { seqs: ["#1"] })).isError).toBe(true);
     await sender.close();
 
     const reader = await connect(MCP_TOKEN, identities.tokenFor(configSessionId));
-    const read = (await call(reader, "mailbox_read")).data as { messages: Array<{ from: { sessionId: string } | string; text: string }> };
-    expect(read.messages.map((m) => m.text)).toEqual(["导入接口改好了", "记得同步配置键"]);
-    expect(read.messages[0]!.from).toMatchObject({ sessionId: mainSessionId, title: "计划" });
-    expect(((await call(reader, "mailbox_read")).data as { messages: unknown[] }).messages).toEqual([]);
-    expect(service.collab.mail({ forTaskId: configTask.id }).map((m) => m.state)).toEqual(["read", "read"]);
+    // Without seqs or matter: only what is still 待你处理.
+    const left = (await call(reader, "mailbox_mark")).data as { pending: Array<{ seq?: number }>; marked?: unknown };
+    expect(left.pending.map((p) => p.seq).sort()).toEqual([1, 2]);
+    expect(left.marked).toBeUndefined();
+    expect((await call(reader, "mailbox_mark", { seqs: ["#1", 2] })).data).toMatchObject({ marked: ["#1", "#2"], mark: "handled", pending: [] });
+    expect(service.collab.mail({ forTaskId: configTask.id }).map((m) => m.receipts?.[0]?.state)).toEqual(["handled", "handled"]);
+    expect((await call(reader, "mailbox_mark", { seqs: [99] })).isError).toBe(true);
+    expect((await call(reader, "mailbox_mark", { matter: "事项 1", mark: "done" })).isError).toBe(true);
     await reader.close();
   });
 
   it("opens /mcp, and only /mcp, with the MCP token", async () => {
     const client = await connect(MCP_TOKEN);
-    expect((await client.listTools()).tools).toHaveLength(57);
+    expect((await client.listTools()).tools).toHaveLength(77);
     await client.close();
     const res = await fetch(`${http.url}/api/state`, { headers: { authorization: `Bearer ${MCP_TOKEN}`, connection: "close" } });
     expect(res.status).toBe(401);
@@ -293,15 +307,14 @@ describe("AMO MCP", () => {
     await client.close();
   });
 
-  it("asks the person for a decision; the answer comes back as mail", async () => {
+  it("asks the person for a decision; the answer comes back as a message from the person", async () => {
     const client = await connect(MCP_TOKEN, identities.tokenFor(mainSessionId));
     const asked = (await call(client, "decision_request", { question: "重试几次？", options: ["3 次", "5 次"] })).data;
     expect(asked).toMatchObject({ state: "open" });
     expect(service.collab.decisions({ state: "open" })).toMatchObject([{ id: asked.id, sessionId: mainSessionId, taskId: importTask.id, options: ["3 次", "5 次"] }]);
     expect((await call(client, "decision_request", { question: " " })).isError).toBe(true);
-    service.collab.answerDecision(asked.id, "3 次");
-    const read = (await call(client, "mailbox_read")).data as { messages: Array<{ text: string; from: unknown }> };
-    expect(read.messages).toMatchObject([{ text: "针对你的问题「重试几次？」，我的决定：3 次", from: "person" }]);
+    const answered = service.collab.answerDecision(asked.id, "3 次");
+    expect(service.store.getMail(answered.mailId!)).toMatchObject({ text: "针对你的问题「重试几次？」，我的决定：3 次", fromSessionId: null, via: "answer" });
     await client.close();
   });
 
@@ -328,6 +341,16 @@ describe("AMO MCP", () => {
     expect((await call(client, "task_describe", { taskId: configTask.id, description: "对齐配置键" })).data).toMatchObject({ taskId: configTask.id });
     expect(service.store.getTask(configTask.id)?.description).toBe("对齐配置键");
     expect((await call(client, "task_describe", { taskId: "nope", description: "x" })).isError).toBe(true);
+    // task_rename (2026-11-11): the same tasks; an empty name is refused.
+    expect((await call(client, "task_rename", { title: "  AMO维护 · 第 12 轮  " })).data).toMatchObject({ taskId: importTask.id, title: "AMO维护 · 第 12 轮" });
+    expect((await call(client, "task_rename", { taskId: configTask.id, title: "对齐配置" })).data).toMatchObject({ taskId: configTask.id, title: "对齐配置" });
+    expect((await call(client, "task_rename", { taskId: "nope", title: "x" })).isError).toBe(true);
+    expect((await call(client, "task_rename", { title: " " })).isError).toBe(true);
+    // session_rename: not a session this one started (its own name is tested in peer.test.ts — the fake thread here is not loaded).
+    expect((await call(client, "session_rename", { sessionId: configSessionId, title: "x" })).isError).toBe(true);
+    // The names back: the tests below read them.
+    service.tasks.updateTask(importTask.id, { title: "导入重试" });
+    service.tasks.updateTask(configTask.id, { title: "统一配置键" });
     // Colours: a task card, then off again; an unknown target is refused.
     service.canvases.canvasPlaceTask(importTask.id, null);
     expect((await call(client, "canvas_color", { target: importTask.id, color: "red" })).data).toMatchObject({ color: "red" });

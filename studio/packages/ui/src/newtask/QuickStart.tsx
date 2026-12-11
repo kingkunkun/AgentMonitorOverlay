@@ -9,10 +9,13 @@ import { samePick } from "../lib/recents.js";
 import { EffortBars, FastToggle } from "../chat/pickers.js";
 import { MentionList, useComposerMentions } from "../attach/useMentions.js";
 import { submitDraft, useTaskDraft } from "./draft.js";
+import { supportedChatSetup } from "./defaults.js";
 import { ModelRow, tilePicks } from "./ModelRow.js";
 import { ChoicePicker } from "./ChoiceRow.js";
 import { GROUP_HEADINGS } from "./choices.js";
 import { useDraftChoices } from "./useDraftChoices.js";
+import { useSettings } from "../settings/useSettings.js";
+import { ASK_FIRST_HINT, ASK_FIRST_LABEL } from "../collab/release.js";
 
 /**
  * 快速启动条 (Ctrl N, design/ui-directions/new-task.html): one line from anywhere — the sentence, the topic and the
@@ -42,14 +45,16 @@ export function QuickStart({
   onExpand(): void;
   onCreated(task: Task, session: Session | null): void;
 }) {
-  const { draft, update, reset } = useTaskDraft(profiles);
+  const { draft: savedDraft, update, reset } = useTaskDraft(profiles);
+  const { choices } = useProfileChoices(link, savedDraft.pick.profileId);
+  const draft = { ...savedDraft, ...supportedChatSetup(savedDraft.pick, savedDraft.options, choices, profiles.find((p) => p.id === savedDraft.pick.profileId)?.runtime) };
   const rows = useDraftChoices({ draft, update, workspaces, topics, tasks });
   const topicsOn = useTopicsVisible();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [picking, setPicking] = useState<"topic" | "project" | null>(null);
   const input = useRef<HTMLInputElement>(null);
-  const { choices } = useProfileChoices(link, draft.pick.profileId);
+  const hiddenModels = useSettings(link)?.hiddenModels;
   const model = choices ? activeModel(choices, draft.pick.model ? { model: draft.pick.model } : {}) : undefined;
   // No files here (the bar has no place for them): projects, tasks and their sessions.
   const mentions = useComposerMentions({
@@ -104,7 +109,7 @@ export function QuickStart({
             ref={input}
             value={draft.text}
             aria-label="快速新聊天"
-            placeholder="一句话开始新任务，@ 引用项目或任务"
+            placeholder={draft.asGoal ? "写下希望 Codex 持续完成的目标" : "一句话开始新任务，@ 引用项目或任务"}
             onChange={(e) => {
               update({ text: e.target.value });
               mentions.track(e.target);
@@ -121,7 +126,7 @@ export function QuickStart({
               } else if (e.key === "Tab") {
                 // Tab walks the 常用 tiles.
                 e.preventDefault();
-                const tiles = tilePicks(profiles, draft.pick);
+                const tiles = tilePicks(profiles, draft.pick, hiddenModels);
                 const i = tiles.findIndex((t) => samePick(t, draft.pick));
                 const next = tiles[(i + (e.shiftKey ? tiles.length - 1 : 1)) % tiles.length];
                 if (next) update({ pick: next });
@@ -146,6 +151,11 @@ export function QuickStart({
             {project && rows.preferred.includes(project.id) && <span className="chip-tag">{GROUP_HEADINGS.topic}</span>}
             <span aria-hidden="true">▾</span>
           </button>
+          {/* Here too: the bar writes the same draft, so a box ticked on the page would apply unseen (2026-11-25). */}
+          <label className="quick-ask" title={ASK_FIRST_HINT}>
+            <input type="checkbox" checked={!!draft.askFirst} onChange={(e) => update({ askFirst: e.target.checked })} data-testid="quick-ask-first" />
+            {ASK_FIRST_LABEL}
+          </label>
         </div>
         <MentionList mentions={mentions} inline />
         {error && (

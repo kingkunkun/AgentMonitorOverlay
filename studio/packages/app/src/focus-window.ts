@@ -128,6 +128,11 @@ interface PrefsData {
   /** 拖拽调整大小 (2026-11-06): Focus's size, at 界面大小 100%. */
   focusSize?: Size;
   breakReminder?: boolean;
+  relayTheme?: "codex" | "system" | "light" | "dark";
+  /** 崩溃转储 (2026-11-10, 设置 → 维护): on or off; absent, the platform's channel decides (@amo-studio/account). */
+  crashDumps?: boolean;
+  /** 会话弹窗 (2026-11-16): where the last one was left and how big. */
+  round?: Rect;
 }
 
 /** Shell preferences that belong to this machine's windows rather than to the Host: Focus on/off and window places. */
@@ -155,6 +160,11 @@ export class ShellPrefs {
   breakReminder(): boolean { return this.data.breakReminder !== false; }
   setBreakReminder(on: boolean): void { this.save({ breakReminder: on }); }
 
+  /** Mirror the workbench's theme for the separately running, bundled Work中转 window. */
+  setRelayTheme(theme: NonNullable<PrefsData["relayTheme"]>): void {
+    if (theme !== this.data.relayTheme) this.save({ relayTheme: theme });
+  }
+
   focusPos(): Point | null {
     return this.data.focusPos ?? null;
   }
@@ -180,12 +190,31 @@ export class ShellPrefs {
     this.save({ main });
   }
 
+  round(): Rect | null {
+    const r = this.data.round;
+    return r && [r.x, r.y, r.width, r.height].every(Number.isFinite) && r.width > 0 && r.height > 0 ? r : null;
+  }
+
+  setRound(round: Rect): void {
+    this.save({ round });
+  }
+
   uiScale(): number {
     return uiScaleOk(this.data.uiScale) ? this.data.uiScale : 1;
   }
 
   setUiScale(scale: number): void {
     this.save({ uiScale: scale });
+  }
+
+  /** null: not chosen, the channel decides. */
+  crashDumps(): boolean | null {
+    return typeof this.data.crashDumps === "boolean" ? this.data.crashDumps : null;
+  }
+
+  setCrashDumps(on: boolean | null): void {
+    // undefined drops the key when written.
+    this.save({ crashDumps: on ?? undefined });
   }
 
   private save(patch: PrefsData): void {

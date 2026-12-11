@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { ReviewApp } from "./gitreview/ReviewApp.js";
 import { ViewerApp } from "./viewer/ViewerApp.js";
+import { RecordAttachmentReview } from "./viewer/RecordAttachmentReview.js";
 import "@fontsource-variable/noto-sans-sc";
 import "@fontsource-variable/noto-serif-sc";
 import "@fontsource-variable/jetbrains-mono";
@@ -37,13 +38,14 @@ if (inAmo()) {
   followThemeChanges();
 } else applyTheme("system");
 const viewer = location.hash.startsWith("#viewer");
+const recordAttachment = location.hash.startsWith("#record-attachment?");
 
 const root = document.getElementById("root");
 if (!root) throw new Error("missing #root");
 createRoot(root).render(
   <StrictMode>
-    <WindowBoundary title={viewer ? "查看器" : "Git Review"}>
-      {viewer ? <ViewerApp /> : <ReviewApp />}
+    <WindowBoundary title={recordAttachment ? "附件预览" : viewer ? "查看器" : "Git Review"}>
+      {recordAttachment ? <RecordAttachmentReview /> : viewer ? <ViewerApp /> : <ReviewApp />}
       <Toaster />
     </WindowBoundary>
   </StrictMode>,

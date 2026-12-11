@@ -294,7 +294,7 @@ function MarksPage({ link, state, target, focus }: { link: HostLink; state: Stat
         {marks === null && <div className="mk-empty">正在读取…</div>}
         {marks !== null && !total && (
           <div className="mk-empty" data-testid="marks-empty">
-            还没有书签。在对话里选中一段回复，点「书签」；文件可以拖进来、粘贴路径，或点「+ 文件」。
+            还没有书签。在对话里选中一段回复，右键点「加书签」；文件可以拖进来、粘贴路径，或点「+ 文件」。
             <br />
             书签按专题放；拖一条到会话的输入框，就能交给 AI。
           </div>
@@ -428,7 +428,7 @@ export function TopicBookmarks({ link, state, topicId }: { link: HostLink; state
   return (
     <div className="mk-side" data-testid="topic-bookmarks">
       <div className="mk-side-head">
-        <span className="side-note">在对话里选中一段回复点「书签」，或在查看器里点「书签」，就会加到这里。</span>
+        <span className="side-note">在对话里选中一段回复右键点「加书签」，或在查看器里点「书签」，就会加到这里。</span>
         <button type="button" className="mk-link" onClick={() => openMarks({ topicId })} data-testid="topic-bookmarks-open">
           打开书签窗口
         </button>
@@ -674,6 +674,8 @@ function ChatRow({ mark, link, state, focus }: { mark: ChatMark; link: HostLink;
   const sessionTitle = session?.title || mark.sessionTitle || "会话";
   const from = task ? `${task.title} · ${sessionTitle}` : sessionTitle;
   const gone = !mark.exists;
+  // A 小队's session without a task has the 小队页 (R4-32).
+  const opens = !!task || !!session?.squadId;
   const long = mark.quote.length > 280 || mark.quote.split("\n").length > 6;
 
   return (
@@ -722,8 +724,8 @@ function ChatRow({ mark, link, state, focus }: { mark: ChatMark; link: HostLink;
           <button
             type="button"
             className="mk-link"
-            disabled={gone || !task}
-            title={gone ? "原来的回复已经不在了" : task ? "在主窗口打开这段对话，定位到这段话" : "这是专题会话，到专题页里打开"}
+            disabled={gone || !opens}
+            title={gone ? "原来的回复已经不在了" : opens ? "在主窗口打开这段对话，定位到这段话" : "这是专题会话，到专题页里打开"}
             onClick={() => openPassage(mark)}
             data-testid="mark-open-passage"
           >

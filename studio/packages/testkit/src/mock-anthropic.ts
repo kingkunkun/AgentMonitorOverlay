@@ -87,6 +87,7 @@ export type ClaudeMockScript = (req: ClaudeMockRequest) => ClaudeMockReply;
  *   `MOCK-PLAN: <the tool result>`
  * - `[[bg: <command>]]` → one Bash call with run_in_background, then `MOCK-DONE` (and again when the command ends)
  * - `[[read-image: <absolute path>]]` → one Read call on that image file, then `MOCK-DONE`
+ * - `[[write: <absolute path>]]` → one Write call of a new file there, then `MOCK-DONE` (R5-3: does writing into .git ask)
  * - `[[retry]]` → the first two tries fail with 529 (overloaded), the third answers `MOCK: …`; `[[retry:N]]` fails N
  * - `[[suggest]]` anywhere in the conversation → prompt-suggestion requests get `MOCK_SUGGESTION`; otherwise they get
  *   an empty reply, so no suggestion is made
@@ -107,6 +108,8 @@ export const defaultClaudeScript: ClaudeMockScript = (req) => {
   if (bg && !req.afterToolOutput && req.tools.includes("Bash")) return { kind: "tool_use", name: "Bash", input: { command: bg[1]!.trim(), description: "mock background command", run_in_background: true } };
   const image = /\[\[read-image:\s*([^\]]+)\]\]/.exec(req.lastUserText);
   if (image && !req.afterToolOutput && req.tools.includes("Read")) return { kind: "tool_use", name: "Read", input: { file_path: image[1]!.trim() } };
+  const write = /\[\[write:\s*([^\]]+)\]\]/.exec(req.lastUserText);
+  if (write && !req.afterToolOutput && req.tools.includes("Write")) return { kind: "tool_use", name: "Write", input: { file_path: write[1]!.trim(), content: "echo mock\n" } };
   const shell = /\[\[shell:\s*([^\]]+)\]\]/.exec(req.lastUserText);
   if (req.subagent) {
     if (shell && !req.afterToolOutput && req.tools.includes("Bash")) return { kind: "tool_use", name: "Bash", input: { command: shell[1]!.trim(), description: "mock command" } };
@@ -185,11 +188,21 @@ const blocksOf = (m: Message | undefined): Block[] => (typeof m?.content === "st
  * the "[Image: source: …]" note the CLI adds beside an image).
  */
 const personText = (m: Message | undefined) =>
-  blocksOf(m)
+  withoutCard(blocksOf(m)
     .filter((b) => b.type === "text" && typeof b.text === "string" && !/^\s*<[a-z-]+>/.test(b.text) && !/^\s*\[(Request interrupted|Image: source:)/.test(b.text))
     .map((b) => b.text!.trim())
     .join("\n")
-    .trim();
+    .trim());
+
+/**
+ * Without the whole role card the Host may send after a message (R3-28): the card names the task, often called after a
+ * test's own `[[slow]]`, which is not what the person says now.
+ */
+function withoutCard(text: string): string {
+  const card = text.indexOf("## 你在 AMO Studio 里的角色");
+  const at = card < 0 ? -1 : text.lastIndexOf("【AMO：你的任务有变化】", card);
+  return at < 0 ? text : text.slice(0, at).trim();
+}
 
 function lastToolCall(messages: Message[]): { name: string; result: string } | null {
   const calls = messages.flatMap((m) => (m.role === "assistant" ? blocksOf(m) : [])).filter((b) => b.type === "tool_use") as Array<Block & { id?: string; name?: string }>;
@@ -297,12 +310,14 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-/** What the mock's /api/oauth/usage answers: 5 小时 37.4% (resets in 94 minutes), 每周 12% (in 3 days and a bit). */
+/** What the mock's /api/oauth/usage answers: 5 小时 37.4% (resets in 94 minutes), 每周 12% (in 3 days and a bit), Fable 每周 48%. */
 export const MOCK_CLAUDE_USAGE = (now = Date.now()) => ({
   five_hour: { utilization: 37.4, resets_at: new Date(now + 94 * 60_000 + 30_000).toISOString() },
   seven_day: { utilization: 12, resets_at: new Date(now + (3 * 24 * 60 + 125) * 60_000 + 30_000).toISOString() },
   seven_day_opus: null,
   seven_day_sonnet: null,
+  // Fable's weekly limit comes only here (as Anthropic answered on 2026-11-12).
+  limits: [{ kind: "weekly_scoped", group: "weekly", percent: 48, resets_at: new Date(now + (3 * 24 * 60 + 125) * 60_000 + 30_000).toISOString(), scope: { model: { id: null, display_name: "Fable" }, surface: null } }],
 });
 
 export interface ClaudeMockServer {

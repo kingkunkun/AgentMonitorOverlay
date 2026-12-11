@@ -3,19 +3,21 @@ import type { Id } from "./entities.js";
 // Files outside Studio (stage 12, S12-0): open one in an editor or the file manager, and read one for a quick look.
 // Paths are absolute, or relative to a project when `workspaceId` is given.
 
-/** Where a file opens: VS Code (at a line), the file manager with it selected, or its default program. */
-export type OpenInApp = "vscode" | "explorer" | "default";
+/** Where a file opens: an editor, the file manager with it selected, or its default program. */
+export type OpenInApp = "vscode" | "antigravity" | "explorer" | "default";
 
 export interface OpenInApps {
   /** VS Code was found on this machine (registry App Paths, its usual install folders, or `code` on PATH). */
   vscode: boolean;
+  /** The Antigravity IDE (not the agent CLI) was found on this machine. */
+  antigravity: boolean;
 }
 
 export interface OpenInRequest {
   path: string;
   workspaceId?: Id;
   app: OpenInApp;
-  /** 1-based; VS Code only. */
+  /** 1-based; editors only. */
   line?: number;
   column?: number;
 }
@@ -28,8 +30,12 @@ export interface OpenInResult {
   dryRun: boolean;
 }
 
-/** Largest file a quick look reads. */
-export const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
+/**
+ * Largest file a quick look reads (also a remote task's text files). 16 MB since 2026-11-18 (the user: 预览上限该成 16 MB，
+ * 都一起改好): reports carry their screenshots inline as data URIs, which the old 2 MB cut off. Safe for plain text too:
+ * the code view draws only the rows in sight and does not highlight long files.
+ */
+export const MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024;
 
 /** A file read for a quick look. `text` is absent when the file is binary or too large. */
 export interface TextFile {

@@ -1,12 +1,14 @@
 import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import type { CanvasDoc, Id, NewSessionInput, OutsideSessionList, OutsideSessionPreview, Session, SessionOptions, Task, TaskColumn, Workspace } from "@amo-studio/protocol";
-import { inTurn, isCommon, MAIN_CANVAS_ID, removeTask, TASK_COLUMNS, TASK_DESCRIPTION_MAX, TASK_FIRST_MESSAGE_MAX } from "@amo-studio/protocol";
+import type { CanvasDoc, Id, NewSessionInput, OutsideSessionList, OutsideSessionPreview, Session, SessionOptions, Task, TaskColumn, Workspace, MessageSender } from "@amo-studio/protocol";
+import { inTurn, isCommon, titleFromText, MAIN_CANVAS_ID, removeTask, sessionSiblings, TASK_COLUMNS, TASK_DESCRIPTION_MAX, TASK_FIRST_MESSAGE_MAX } from "@amo-studio/protocol";
 import { HostError, sessionOptions, sessionMoving, LEGACY_COMMON_WORKSPACE_KEY, COMMON_NAME, SCHEDULER_TASK_KEY } from "../../core/shared.js";
+import { notPurging, purging } from "../../core/purging.js";
 import { Feature } from "../../core/feature.js";
 import { fillDefaults, readModelPrefs } from "../../core/model-prefs.js";
 import { checkSetups } from "../sessions/setups.js";
+import { newId } from "../../store/store.js";
 
 /** Tasks: creating, renaming, moving, archiving, their sessions; bringing older data into structure v2. */
 export class TasksFeature extends Feature<"canvases" | "config" | "mcp" | "remote" | "sessions"> {
@@ -143,11 +145,12 @@ export class TasksFeature extends Feature<"canvases" | "config" | "mcp" | "remot
     firstSession?: NewSessionInput;
     /** Filed without a session: the sentence its first session will take (2026-11-05). */
     firstMessage?: string;
-  }): Promise<{ task: Task; session: Session | null }> {
+  }, by?: MessageSender): Promise<{ task: Task; session: Session | null }> {
     const workspace = input.workspaceId ? this.requireLiveWorkspace(input.workspaceId) : this.commonWorkspace();
     const topic = input.topicId ? this.requireLiveTopic(input.topicId) : null;
     if (input.firstSession) {
       this.requireProfile(input.firstSession.profileId);
+      this.checkInitialGoal(input.firstSession);
       if (input.firstSession.workspaceId && input.firstSession.workspaceId !== workspace.id) throw new HostError("bad_request", "a task's sessions run in the task's own workspace");
       this.firstImages(input.firstSession);
       const resumeFrom = this.resumeFrom(input.firstSession);
@@ -159,12 +162,13 @@ export class TasksFeature extends Feature<"canvases" | "config" | "mcp" | "remot
     for (const s of setups) this.requireProfile(s.profileId);
     if (input.column !== undefined && !TASK_COLUMNS.includes(input.column)) throw new HostError("bad_request", `unknown column ${String(input.column)}`);
     const firstMessage = input.firstSession ? "" : firstMessageOf(input.firstMessage);
-    const title = input.title?.trim() || input.firstSession?.text?.trim().slice(0, 60) || firstMessage.split("\n")[0]!.slice(0, 60);
+    // 会话名带换行 (2026-11-26): a name made from the first message is its first line (titleFromText), the task's too.
+    const title = input.title?.trim() || titleFromText(input.firstSession?.text ?? "") || titleFromText(firstMessage);
     const column = input.firstSession ? "doing" : (input.column ?? "todo");
     const task = this.store.createTask({ title, workspaceId: workspace.id, topicId: topic?.id ?? null, column, lead: input.lead === true, ...(firstMessage ? { firstMessage } : {}) });
     this.publish({ type: "task.upserted", task });
     const { subsessions: _setups, ...first } = input.firstSession ?? { profileId: "" };
-    const session = input.firstSession ? await this.startSession({ taskId: task.id, topicId: null }, workspace, first) : null;
+    const session = input.firstSession ? await this.startSession({ taskId: task.id, topicId: null }, workspace, first, by) : null;
     if (session && setups.length) this.f.sessions.rememberSetups(session.id, setups);
     return { task: this.store.getTask(task.id)!, session };
   }
@@ -186,19 +190,24 @@ export class TasksFeature extends Feature<"canvases" | "config" | "mcp" | "remot
     return this.updateTask(id, patch);
   }
 
-  updateTask(id: Id, patch: { title?: unknown; description?: unknown; firstMessage?: unknown; lead?: unknown; relayAuto?: unknown; column?: unknown; workspaceId?: unknown; topicId?: unknown }): Task {
+  updateTask(id: Id, patch: { title?: unknown; description?: unknown; firstMessage?: unknown; lead?: unknown; leadSessionId?: unknown; column?: unknown; workspaceId?: unknown; topicId?: unknown }): Task {
     const current = this.requireTask(id);
     if (current.remote) throw new HostError("read_only", `这是 ${current.remote.name} 上的远程任务：状态、说明和专题跟着那台电脑走，这里不能改（名字可以改，会改到那边）`);
-    const clean: Partial<Pick<Task, "title" | "column" | "workspaceId" | "topicId" | "description" | "firstMessage" | "lead" | "relayAuto">> = {};
+    const clean: Partial<Pick<Task, "title" | "column" | "workspaceId" | "topicId" | "description" | "firstMessage" | "lead">> & { leadSessionId?: Id | null } = {};
     // The first session took it into its composer, or the person cleared it ("").
     if (patch.firstMessage !== undefined) clean.firstMessage = firstMessageOf(patch.firstMessage);
     if (patch.lead !== undefined) {
       if (typeof patch.lead !== "boolean") throw new HostError("bad_request", "lead must be true or false");
       clean.lead = patch.lead;
     }
-    if (patch.relayAuto !== undefined) {
-      if (typeof patch.relayAuto !== "boolean") throw new HostError("bad_request", "relayAuto must be true or false");
-      clean.relayAuto = patch.relayAuto;
+    // relayAuto (「别的任务发来的先问我」) went on 2026-11-25: 先问 is the session's (PATCH /api/sessions/:id askFirst).
+    if (patch.leadSessionId !== undefined) {
+      // 任务主控 (2026-11-25): one of the task's own main sessions; null goes back to the first the person opened.
+      if (patch.leadSessionId !== null) {
+        const s = typeof patch.leadSessionId === "string" ? this.store.getSession(patch.leadSessionId) : undefined;
+        if (!s || s.taskId !== id || s.kind !== "main" || s.archivedAt) throw new HostError("bad_request", "任务主控要是这个任务里一个没归档的主会话");
+      }
+      clean.leadSessionId = patch.leadSessionId as Id | null;
     }
     if (patch.title !== undefined) clean.title = String(patch.title).trim();
     if (patch.description !== undefined) {
@@ -232,9 +241,12 @@ export class TasksFeature extends Feature<"canvases" | "config" | "mcp" | "remot
   }
 
   /** Archives the task with all its sessions (forks and subagents included). */
-  async archiveTask(id: Id): Promise<Task> {
+  async archiveTask(id: Id, idleOnly = false): Promise<Task> {
     const task = this.requireTask(id);
     if (task.archivedAt) return task;
+    if (idleOnly && (task.remote || this.store.listSessions({ taskId: id }).some((s) => !s.archivedAt && inTurn(s.status)))) {
+      throw new HostError("conflict", "此任务不能批量归档，可能仍有会话在运行或等待处理。");
+    }
     // A copy of a remote task (远程 step 2): it goes from this computer, the task stays where it runs.
     if (task.remote) {
       this.f.remote.dropCopy(task);
@@ -250,6 +262,7 @@ export class TasksFeature extends Feature<"canvases" | "config" | "mcp" | "remot
   async unarchiveTask(id: Id): Promise<Task> {
     const task = this.requireTask(id);
     if (!task.archivedAt) return task;
+    notPurging(this.store, id);
     if (task.topicId && this.store.getTopic(task.topicId)?.archivedAt) throw new HostError("conflict", "its topic is archived; restore the topic or move the task out of it first");
     const since = task.archivedAt;
     const restored = this.store.updateTask(id, { archivedAt: null });
@@ -258,15 +271,39 @@ export class TasksFeature extends Feature<"canvases" | "config" | "mcp" | "remot
     return this.store.getTask(id)!;
   }
 
-  async addSession(taskId: Id, input: NewSessionInput): Promise<Session> {
+  /**
+   * 拖拽排序 (2026-11-17, the user: task 里的 session list 和 session 下的子 session list，允许拖拽改排序): the order of
+   * sessions side by side in the task's list — its main sessions, or those under one session; never across levels, and
+   * none becomes another's child. `order` names some or all of one level; the rest of it keeps its order after them (a
+   * session started while the person dragged). Every session of the level gets its rank, so a later new one goes after
+   * them. A remote task's copy is reordered on its own computer, whose pushes bring the ranks back.
+   */
+  async orderSessions(taskId: Id, orderIn: unknown): Promise<Session[]> {
+    const task = this.requireTask(taskId);
+    if (task.archivedAt) throw new HostError("read_only", "任务已归档，会话的顺序不能改");
+    const order = sessionOrder(orderIn);
+    if (task.remote) return this.f.remote.orderCopy(task, order);
+    const live = this.store.listSessions({ taskId }).filter((s) => !s.archivedAt);
+    const level = sessionSiblings(live, order[0]!);
+    if (!level) throw new HostError("not_found", `这个任务里没有会话 ${order[0]}（或者它已经归档了）`);
+    const stray = order.find((id) => !level.includes(id));
+    if (stray) throw new HostError("bad_request", "只能在同一层里调整顺序：主会话之间，或者同一个会话下面的会话之间");
+    const ranked = [...order, ...level.filter((id) => !order.includes(id))];
+    const changed = this.store.setSessionRanks(ranked.map((id, i) => [id, i + 1] as const));
+    for (const session of changed) this.publish({ type: "session.upserted", session });
+    return changed;
+  }
+
+  /** `by`: whose word the first message is (R4-27), as startSession's and createTask's. */
+  async addSession(taskId: Id, input: NewSessionInput, by?: MessageSender): Promise<Session> {
     const task = this.requireTask(taskId);
     if (task.archivedAt) throw new HostError("read_only", "archived tasks cannot get new sessions");
     // A copy of a remote task (远程 step 2): the session starts where the task runs, on a model allowed there.
-    if (task.remote) return this.f.remote.startCopySession(task, input);
+    if (task.remote) return this.f.remote.startCopySession(task, input, by);
     if (input.workspaceId && input.workspaceId !== task.workspaceId) throw new HostError("bad_request", "a task's sessions run in the task's own workspace");
     this.requireProfile(input.profileId);
     this.firstImages(input);
-    return this.startSession({ taskId: task.id, topicId: null }, this.requireWorkspace(task.workspaceId), input);
+    return this.startSession({ taskId: task.id, topicId: null }, this.requireWorkspace(task.workspaceId), input, by);
   }
 
   /** The images the first message carries, checked before anything is created; DSH sessions take none. */
@@ -295,24 +332,57 @@ export class TasksFeature extends Feature<"canvases" | "config" | "mcp" | "remot
 
   /** Restores the sessions archived at or after `since` (by the cascade), root by root. */
   async unarchiveSessions(sessions: readonly Session[], since: string): Promise<void> {
-    for (const s of sessions.filter((x) => !x.parentId && x.archivedAt && x.archivedAt >= since)) await this.wrap(() => this.runtime.unarchive(s.id));
+    const going = purging(this.store);
+    for (const s of sessions.filter((x) => !x.parentId && x.archivedAt && x.archivedAt >= since && !going.has(x.id))) await this.wrap(() => this.runtime.unarchive(s.id));
   }
 
-  async startSession(owner: { taskId: Id | null; topicId: Id | null }, workspace: Workspace, input: NewSessionInput): Promise<Session> {
+  private checkInitialGoal(input: NewSessionInput) {
+    if (input.initialGoal === undefined) return;
+    if (this.requireProfile(input.profileId).runtime !== "codex" || !this.runtime.runCommand || typeof input.initialGoal !== "string" || !input.initialGoal.trim() || input.initialGoal.length > 4000 || typeof input.text !== "string" || !input.text.trim()) throw new HostError("bad_request", "新聊天的目标需要本机 Codex、第一条消息及 1–4000 字的目标");
+    if (this.host.buildJob.matches(input.text)) throw new HostError("bad_request", "要运行打包预设，请选择执行模式");
+  }
+
+  async startSession(owner: { taskId: Id | null; topicId: Id | null; squadId?: Id }, workspace: Workspace, input: NewSessionInput, by?: MessageSender): Promise<Session> {
+    this.checkInitialGoal(input);
     const options = await this.withDefaults(input.profileId, sessionOptions(input.options));
+    if (input.initialGoal) options.plan = false;
+    // 新会话 / 新任务 (2026-11-17): MCP picked for the session — only names its project offers, none for Codex — checked
+    // here, the one path every new session takes (the dialog, the new-task page, a paired device, session_start).
+    // What was asked is checked alone; the task's latest choices go under it (MCP 设置, 2026-11-04), so a server removed
+    // since one of them was made does not stop a new session.
+    const asked = options.mcp;
+    delete options.mcp;
+    const picked = asked ? this.f.mcp.chooseFor(workspace.id, owner.taskId, this.requireProfile(input.profileId).runtime, asked, {}) : undefined;
+    // Its name (新会话 dialog, 2026-11-17); blank: named from its first message as before.
+    const title = typeof input.title === "string" ? input.title.trim().slice(0, 100) : "";
     // MCP 设置 (2026-11-04): no level of its own for a task; a new session goes on with the task's latest choices.
-    if (!options.mcp) {
-      const inherited = this.f.mcp.inherited(owner.taskId);
-      if (inherited) options.mcp = inherited;
-    }
+    const inherited = this.f.mcp.inherited(owner.taskId);
+    if (inherited || picked) options.mcp = { ...(inherited ?? {}), ...(picked ?? {}) };
     const images = this.firstImages(input);
     // A first message with images goes as an ordinary message once the session exists (the runtimes start with text only).
     const resumeFrom = this.resumeFrom(input);
+    if (input.askFirst !== undefined && typeof input.askFirst !== "boolean") throw new HostError("bad_request", "askFirst must be true or false");
     const automated = this.host.buildJob.matches(input.text);
     if (automated && images.length) throw new HostError("bad_request", "打包预设不能附带本机文件，请分开发送");
-    const session = await this.wrap(() => this.runtime.startSession({ ...owner, profileId: input.profileId, workspace, ...(input.text && !images.length && !automated ? { text: input.text } : {}), options, ...(resumeFrom ? { resumeFrom } : {}) }));
-    if (automated) await this.host.buildJob.command(session.id, input.text!);
-    else if (images.length) await this.f.sessions.sendMessage(session.id, input.text ?? "", images);
+    const started = await this.wrap(() => this.runtime.startSession({ ...owner, profileId: input.profileId, workspace, ...(title ? { title } : {}), ...(input.text && !images.length && !automated && !input.initialGoal ? { text: input.text, ...(by ? { by } : {}) } : {}), options, ...(resumeFrom ? { resumeFrom } : {}) }));
+    // 先问 (2026-11-25, plans/mail-release.md): set as it is made, before anyone can send it a message.
+    const session = input.askFirst === true ? this.store.setSessionAskFirst(started.id, true) : started;
+    if (session !== started) this.publish({ type: "session.upserted", session });
+    if (input.initialGoal) {
+      try { await this.runtime.runCommand!(session.id, "goal", input.initialGoal); }
+      catch (err) {
+        // The thread now exists. Open that conversation with the unsent draft instead of starting an ordinary
+        // turn, or returning a generic creation error which invites creating a second task.
+        const createdAt = new Date().toISOString();
+        const saved = this.store.appendItem({ id: newId("item"), sessionId: session.id, createdAt, type: "user", text: input.text!, images: this.f.sessions.images(images).map((a) => ({ id: a.id, path: a.path })), delivery: "unsent" });
+        this.publish({ type: "item.appended", item: saved });
+        const error = this.store.appendItem({ id: newId("item"), sessionId: session.id, createdAt, type: "error", message: `未确认目标已设置，首条消息尚未发送。请在此会话打开「目标模式」核对目标后再发送：${err instanceof Error ? err.message : String(err)}` });
+        this.publish({ type: "item.appended", item: error });
+        return session;
+      }
+      await this.f.sessions.sendMessage(session.id, input.text!, images, [], { by });
+    } else if (automated) await this.host.buildJob.command(session.id, input.text!);
+    else if (images.length) await this.f.sessions.sendMessage(session.id, input.text ?? "", images, [], { by });
     // The owner's updatedAt moves with its sessions so the board can sort by activity.
     if (owner.taskId) this.publish({ type: "task.upserted", task: this.store.updateTask(owner.taskId, {}) });
     else if (owner.topicId) this.publish({ type: "topic.upserted", topic: this.store.updateTopic(owner.topicId, {}) });
@@ -342,4 +412,12 @@ function firstMessageOf(v: unknown): string {
   const text = v.trim();
   if (text.length > TASK_FIRST_MESSAGE_MAX) throw new HostError("bad_request", `a first message is limited to ${TASK_FIRST_MESSAGE_MAX} characters`);
   return text;
+}
+
+/** PUT /api/tasks/:id/session-order's `order` (and rt.order's): session ids, each once. */
+export function sessionOrder(v: unknown): Id[] {
+  const order = v && typeof v === "object" && !Array.isArray(v) ? (v as { order?: unknown }).order : v;
+  if (!Array.isArray(order) || !order.length || order.length > 1000 || !order.every((x) => typeof x === "string" && x.length > 0 && x.length <= 100)) throw new HostError("bad_request", "order 要是会话 id 的列表");
+  if (new Set(order).size !== order.length) throw new HostError("bad_request", "order 里有重复的会话");
+  return order as Id[];
 }

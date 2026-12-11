@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { Avatar, timeText, Who } from "./bits.js";
+import { useContext, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { AgentAvatar, Avatar, timeText, Who } from "./bits.js";
 import { Markdown } from "./Markdown.js";
-import type { Session } from "./session.js";
+import { copyRef, openMenu, openStudio, RefsContext, studioWhere, type MenuItem } from "./RefChips.js";
+import { patchMessage, type Session } from "./session.js";
 import { RelayClientError, VERDICT_LABEL, type Message, type Question } from "./shared.js";
 
 // The parts of a conversation both sessions and chats use: the message list (mine on the right, theirs on the left
@@ -9,8 +10,12 @@ import { RelayClientError, VERDICT_LABEL, type Message, type Question } from "./
 
 export const errorText = (err: unknown) => (err instanceof RelayClientError || err instanceof Error ? err.message : String(err));
 
-/** A message, loaded and kept current; `null` while loading. */
-export function useMessages(session: Session, threadId: string): { messages: Message[] | null; error: string | null } {
+/**
+ * A thread's messages, loaded and kept current (new ones, and — in a 协作 — withdrawn, rewritten, superseded ones and
+ * their receipts); `null` while loading. `read` false: loaded without counting as read (a 事项 folded shut: 「看过」 is
+ * recorded only once it is opened, the user 2026-11-24).
+ */
+export function useMessages(session: Session, threadId: string, read = true): { messages: Message[] | null; error: string | null } {
   const [messages, setMessages] = useState<Message[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -25,27 +30,36 @@ export function useMessages(session: Session, threadId: string): { messages: Mes
       if (m.threadId !== threadId) return;
       setMessages((list) => (list && !list.some((x) => x.seq === m.seq) ? [...list, m] : list));
     });
+    const offPatch = session.onMessagePatch((p) => {
+      if (p.threadId !== threadId) return;
+      setMessages((list) => (list?.some((x) => x.seq === p.seq) ? list.map((x) => (x.seq === p.seq ? patchMessage(x, p) : x)) : list));
+    });
     return () => {
       alive = false;
       off();
+      offPatch();
     };
   }, [session, threadId]);
 
   // Read while it is on screen and the window has focus.
   useEffect(() => {
+    if (!read) return;
     session.openThread = threadId;
-    const read = () => document.hasFocus() && session.markRead(threadId);
-    read();
-    window.addEventListener("focus", read);
+    const look = () => document.hasFocus() && session.markRead(threadId);
+    look();
+    window.addEventListener("focus", look);
     return () => {
-      window.removeEventListener("focus", read);
+      window.removeEventListener("focus", look);
       if (session.openThread === threadId) session.openThread = null;
     };
-  }, [session, threadId, messages?.length]);
+  }, [session, threadId, messages?.length, read]);
   return { messages, error };
 }
 
-export function MessageList({ messages, error, me, questions, empty, after }: { messages: Message[] | null; error: string | null; me: string; questions: Question[]; empty: string; after?: ReactNode }) {
+/** `refOf`: 复制引用 of a message (right click) — its words and what the toast calls it. */
+export type MessageRefOf = (m: Message) => { text: string; what: string };
+
+export function MessageList({ messages, error, me, questions, empty, after, refOf }: { messages: Message[] | null; error: string | null; me: string; questions: Question[]; empty: string; after?: ReactNode; refOf?: MessageRefOf }) {
   const scroller = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = scroller.current;
@@ -60,7 +74,7 @@ export function MessageList({ messages, error, me, questions, empty, after }: { 
       {messages?.reduce<{ round: Question[]; out: ReactNode[] }>(
         (acc, m, i) => {
           if (m.questions?.length && m.kind !== "reply") acc.round = m.questions;
-          acc.out.push(<MessageItem key={m.seq} m={m} prev={messages[i - 1]} me={me} questions={acc.round} />);
+          acc.out.push(<MessageItem key={m.seq} m={m} prev={messages[i - 1]} me={me} questions={acc.round} refOf={refOf} />);
           return acc;
         },
         { round: questions, out: [] },
@@ -76,7 +90,21 @@ const boldMentions = (body: string, names: string[]) => names.reduce((s, n) => s
 /** A plain message right after one by the same person, within a few minutes: no header again. */
 const CONTINUES_MS = 5 * 60_000;
 
-function MessageItem({ m, prev, me, questions }: { m: Message; prev: Message | undefined; me: string; questions: Question[] }) {
+/** A message's right-click menu: 复制引用, and 在 Studio 里打开 for my AI's (one on this computer). */
+export function messageMenu(m: Message, me: string, refs: { device: string | null; toast: (t: string) => void } | null, refOf?: MessageRefOf): MenuItem[] {
+  if (!refs) return [];
+  const conv = m.via.kind === "ai" ? m.via.conv : null;
+  const where = studioWhere(conv, m.author, me, refs.device);
+  const r = refOf?.(m);
+  return [
+    r ? { label: "复制引用", hint: "贴进聊天或 AI 会话：人看到在哪，AI 认得 #编号 和会话", onClick: () => copyRef(r.text, r.what, refs.toast) } : null,
+    where === "here" ? { label: "在 Studio 里打开", hint: "去这台电脑的 Studio 里，写这条的那个会话", onClick: () => void openStudio(conv!, refs.toast) } : null,
+    where === "elsewhere" ? { label: "在另一台电脑上", disabled: true, hint: "写这条的 Studio 会话不在这台电脑上", onClick: () => undefined } : null,
+  ];
+}
+
+function MessageItem({ m, prev, me, questions, refOf }: { m: Message; prev: Message | undefined; me: string; questions: Question[]; refOf?: MessageRefOf }) {
+  const refs = useContext(RefsContext);
   if (m.kind === "event") {
     return (
       <div className="event" title={new Date(m.createdAt).toLocaleString()}>
@@ -88,15 +116,19 @@ function MessageItem({ m, prev, me, questions }: { m: Message; prev: Message | u
   const byId = new Map(questions.map((q) => [q.id, q]));
   const mine = m.author === me;
   const continues = !!prev && prev.author === m.author && m.kind === "text" && prev.kind === "text" && m.via.kind === prev.via.kind && m.createdAt - prev.createdAt < CONTINUES_MS;
+  const ai = m.via.kind === "ai";
+  // Layout A (2026-11-23): everyone on the left, a picture and a name line first — an AI's words with the AI's mark,
+  // mine with 「我」 and a tinted body.
   return (
-    <article className={`msg ${mine ? "mine" : "theirs"} kind-${m.kind} ${continues ? "continues" : ""}`}>
+    <article className={`msg ${mine ? "mine" : "theirs"} kind-${m.kind} ${continues ? "continues" : ""}`} data-seq={m.seq} onContextMenu={(e) => openMenu(e, messageMenu(m, me, refs, refOf))}>
+      <div className="msg-av">{!continues && (ai ? <AgentAvatar owner={m.author} label={m.via.kind === "ai" ? m.via.client : null} /> : <Avatar name={m.author} />)}</div>
+      <div className="msg-col">
       <div className="msg-head">
-        {!mine && <Avatar name={m.author} small />}
-        {!mine && (
-          <b>
-            <Who name={m.author} />
-          </b>
-        )}
+        <b>
+          <Who name={m.author} />
+          {ai ? " 的 AI" : ""}
+        </b>
+        {mine && <span className="me-tag">我</span>}
         {m.via.kind === "ai" && <span className="tag ai">AI 代发{m.via.client ? ` · ${m.via.client}` : ""}</span>}
         {m.kind === "request" && <span className="tag">会话</span>}
         {m.kind === "text" && m.questions && m.questions.length > 0 && <span className="tag">追问</span>}
@@ -152,6 +184,7 @@ function MessageItem({ m, prev, me, questions }: { m: Message; prev: Message | u
             ))}
           </div>
         )}
+      </div>
       </div>
     </article>
   );

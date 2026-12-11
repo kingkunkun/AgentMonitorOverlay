@@ -1,4 +1,5 @@
-import type { codex, Id, ModelProfile, QuestionPrompt, Session } from "@amo-studio/protocol";
+import type { ApprovalRules } from "../../core/approval-rules.js";
+import type { codex, Id, ModelProfile, QuestionPrompt, Session, MessageSender } from "@amo-studio/protocol";
 import type { RuntimeCore } from "../runtime.js";
 import type { ServerRequest } from "./rpc-client.js";
 import type { CodexServerHandle } from "./server-manager.js";
@@ -8,6 +9,7 @@ import type { CodexServerHandle } from "./server-manager.js";
 
 export interface SessionState {
   activeTurnId: string | null;
+  goalStatus?: string | null;
   /** codex item id -> our item id */
   items: Map<string, Id>;
   /** streaming text per codex item id (agent messages, reasoning) */
@@ -37,10 +39,12 @@ export interface SessionState {
    * The echo (`userMessage` with that clientId) settles the row instead of adding one.
    */
   sent: Map<string, { itemId: Id; kind: "steer" | "start"; input: codex.v2.UserInput[] }>;
+  /** Whose word a message of Studio's is that started a turn and has no row yet (R4-27), by its clientUserMessageId: its echo makes the row. */
+  by: Map<string, MessageSender | undefined>;
 }
 
 export function newSessionState(): SessionState {
-  return { activeTurnId: null, items: new Map(), text: new Map(), turns: new Map(), reasoning: new Map(), reviewTurns: new Set(), notices: new Map(), retrying: null, callFirstAt: null, sent: new Map() };
+  return { activeTurnId: null, items: new Map(), text: new Map(), turns: new Map(), reasoning: new Map(), reviewTurns: new Set(), notices: new Map(), retrying: null, callFirstAt: null, sent: new Map(), by: new Map() };
 }
 
 export interface PendingApproval {
@@ -84,4 +88,10 @@ export interface CodexCore extends RuntimeCore {
   findByThread(threadId: string): Session | undefined;
   handleFor(profileId: Id): Promise<CodexServerHandle>;
   profile(id: Id): ModelProfile;
+  /** What an AMO tool call the person is asked to approve would change (AmoTool.approvalNote), for the card. */
+  approvalNote?(sessionId: Id, toolName: string, args: Record<string, unknown>): string | undefined;
+  /** Why the session may not ask the person now, answered to the model instead (R4-14: core/squads.ts asksLeadFirst); null: it may. */
+  askGate?(sessionId: Id): string | null;
+  /** 审批规则 (R5-3): asked before a command goes to the person (core/approval-rules.ts). */
+  approvalRules?: ApprovalRules;
 }

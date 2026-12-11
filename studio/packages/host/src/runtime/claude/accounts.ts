@@ -1,13 +1,16 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, rmdirSync, symlinkSync, unlinkSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, relative, resolve, isAbsolute } from "node:path";
+import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import type { ClaudeAccount, ClaudeAccountLogin, ClaudeAccountsState, Id } from "@amo-studio/protocol";
+import type { AccountStaying, ClaudeAccount, ClaudeAccountLogin, ClaudeAccountsState, Id } from "@amo-studio/protocol";
 import type { Store } from "../../store/store.js";
-import { localClaudeSignedIn } from "./claude-login.js";
+import { localClaudeSignedIn, settingsHaveKey } from "./claude-login.js";
 import { requireClaudeCode } from "./executable.js";
 import { hostOnlyEnv } from "../agent-env.js";
+import { linkAccountDir, removeAccountTree } from "../account-dirs.js";
+import { inUseText } from "../account-moves.js";
+import type { SignInEntry } from "../account-rows.js";
 
 // Claude 多账号 (2026-11-03, the user's call: 方案 C). Claude Code keeps one login per config dir — its documented way to
 // stay signed in to several accounts is CLAUDE_CONFIG_DIR (code.claude.com/docs/en/authentication, "Log in with
@@ -20,10 +23,12 @@ import { hostOnlyEnv } from "../agent-env.js";
 // Mode, and an editor that saves by renaming breaks a hard link). The default dir stays the one place these live: a
 // session on any account resumes the same transcript, and the person's terminal `claude` is untouched.
 //
-// Only the person switches (设置 → 模型, or 额度 at the bottom left), and not while a Claude session is at work (the
-// runtime's guard). Studio never moves to another account by itself when one runs out (the user, 2026-11-03).
+// Only the person switches (设置 → 模型, or 额度 at the bottom left); Studio never moves to another account by itself when
+// one runs out (the user, 2026-11-03). A switch takes effect at once, also while sessions are at work (R4-9, the user
+// 2026-12-08): those finish their turn on the account their process was started on (runtime/account-moves.ts).
 
 const KEY = "settings:claude-accounts";
+const PLAN: Record<string, string> = { max: "Max", pro: "Pro", team: "Team", enterprise: "Enterprise", free: "Free" };
 export const DEFAULT_ACCOUNT = "default";
 
 /** Dirs an added account shares with the default one (only those the default dir has, `projects` always). */
@@ -67,12 +72,22 @@ export interface ClaudeAccountsOptions {
   baseEnv?: NodeJS.ProcessEnv;
 }
 
+/** What the Claude runtime knows of the processes on the accounts. */
+export interface AccountProcesses {
+  /** The account in use changed: idle processes on another one close (settles once they have). */
+  switched(from: Id, to: Id): Promise<void>;
+  staying(): AccountStaying[];
+  /** How many processes run on the account. */
+  on(id: Id): number;
+}
+
 /** The account list, the current account, signing in, and linking an account's dir to the default one. */
 export class ClaudeAccounts {
   private readonly logins = new Map<Id, { child: ChildProcess; state: ClaudeAccountLogin; timer: NodeJS.Timeout }>();
   private readonly listeners = new Set<() => void>();
-  /** Set by the Claude runtime: why switching is not possible now (a session at work), and what to do before it. */
-  private guard: { blocked(): string | null; beforeSwitch(): Promise<void> } | null = null;
+  /** Accounts whose dir holds a login `claude auth status` says is none (asked when one was expired); told by noteStatus. */
+  private readonly loggedOutIds = new Set<Id>();
+  private processes: AccountProcesses | null = null;
 
   constructor(
     private readonly store: Store,
@@ -83,8 +98,19 @@ export class ClaudeAccounts {
     return this.options.root ?? join(homedir(), ".claude-accounts");
   }
 
-  setGuard(guard: { blocked(): string | null; beforeSwitch(): Promise<void> }): void {
-    this.guard = guard;
+  /** Set by the Claude runtime. */
+  setProcesses(processes: AccountProcesses): void {
+    this.processes = processes;
+  }
+
+  /** The sessions still on another account than the one in use. */
+  staying(): AccountStaying[] {
+    return this.processes?.staying() ?? [];
+  }
+
+  /** The runtime's: who is still on another account changed. */
+  stayingChanged(): void {
+    this.changed();
   }
 
   /** Called on every change (list, current, a sign-in's progress). */
@@ -128,6 +154,12 @@ export class ClaudeAccounts {
     return this.read().current;
   }
 
+  /** An account's name and the email `auth status` last gave (for host.log), or null when there is no such account. */
+  describe(id: Id): { label: string; email: string | null } | null {
+    const a = this.read().accounts.find((x) => x.id === id);
+    return a ? { label: labelOf(a, this.profileOf(a).email), email: this.profileOf(a).email ?? a.email ?? null } : null;
+  }
+
   /** How many accounts there are (one: everything looks as before multi-account). */
   count(): number {
     return this.read().accounts.length;
@@ -141,9 +173,58 @@ export class ClaudeAccounts {
   }
 
   /** Every signed-in or not account's home, for reading quotas (no linking: nothing runs there). */
-  homes(): Array<AccountHome & { label: string; current: boolean }> {
+  homes(): Array<AccountHome & { label: string; current: boolean; name: string | null; email: string | null; plan: string | null }> {
     const saved = this.read();
-    return saved.accounts.map((a) => ({ id: a.id, dir: a.dir, explicit: a.id !== DEFAULT_ACCOUNT || this.options.defaultExplicit, label: labelOf(a), current: a.id === saved.current }));
+    return saved.accounts.map((a) => {
+      const explicit = a.id !== DEFAULT_ACCOUNT || this.options.defaultExplicit;
+      const claude = this.profileOf(a);
+      return { id: a.id, dir: a.dir, explicit, label: labelOf(a, claude.email), current: a.id === saved.current, name: claude.name, email: claude.email ?? a.email ?? null, plan: claude.plan ?? a.plan ?? null };
+    });
+  }
+
+  /** Who the account's dir is signed in as now (its `.claude.json`): a sign-in made in a terminal shows at once. */
+  private profileOf(a: SavedAccount): ClaudeProfile {
+    return claudeProfileOf(a.dir, a.id !== DEFAULT_ACCOUNT || this.options.defaultExplicit);
+  }
+
+  private signedOut(a: SavedAccount): boolean {
+    return localClaudeSignedIn(a.dir) === false || this.loggedOut(a);
+  }
+
+  /**
+   * `claude auth status` said nobody is signed in there. Not when its settings give Claude Code a key (R5-14,
+   * 2026-12-09): someone on a third-party address only never signed in to an account, and their CLI works.
+   */
+  private loggedOut(a: SavedAccount): boolean {
+    return this.loggedOutIds.has(a.id) && !settingsHaveKey(a.dir);
+  }
+
+  /** What `claude auth status` said of the account's login. */
+  noteStatus(id: Id, loggedIn: boolean): void {
+    if (this.loggedOutIds.has(id) === !loggedIn) return;
+    if (loggedIn) this.loggedOutIds.delete(id);
+    else this.loggedOutIds.add(id);
+    this.changed();
+  }
+
+  /** Every sign-in, for the rows windows show (runtime/account-rows.ts). */
+  signIns(): SignInEntry[] {
+    return this.read().accounts.map((a) => {
+      const claude = this.profileOf(a);
+      const out = this.signedOut(a);
+      return {
+        id: a.id,
+        label: labelOf(a, claude.email),
+        named: !!a.label,
+        withTerminal: a.id === DEFAULT_ACCOUNT,
+        signIn: out ? "signed-out" : "ok",
+        name: claude.name,
+        email: claude.email ?? a.email ?? null,
+        plan: claude.plan ?? (a.plan ? (PLAN[a.plan] ?? a.plan) : null),
+        // Signed out, its .claude.json may still name who it was.
+        key: out ? null : claude.key,
+      };
+    });
   }
 
   private homeOf(a: SavedAccount): AccountHome {
@@ -158,17 +239,22 @@ export class ClaudeAccounts {
 
   state(): ClaudeAccountsState {
     const saved = this.read();
-    const accounts: ClaudeAccount[] = saved.accounts.map((a) => ({
-      id: a.id,
-      label: labelOf(a),
-      dir: a.dir,
-      isDefault: a.id === DEFAULT_ACCOUNT,
-      signedIn: localClaudeSignedIn(a.dir),
-      email: a.email ?? null,
-      plan: a.plan ?? null,
-      login: this.logins.get(a.id)?.state ?? null,
-    }));
-    return { current: saved.current, accounts, switchBlocked: this.guard?.blocked() ?? null };
+    const accounts: ClaudeAccount[] = saved.accounts.map((a) => {
+      const claude = this.profileOf(a);
+      return {
+        id: a.id,
+        label: labelOf(a, claude.email),
+        dir: a.dir,
+        isDefault: a.id === DEFAULT_ACCOUNT,
+        signedIn: this.loggedOut(a) ? false : localClaudeSignedIn(a.dir),
+        email: claude.email ?? a.email ?? null,
+        plan: a.plan ?? null,
+        claudeName: claude.name,
+        claudePlan: claude.plan,
+        login: this.logins.get(a.id)?.state ?? null,
+      };
+    });
+    return { current: saved.current, accounts, switchBlocked: null };
   }
 
   // ---- changing ----------------------------------------------------------------------------------------------------
@@ -195,27 +281,27 @@ export class ClaudeAccounts {
     this.changed();
   }
 
-  /** 切换. The guard refuses while a Claude session is at work, and closes the idle processes of the old account. */
+  /** 切换: at once, whatever runs (R4-9); a signed-out account is refused. The answer waits for the idle processes to close. */
   async switchTo(id: Id): Promise<void> {
     const saved = this.read();
     const a = this.require(saved, id);
     if (saved.current === id) return;
-    if (localClaudeSignedIn(a.dir) === false) throw Object.assign(new Error(`账号「${labelOf(a)}」还没登录，先登录再切换`), { code: "conflict" });
-    const blocked = this.guard?.blocked();
-    if (blocked) throw Object.assign(new Error(blocked), { code: "conflict" });
-    await this.guard?.beforeSwitch();
-    const now = this.read();
-    now.current = id;
-    this.write(now);
+    if (this.signedOut(a)) throw Object.assign(new Error(`账号「${labelOf(a, this.profileOf(a).email)}」还没登录，先登录再切换`), { code: "conflict" });
+    const from = saved.current;
+    saved.current = id;
+    this.write(saved);
     this.changed();
+    await this.processes?.switched(from, id);
   }
 
   /** Removes an added account: its sign-in, its dir (links first: never what they point to). */
   remove(id: Id): void {
     const saved = this.read();
     const a = this.require(saved, id);
-    if (a.id === DEFAULT_ACCOUNT) throw Object.assign(new Error("本机默认账号不能删除"), { code: "bad_request" });
+    if (a.id === DEFAULT_ACCOUNT) throw Object.assign(new Error("和终端共用的账号不能删除"), { code: "bad_request" });
     if (saved.current === id) throw Object.assign(new Error("正在使用的账号不能删除：先切换到别的账号"), { code: "conflict" });
+    const inUse = inUseText(this.processes?.on(id) ?? 0, "删除");
+    if (inUse) throw Object.assign(new Error(inUse), { code: "conflict" });
     this.cancelLogin(id, false);
     removeAccountDir(this.root, a.dir);
     saved.accounts = saved.accounts.filter((x) => x.id !== id);
@@ -275,6 +361,7 @@ export class ClaudeAccounts {
       const signedIn = localClaudeSignedIn(a.dir) !== false;
       if (code === 0 && signedIn) {
         this.logins.delete(id);
+        this.loggedOutIds.delete(id);
         this.changed();
         void this.refresh(id);
         return;
@@ -325,6 +412,8 @@ export class ClaudeAccounts {
     b.email = status.loggedIn ? (status.email ?? null) : null;
     b.plan = status.loggedIn ? (status.subscriptionType ?? null) : null;
     this.write(now);
+    if (status.loggedIn) this.loggedOutIds.delete(id);
+    else this.loggedOutIds.add(id);
     this.changed();
   }
 
@@ -338,8 +427,36 @@ export class ClaudeAccounts {
   }
 }
 
-function labelOf(a: SavedAccount): string {
-  return a.label || a.email || (a.id === DEFAULT_ACCOUNT ? "本机默认账号" : "新账号");
+/**
+ * The account as its Claude login knows it (2026-11-12, the user: 最好能看到账号的真正 Claude 名称): `oauthAccount` of the
+ * `.claude.json` the CLI uses for the dir — the dir's own when CLAUDE_CONFIG_DIR is set for it, else ~/.claude.json.
+ */
+export interface ClaudeProfile {
+  name: string | null;
+  email: string | null;
+  plan: string | null;
+  /** The account and the organization it is signed in to (each has its own quota); null when the file names no account. */
+  key: string | null;
+}
+
+const NO_PROFILE: ClaudeProfile = { name: null, email: null, plan: null, key: null };
+
+export function claudeProfileOf(dir: string, explicit: boolean): ClaudeProfile {
+  // A test run names nobody real (its windows are screenshots in the repository).
+  if (!explicit && process.env.AMO_STUDIO_TEST === "1") return NO_PROFILE;
+  try {
+    const a = (JSON.parse(readFileSync(explicit ? join(dir, ".claude.json") : join(homedir(), ".claude.json"), "utf8")) as { oauthAccount?: Record<string, unknown> }).oauthAccount ?? {};
+    const text = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
+    const who = text(a.accountUuid) ?? text(a.emailAddress)?.toLowerCase() ?? null;
+    return { name: text(a.displayName) ?? text(a.fullName), email: text(a.emailAddress), plan: text(a.planDisplayName), key: who ? `${who}|${text(a.organizationUuid) ?? ""}` : null };
+  } catch {
+    return NO_PROFILE;
+  }
+}
+
+/** The person's name for it, else who it is signed in as now (the email kept from an earlier sign-in only when that is not known). */
+function labelOf(a: SavedAccount, email: string | null): string {
+  return a.label || email || a.email || (a.id === DEFAULT_ACCOUNT ? "本机账号" : "新账号");
 }
 
 /** `claude auth status --json` (CLI 2.1.268+): { loggedIn, email, subscriptionType, … }; null when it did not answer. */
@@ -369,72 +486,15 @@ export function authStatus(exe: string, env: Record<string, string>, timeoutMs =
   });
 }
 
-const same = (a: string, b: string) => resolve(a).toLowerCase() === resolve(b).toLowerCase();
-
 /**
  * Links an added account's dir to the default one: SHARED_DIRS as directory junctions (`projects` made in the default
- * dir when missing), SHARED_FILES copied when they differ. A real dir already standing where a link goes is left as it
- * is when it holds anything (never deleted), and replaced by the link when empty.
+ * dir when missing), SHARED_FILES copied when they differ (account-dirs.ts).
  */
 export function linkShared(defaultDir: string, dir: string): void {
-  mkdirSync(dir, { recursive: true });
-  for (const name of SHARED_DIRS) {
-    const src = join(defaultDir, name);
-    if (name === "projects") mkdirSync(src, { recursive: true });
-    if (!existsSync(src)) continue;
-    const dst = join(dir, name);
-    let st: ReturnType<typeof lstatSync> | null = null;
-    try {
-      st = lstatSync(dst);
-    } catch {
-      st = null;
-    }
-    if (st?.isSymbolicLink()) {
-      let target = "";
-      try {
-        target = readlinkSync(dst);
-      } catch {
-        target = "";
-      }
-      if (target && same(target, src)) continue;
-      unlinkSync(dst);
-    } else if (st?.isDirectory()) {
-      if (readdirSync(dst).length) continue;
-      rmdirSync(dst);
-    } else if (st) {
-      continue;
-    }
-    symlinkSync(src, dst, "junction");
-  }
-  for (const name of SHARED_FILES) {
-    const src = join(defaultDir, name);
-    if (!existsSync(src)) continue;
-    const dst = join(dir, name);
-    let differs = true;
-    try {
-      differs = !readFileSync(src).equals(readFileSync(dst));
-    } catch {
-      differs = true;
-    }
-    if (differs) copyFileSync(src, dst);
-  }
+  linkAccountDir(defaultDir, dir, { dirs: SHARED_DIRS, always: ["projects"], files: SHARED_FILES });
 }
 
-/**
- * Deletes an added account's dir: only one inside `root`, its links taken away first (unlinking a junction leaves
- * what it points to alone), then the rest — the account's own login and settings.
- */
+/** Deletes an added account's dir: only one inside `root`, its links taken away first (account-dirs.ts). */
 export function removeAccountDir(root: string, dir: string): void {
-  const rel = relative(resolve(root), resolve(dir));
-  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return;
-  if (!existsSync(dir)) return;
-  for (const name of readdirSync(dir)) {
-    const p = join(dir, name);
-    try {
-      if (lstatSync(p).isSymbolicLink()) unlinkSync(p);
-    } catch {
-      // gone already
-    }
-  }
-  rmSync(dir, { recursive: true, force: true });
+  removeAccountTree(root, dir);
 }

@@ -1,6 +1,6 @@
-import { REMOTE_KINDS, parseRemoteProfileId, remoteProfileId, type ApprovalDecision, type Attachment, type Id, type ModelProfile, type NewSessionInput, type PromptTemplate, type QuestionReply, type RemoteItemsAnswer, type RemoteListAnswer, type RemotePush, type RemoteSyncing, type RemoteTaskSnapshot, type Session, type SessionItem, type Task, type TaskRemote } from "@amo-studio/protocol";
+import { REMOTE_FORK_SINCE, REMOTE_KINDS, REMOTE_MCP_SINCE, REMOTE_ORDER_SINCE, REMOTE_SESSION_TITLE_SINCE, REMOTE_SEND_NOW_SINCE, parseRemoteProfileId, remoteProfileId, type ApprovalDecision, type Attachment, type ForkRequest, type ForkTurn, type Id, type McpApply, type McpChoices, type McpSessionState, type ModelProfile, type NewSessionInput, type PromptTemplate, type QuestionReply, type RemoteItemsAnswer, type RemoteForkAsk, type RemoteListAnswer, type RemoteMcpList, type RemoteProfileView, type RemotePush, type RemoteSyncing, type RemoteTaskSnapshot, type Session, type SessionItem, type Task, type TaskRemote, type MessageSender } from "@amo-studio/protocol";
 import type { DeviceRef } from "@amo-studio/relay";
-import type { SendMode } from "../../runtime/runtime.js";
+import type { SendMode, SendOptions } from "../../runtime/runtime.js";
 import { HostError } from "../../core/shared.js";
 import type { HostErrorCode } from "@amo-studio/protocol";
 import type { HostEventInput } from "../../store/store.js";
@@ -116,7 +116,7 @@ export class RemoteCopies {
       const e = (f.body ?? {}) as { code?: string; message?: string };
       // A command A's Studio does not know yet (远程创建's rt.catalog / rt.create, 2026-10-29): say what to do.
       if (e.code === "unknown_kind") throw new HostError("runtime_error", `${name} 上的 Studio 版本太旧，先在那台电脑上更新`);
-      const code: HostErrorCode = e.code === "not_found" || e.code === "bad_request" || e.code === "conflict" || e.code === "read_only" ? e.code : "runtime_error";
+      const code: HostErrorCode = e.code === "not_found" || e.code === "bad_request" || e.code === "conflict" || e.code === "read_only" || e.code === "memory_gone" ? e.code : "runtime_error";
       throw new HostError(code, e.message ?? `${name} 回了一个错误`);
     }
     return f.body as T;
@@ -219,9 +219,21 @@ export class RemoteCopies {
       device: peer.device,
       name: this.ctx.peer(peer)?.name ?? existing?.remote?.name ?? peer.account,
       state: "active",
-      profiles: snap.profiles.map((p) => ({ id: remoteProfileId(peer.device, p.id), label: p.label })),
+      profiles: snap.profiles.map((p) => copyProfile(peer, p)),
       allowed: snap.allowed.map((p) => remoteProfileId(peer.device, p)),
       grantedAt: snap.grantedAt,
+      // 远程分支 (2026-11-12): an older A does not fork for this computer; the task page greys 分支 and says to update it.
+      ...(snap.fork ? { fork: true } : {}),
+      // 立即发送 (2026-11-12): an older A never got it (the relay refused its name); the button says to update A.
+      ...(snap.sendNow ? { sendNow: true } : {}),
+      // 2026-11-17: the files sent along in its conversation, and its MCP servers to pick from (an older A has neither).
+      ...(snap.attachedFiles ? { attachedFiles: true } : {}),
+      ...(snap.sessionTitle ? { sessionTitle: true } : {}),
+      ...(snap.mcp ? { mcp: true } : {}),
+      // 拖拽排序 (2026-11-17): an older A neither reorders nor sends ranks; the list says to update it.
+      ...(snap.order ? { order: true } : {}),
+      // What A's other features answer about a session (2026-11-15: rt.tracks); an older A says nothing.
+      ...(Array.isArray(snap.kinds) && snap.kinds.length ? { kinds: snap.kinds.filter((k) => typeof k === "string") } : {}),
       // Where A names its projects (2026-11-09; an older A does not: what was heard before stays).
       ...projectsOf(snap.task.project !== undefined ? snap.task.project : existing?.remote?.project, snap.sessionProjects ?? existing?.remote?.sessionProjects),
     };
@@ -283,7 +295,10 @@ export class RemoteCopies {
             const r = await this.ask<RemoteItemsAnswer>(peer, REMOTE_KINDS.items, { sessionId, since });
             // Many: written quietly, the windows told once at the end (LIVE_ITEMS).
             if (!quiet && (r.more || r.items.length > LIVE_ITEMS)) quiet = true;
-            for (const item of r.items) this.putItem(item, quiet);
+            // A page is one commit (R4-18): one each held this computer 1.0–1.5 s a page.
+            this.store.transaction(() => {
+              for (const item of r.items) this.putItem(item, quiet);
+            });
             if (!r.more || !r.items.length) break;
             since = r.items[r.items.length - 1]!.seq;
           }
@@ -300,8 +315,12 @@ export class RemoteCopies {
   /** `quiet`: stored only; the windows are told by items.reloaded when the catch-up ends. */
   private putItem(item: SessionItem, quiet = false): void {
     const taskId = this.store.getSession(item.sessionId)?.taskId;
-    const { item: stored, added } = this.store.putRemoteItem(taskId ? this.images.localize(taskId, item) : item);
-    if (!quiet) this.publish({ type: added ? "item.appended" : "item.updated", item: stored });
+    this.store.transaction(() => {
+      const { item: stored, added, cut } = this.store.putRemoteItem(taskId ? this.images.localize(taskId, item) : item);
+      if (quiet) return;
+      if (cut) this.publish({ type: "items.reloaded", sessionId: item.sessionId });
+      else this.publish({ type: added ? "item.appended" : "item.updated", item: stored });
+    });
   }
 
   /** The copy of a session of `peer`'s, while its task is still granted. */
@@ -331,7 +350,8 @@ export class RemoteCopies {
         if (!t?.remote || !same(t.remote, peer)) return void later(() => this.syncTask(peer, p.task.id));
         if (t.remote.state !== "active" || t.archivedAt) return;
         const before = this.profilesStamp();
-        const remote: TaskRemote = { ...t.remote, profiles: p.profiles.map((x) => ({ id: remoteProfileId(peer.device, x.id), label: x.label })), allowed: p.allowed.map((x) => remoteProfileId(peer.device, x)), ...(p.task.project !== undefined ? { project: p.task.project } : {}) };
+        const { fork: _fork, sendNow: _sendNow, attachedFiles: _files, mcp: _mcp, sessionTitle: _title, order: _order, ...kept } = t.remote;
+        const remote: TaskRemote = { ...kept, profiles: p.profiles.map((x) => copyProfile(peer, x)), allowed: p.allowed.map((x) => remoteProfileId(peer.device, x)), ...(p.task.project !== undefined ? { project: p.task.project } : {}), ...(p.fork ? { fork: true } : {}), ...(p.sendNow ? { sendNow: true } : {}), ...(p.attachedFiles ? { attachedFiles: true } : {}), ...(p.mcp ? { mcp: true } : {}), ...(p.sessionTitle ? { sessionTitle: true } : {}), ...(p.order ? { order: true } : {}) };
         this.publish({ type: "task.upserted", task: this.store.updateTask(t.id, { title: p.task.title, column: p.task.column, description: p.task.description ?? "", remote }) });
         this.profilesChanged(before);
         return;
@@ -355,8 +375,9 @@ export class RemoteCopies {
         const s = this.liveCopy(peer, p.item.sessionId);
         if (!s) return;
         const last = this.store.lastItemSeq(s.id);
-        if (this.store.getItem(p.item.id) || p.item.seq === last + 1) this.putItem(p.item);
-        else if (p.item.seq > last + 1) later(() => this.catchUp(peer, s.id));
+        // One not known at a seq already here: A went on from before its last commits (putRemoteItem's `cut`).
+        if (this.store.getItem(p.item.id) || p.item.seq <= last + 1) this.putItem(p.item);
+        else later(() => this.catchUp(peer, s.id));
         return;
       }
       case "open": {
@@ -365,7 +386,7 @@ export class RemoteCopies {
         const t = this.store.getTask(p.taskId);
         if (!t?.remote || !same(t.remote, peer) || t.remote.state !== "active" || t.archivedAt) return;
         const at = new Date().toISOString();
-        if (typeof p.packId === "string") this.publish({ type: "viewpack.open", packId: p.packId, at, ...(typeof p.itemId === "string" ? { itemId: p.itemId } : {}), remote: t.id });
+        if (typeof p.packId === "string") this.publish({ type: "viewpack.open", packId: p.packId, at, ...(typeof p.itemId === "string" ? { itemId: p.itemId } : {}), ...(typeof p.sessionId === "string" ? { sessionId: p.sessionId } : {}), remote: t.id });
         else if (p.review && typeof p.review.workspaceId === "string") this.publish({ type: "review.open", target: { ...p.review, remote: t.id }, at });
         return;
       }
@@ -448,13 +469,13 @@ export class RemoteCopies {
   }
 
   /** A message, its pictures and files sent first (2026-10-29 evening: they were refused before). */
-  async send(sessionId: Id, text: string, images: readonly Attachment[], options: { now?: boolean } = {}): Promise<{ mode: SendMode }> {
+  async send(sessionId: Id, text: string, images: readonly Attachment[], options: SendOptions = {}): Promise<{ mode: SendMode }> {
     const { peer } = this.target(sessionId);
     const along = await sendAlong((p, k, b, ms, off) => this.ask(p, k, b, ms, off), peer, this.ctx.peer(peer)?.name ?? peer.account, text, images);
     // A's copy of the message names its own attachments: this computer's go in their place (copy-images.ts).
     this.images.sent(sessionId, images.map((a) => a.id));
     try {
-      return await this.ask<{ mode: SendMode }>(peer, REMOTE_KINDS.send, { sessionId, text: along.text, ...(along.uploads.length ? { uploads: along.uploads } : {}), ...(options.now ? { now: true } : {}) });
+      return await this.ask<{ mode: SendMode }>(peer, REMOTE_KINDS.send, { sessionId, text: along.text, ...(along.uploads.length ? { uploads: along.uploads } : {}), ...(options.now ? { now: true } : {}), ...(options.startOver ? { startOver: true } : {}), ...notPerson(options.by) });
     } catch (err) {
       this.images.failed(sessionId);
       throw err;
@@ -477,15 +498,17 @@ export class RemoteCopies {
   }
 
   /** 立即发送 (2026-11-02): a waiting message of the session, on A; the item's change comes back with A's push. */
-  async sendNow(sessionId: Id, itemId: Id): Promise<void> {
-    const { peer } = this.target(sessionId);
-    await this.ask(peer, REMOTE_KINDS.sendNow, { sessionId, itemId });
+  async sendNow(sessionId: Id, itemId: Id, options: { startOver?: boolean } = {}): Promise<void> {
+    const { task, peer } = this.target(sessionId);
+    // Said here, before anything goes (2026-11-12): an older A would never hear it.
+    if (!task.remote?.sendNow) throw new HostError("bad_request", `${task.remote?.name ?? "那台电脑"} 上的 Studio 要更新到 ${REMOTE_SEND_NOW_SINCE} 或更新的版本，才能从这台电脑立即发送`);
+    await this.ask(peer, REMOTE_KINDS.sendNow, { sessionId, itemId, ...(options.startOver ? { startOver: true } : {}) });
   }
 
   /** 重新发送 (2026-11-02): A sends its own copy of the message again (with the pictures A keeps). */
-  async resend(sessionId: Id, itemId: Id): Promise<{ mode: SendMode }> {
+  async resend(sessionId: Id, itemId: Id, options: { startOver?: boolean } = {}): Promise<{ mode: SendMode }> {
     const { peer } = this.target(sessionId);
-    return this.ask<{ mode: SendMode }>(peer, REMOTE_KINDS.resend, { sessionId, itemId });
+    return this.ask<{ mode: SendMode }>(peer, REMOTE_KINDS.resend, { sessionId, itemId, ...(options.startOver ? { startOver: true } : {}) });
   }
 
   /**
@@ -527,20 +550,137 @@ export class RemoteCopies {
     return stored;
   }
 
+  /**
+   * 分支 dialog's turns of a copy's session (远程分支, 2026-11-12): A's list, as only A knows which can be forked (the
+   * session's runtime, Claude's fork points). An older A does not know the ask.
+   */
+  async forkTurns(sessionId: Id): Promise<ForkTurn[]> {
+    const { task, peer } = this.target(sessionId);
+    this.canFork(task);
+    const answer = await this.ask<{ turns?: ForkTurn[] }>(peer, REMOTE_KINDS.forkTurns, { sessionId });
+    return Array.isArray(answer.turns) ? answer.turns : [];
+  }
+
+  /**
+   * 分支 of a copy's session (远程分支, 2026-11-12, the user: 远控模式下也能开分支): made on A, where its model runs; its
+   * copy is kept here at once (A's pushes of it and of its items come too) and is driven from here like the others.
+   */
+  async fork(sessionId: Id, body: ForkRequest): Promise<Session> {
+    const { task, peer } = this.target(sessionId);
+    this.canFork(task);
+    // The model and its settings are the session's; its MCP (2026-11-17) may be picked from A's list.
+    const { mcp: asked, ...rest } = body.options ?? {};
+    if (body.profileId || Object.keys(rest).length) throw new HostError("bad_request", "远程任务的分支用原会话的模型和设置，不能在这台电脑上改");
+    const mcp = mcpChoices(asked);
+    if (mcp) this.canMcp(task);
+    const ask: RemoteForkAsk = { sessionId, ...(body.turnId ? { turnId: body.turnId } : {}), ...(body.as ? { as: body.as } : {}), ...(body.title ? { title: body.title } : {}), ...(mcp ? { mcp } : {}) };
+    const { session } = await this.ask<{ session: Session }>(peer, REMOTE_KINDS.fork, ask, START_MS);
+    const copy = this.store.getSession(session.id) ?? this.putSession(peer, session);
+    void this.catchUp(peer, session.id).catch(() => undefined);
+    return copy;
+  }
+
+  /**
+   * A session command another feature of A answers (RemoteFeature.askCopy, 2026-11-15: rt.tracks). `old`: what to say
+   * when A does not have it (an older Studio there), said here before anything goes.
+   */
+  askSession<T>(sessionId: Id, kind: string, body: Record<string, unknown>, old: (name: string) => string): Promise<T> {
+    const { task, peer } = this.target(sessionId);
+    if (!task.remote?.kinds?.includes(kind)) throw new HostError("bad_request", old(task.remote?.name ?? "那台电脑"));
+    return this.ask<T>(peer, kind, { ...body, sessionId });
+  }
+
+  /** 远程选 MCP (2026-11-17): an older A has no list to pick from (and would start the session without the choice). */
+  private canMcp(task: Task): void {
+    if (!task.remote?.mcp) throw new HostError("bad_request", `${task.remote?.name ?? "那台电脑"} 上的 Studio 要更新到 ${REMOTE_MCP_SINCE} 或更新的版本，才能在这台电脑上选它的 MCP`);
+  }
+
+  /** A's MCP servers a new session of the copy would have on the model (this computer's id of it). */
+  async taskMcp(task: Task, profileId: Id): Promise<RemoteMcpList> {
+    const r = task.remote;
+    if (!r) throw new HostError("not_found", "这不是远程任务");
+    if (r.state !== "active") throw new HostError("read_only", "授权已收回");
+    this.canMcp(task);
+    const ref = parseRemoteProfileId(profileId);
+    if (!ref || ref.device !== r.device || !r.allowed.includes(profileId)) throw new HostError("bad_request", `这个模型不在 ${r.name} 允许远程使用的模型里`);
+    return this.ask<RemoteMcpList>(peerOf(task), REMOTE_KINDS.mcp, { taskId: task.id, profileId: ref.profileId });
+  }
+
+  /** A copy's session's MCP, as A has it (the composer's MCP, 分支). */
+  async sessionMcp(sessionId: Id): Promise<McpSessionState> {
+    const { task, peer } = this.target(sessionId);
+    this.canMcp(task);
+    return sessionMcpState(sessionId, await this.ask<RemoteMcpList>(peer, REMOTE_KINDS.mcp, { sessionId }));
+  }
+
+  /** A copy's session's MCP choices changed here: changed on A, as A's composer would. */
+  async setSessionMcp(sessionId: Id, body: unknown): Promise<McpSessionState & { apply: McpApply }> {
+    const { task, peer } = this.target(sessionId);
+    this.canMcp(task);
+    const choices = (body && typeof body === "object" ? (body as { choices?: unknown }).choices : undefined) as McpChoices | undefined;
+    if (!choices || typeof choices !== "object" || Array.isArray(choices)) throw new HostError("bad_request", "choices must be an object of server names");
+    const list = await this.ask<RemoteMcpList>(peer, REMOTE_KINDS.mcpSet, { sessionId, choices });
+    return { ...sessionMcpState(sessionId, list), apply: list.apply ?? "next-message" };
+  }
+
+  private canFork(task: Task): void {
+    if (!task.remote?.fork) throw new HostError("bad_request", `${task.remote?.name ?? "那台电脑"} 上的 Studio 要更新到 ${REMOTE_FORK_SINCE} 或更新的版本，才能从这台电脑开分支`);
+  }
+
+  /**
+   * 拖拽排序 (2026-11-17, the user: 远端也做): the order is set on A, as A's own list would set it; A's pushes of the
+   * sessions whose place changed come before its answer on the same link, so the copy has them when this returns.
+   */
+  async order(task: Task, order: Id[]): Promise<Session[]> {
+    const r = task.remote!;
+    if (r.state !== "active") throw new HostError("read_only", "授权已收回，不能再调整会话顺序");
+    if (!r.order) throw new HostError("bad_request", `${r.name} 上的 Studio 要更新到 ${REMOTE_ORDER_SINCE} 或更新的版本，才能从这台电脑调整会话的顺序`);
+    const before = new Map(this.store.listSessions({ taskId: task.id }).map((s) => [s.id, s.rank]));
+    await this.ask(peerOf(task), REMOTE_KINDS.order, { taskId: task.id, order });
+    return this.store.listSessions({ taskId: task.id }).filter((s) => s.rank !== before.get(s.id));
+  }
+
   /** 新会话 in a copy: on A, on a model A allows (the first message goes with it); the copy of it comes back. */
-  async start(task: Task, input: NewSessionInput): Promise<Session> {
+  async start(task: Task, input: NewSessionInput, by?: MessageSender): Promise<Session> {
     const r = task.remote!;
     if (r.state !== "active") throw new HostError("read_only", "授权已收回，不能再开会话");
     const ref = parseRemoteProfileId(input.profileId);
     if (!ref || ref.device !== r.device || !r.allowed.includes(input.profileId)) throw new HostError("bad_request", `这个模型不在 ${r.name} 允许远程使用的模型里`);
     const peer = peerOf(task);
+    // 远程选 MCP (2026-11-17): the new session's MCP as picked here from A's list (A takes only its own names).
+    const mcp = mcpChoices(input.options?.mcp);
+    if (mcp) this.canMcp(task);
+    // Its name (新会话 dialog, 2026-11-17): an older A would name it itself, so it is not sent there.
+    const title = typeof input.title === "string" ? input.title.trim() : "";
+    if (title && !r.sessionTitle) throw new HostError("bad_request", `${r.name} 上的 Studio 要更新到 ${REMOTE_SESSION_TITLE_SINCE} 或更新的版本，才能从这台电脑给新会话起名`);
     const images = input.attachments?.length ? this.ctx.host.sessions.images(input.attachments) : [];
     const along = await sendAlong((p, k, b, ms, off) => this.ask(p, k, b, ms, off), peer, r.name, input.text ?? "", images);
-    const { session } = await this.ask<{ session: Session }>(peer, REMOTE_KINDS.start, { taskId: task.id, profileId: ref.profileId, ...(along.text.trim() ? { text: along.text } : {}), ...(along.uploads.length ? { uploads: along.uploads } : {}) }, START_MS);
+    const { session } = await this.ask<{ session: Session }>(peer, REMOTE_KINDS.start, { taskId: task.id, profileId: ref.profileId, ...(along.text.trim() ? { text: along.text } : {}), ...(along.uploads.length ? { uploads: along.uploads } : {}), ...(mcp ? { mcp } : {}), ...(title ? { title } : {}), ...notPerson(by) }, START_MS);
     const copy = this.store.getSession(session.id) ?? this.putSession(peer, session);
     void this.catchUp(peer, session.id).catch(() => undefined);
     return copy;
   }
+}
+
+/** `by` for A (R4-27): only when it is not the person's word, which A takes a message without it for. */
+const notPerson = (by: MessageSender | undefined) => (by && by.kind !== "person" ? { by } : {});
+
+/** MCP choices as asked here (`{name: true | false}`), undefined when none; anything else is refused. */
+export function mcpChoices(v: unknown): Record<string, boolean> | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== "object" || Array.isArray(v) || Object.values(v).some((x) => typeof x !== "boolean")) throw new HostError("bad_request", "mcp 要写成 {\"名字\": true 或 false}");
+  return Object.keys(v).length ? (v as Record<string, boolean>) : undefined;
+}
+
+/** A's answer about a copy's session as this computer's composer reads a session's MCP (no command or address: summary empty). */
+function sessionMcpState(sessionId: Id, list: RemoteMcpList): McpSessionState {
+  const entries = (Array.isArray(list.entries) ? list.entries : []).map((e) => ({ name: e.name, source: e.source, summary: "", on: e.on, inherited: e.inherited ?? e.on, ...(e.choice !== undefined ? { choice: e.choice } : {}), ...(e.note ? { note: e.note } : {}) }));
+  return { sessionId, runtime: "remote", loadLocal: true, entries, perSession: list.perSession !== false, live: false, ...(typeof list.locked === "string" && list.locked ? { locked: list.locked } : {}) };
+}
+
+/** One of A's models as this computer names it, with A's runtime where A said (2026-11-12). */
+function copyProfile(peer: DeviceRef, p: RemoteProfileView): TaskRemote["profiles"][number] {
+  return { id: remoteProfileId(peer.device, p.id), label: p.label, ...(p.runtime ? { runtime: p.runtime } : {}) };
 }
 
 /** TaskRemote's project fields, only those A said. */

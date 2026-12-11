@@ -31,18 +31,33 @@
 
 /* ---- 草稿任务页 ------------------------------------------------------------------------------------------------- */
 
-.draft-page { flex: 1; display: flex; flex-direction: column; min-height: 0; position: relative; }
-.draft-wrap { flex: 1; overflow-y: auto; display: flex; justify-content: center; padding: 40px 24px 32px; }
-.draft { width: min(780px, 100%); display: flex; flex-direction: column; gap: 18px; }
-.draft-ask { margin: 0; font-family: var(--font-display); font-weight: 700; font-size: 30px; line-height: 1.25; letter-spacing: 0.01em; }
-.draft-lede { margin: -8px 0 0; color: var(--text-dim); }
-/* 2026-10-29 (远程创建): 「在这台电脑上 | 在别的设备上」 beside the question. */
-.draft-ask-row { display: flex; align-items: center; gap: 12px 16px; flex-wrap: wrap; }
-.draft-side { margin-left: auto; }
+.draft-page { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; position: relative; background: var(--bg); }
+.draft-navigation { flex: none; padding: 10px clamp(12px, 2vw, 24px) 0; }
+.draft-wrap { flex: 1; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: minmax(0, 780px); justify-content: center; padding: 0 clamp(12px, 3vw, 24px) 16px; }
+.draft { min-width: 0; display: flex; flex-direction: column; }
+.draft-welcome { flex: 1 0 auto; min-height: 158px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 12px; padding: 16px; }
+.draft-welcome-mark { width: 64px; height: 64px; flex: none; object-fit: cover; object-position: center 35%; border-radius: 50%; border: 1px solid var(--border); background: var(--panel); }
+.draft-welcome-tip { display: flex; align-items: baseline; justify-content: center; flex-wrap: wrap; gap: 2px 8px; max-width: 46ch; margin: 0; color: var(--text-dim); font-size: var(--fs-sm); line-height: 1.55; }
+.draft-tip-label { color: var(--text-faint); font-size: var(--fs-cap); white-space: nowrap; }
+@media (prefers-reduced-motion: no-preference) {
+  .draft-welcome-mark { animation: draft-avatar-in 220ms ease-out; }
+  @keyframes draft-avatar-in { from { opacity: .55; } to { opacity: 1; } }
+}
+.draft-ask { margin: 0; font-family: var(--font-ui); font-weight: 550; font-size: clamp(20px, 3vw, 28px); line-height: 1.3; letter-spacing: -.02em; }
+.draft-entry { flex: none; min-width: 0; }
+.draft-remote-lede { margin: 0; padding: 8px 12px; color: var(--text-dim); font-size: var(--fs-sm); }
 .remote-draft-note { padding-left: 50px; }
 .remote-draft-problem { color: var(--attention); font-size: var(--fs-sm); }
 .remote-draft-notice { color: var(--running-text); }
 .draft-where { display: flex; flex-direction: column; gap: 8px; padding: 12px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.draft-context { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 10px; margin-inline: 12px; padding: 4px 10px; border-radius: 12px 12px 0 0; background: var(--panel-raised); }
+.draft-context svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.2; stroke-linecap: round; stroke-linejoin: round; }
+.draft-device { display: inline-flex; align-items: center; gap: 6px; padding-inline: 4px; color: var(--text-dim); font-size: var(--fs-sm); white-space: nowrap; }
+.draft-project-control { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 6px; min-width: 0; }
+.draft-project-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.draft-project-add { white-space: nowrap; }
+.draft-project-add:disabled { opacity: .55; cursor: default; }
+.draft-entry > .form-error { display: block; margin-top: 6px; }
 .pick-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .pick-lab { width: 44px; flex: none; font-size: var(--fs-cap); color: var(--text-faint); letter-spacing: 0.06em; }
 .draft-oncanvas { font-size: var(--fs-sm); color: var(--text-dim); cursor: pointer; }
@@ -112,6 +127,9 @@
 .quick-pick-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--primary); font-weight: 600; }
 .quick-pick-value.none { color: var(--text-dim); font-weight: 400; }
 .quick-pick .chip-tag { margin-left: 0; }
+/* 先问 (2026-11-25): a switch beside the two pickers. */
+.quick-ask { display: inline-flex; align-items: center; gap: 6px; height: 26px; color: var(--text-dim); font-size: var(--fs-cap); cursor: pointer; }
+.quick-ask input { margin: 0; }
 .quick-error { display: block; padding: 8px 16px 0; }
 .quick-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; padding: 10px 14px; border-top: 1px solid var(--border); background: var(--panel-raised); }
 .quick-hints { margin-left: auto; display: flex; align-items: center; gap: 10px; font-size: 11px; color: var(--text-faint); }
@@ -120,7 +138,6 @@
 /* ---- 接续已有会话 (2026-11-05, plans/done/resume-cli-sessions.md) ----------------------------------------------------- */
 
 .draft-resume-btn { margin-left: auto; }
-.draft-side + .draft-resume-btn, .draft-resume-btn + .draft-side { margin-left: 0; }
 .resume-modal .prompt-body { height: 420px; }
 .resume-group { display: flex; flex-direction: column; gap: 2px; }
 .resume-group + .resume-group { margin-top: 8px; }

@@ -1,21 +1,27 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, powerSaveBlocker, screen, shell, Tray } from "electron";
+import { crashDumpsChoice, listCrashDumps, platformChannel, startCrashDumps } from "@amo-studio/account";
+import { app, BrowserWindow, clipboard, crashReporter, dialog, ipcMain, Menu, nativeImage, nativeTheme, powerSaveBlocker, screen, shell, Tray } from "electron";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { connectHost, HostStartError, keepHostAlive, putHostJson, readHostJson, requestShutdown, stopHost, waitForExit, type HostConnection, type HostLinkOptions } from "./host-link.js";
-import { remoteInUse, remoteQuitNote, type RemoteState } from "@amo-studio/protocol";
+import { connectHost, HostStartError, keepHostAlive, startErrorText, startPhaseLabel, putHostJson, readHostJson, requestShutdown, stopHost, waitForExit, type HostConnection, type HostLinkOptions, type HostStartPhase } from "./host-link.js";
+import { remoteInUse, remoteQuitNote, STUDIO_DISPLAY_NAME, type RemoteState } from "@amo-studio/protocol";
 import { createFocusWindow, displays, focusResizer, letTitleDragsMove, mainBounds, pagePressed, recoverLostClicks, refitFocusWindow, rescaleFocusWindow, setFocusActivatable, ShellPrefs, UI_SCALES, uiScaleOk } from "./focus-window.js";
 import { centreIn, displayFor } from "./placement.js";
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { platformDataDir, removeStudioRunning, resolveDataDir, writeStudioRunning } from "./paths.js";
+import { platformDataDir, removeStudioRunning, resolveDataDir, staleSetupProfiles, writeStudioRunning } from "./paths.js";
 import { runSetup, SETUP_TEMP_PROFILE } from "./setup.js";
+import { StartWindow, type HostStanding } from "./start-window.js";
+import { endHost, hostEndText, hostLookText, lookAtHost } from "@amo-studio/locate/studio-host";
 import { installNotesLink } from "./notes-link.js";
-import { findRelayExe, openInRelay } from "./relay-link.js";
-import { installWindowControls, sendMaximized, setupReviewWindows, setupViewerWindows } from "@amo-studio/reviewer";
+import { openInRelay } from "./relay-link.js";
+import { installCopyImage, installSaveFile, installWindowControls, sendMaximized, setupReviewWindows, setupViewerWindows } from "@amo-studio/reviewer";
 import { TrayMenu, type MenuEntry } from "@amo-studio/traymenu";
 import { installCanvasWindow } from "./canvas-window.js";
 import { installPlanWindows } from "./plan-window.js";
+import { installCoworkStartWindows } from "./cowork-start-window.js";
+import { installRoundWindows } from "./round-window.js";
+import { installDeskWindows } from "./desk-windows.js";
 import { ResizeTrace } from "./resize-trace.js";
 import { setupBotFlight } from "./bot-window.js";
 import { setupBreakReminder } from "./break-reminder.js";
@@ -36,10 +42,9 @@ import { installFolderIpc } from "./folders.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const studioRoot = resolve(here, "..", "..", "..");
-// A locally compiled client, or a portable sibling; the platform's install still takes precedence.
-const localRelayExe = app.isPackaged ? process.execPath : join(studioRoot, "release", "workstudio-integrated", "WorkStudio", "WorkStudio.exe");
-const bundledRelay = app.isPackaged && existsSync(join(studioRoot, "packages", "relay-app", "dist", "main.js"));
-const relayLaunch = { localExe: bundledRelay ? process.execPath : localRelayExe, localArgs: ["--amo-app=relay"] };
+// Use this build's own relay shell and content. An exe from an older running.json may open Studio instead.
+const relayDir = join(studioRoot, "packages", "relay-app");
+const relayReady = () => existsSync(join(relayDir, "dist", "main.js")) && existsSync(join(relayDir, "client", "index.html"));
 const testMode = process.env.AMO_STUDIO_TEST === "1";
 /** Window and taskbar icon (the exe's own icon is set when packaging). */
 const APP_ICON = join(here, "..", "assets", "icon.png");
@@ -49,6 +54,12 @@ const STUDIO_VERSION = app.isPackaged ? app.getVersion() : "dev";
 const portableDir = process.env.AMO_STUDIO_PORTABLE_DIR ?? (app.isPackaged ? dirname(process.execPath) : null);
 const dataChoice = resolveDataDir({ env: process.env, portableDir, studioRoot, platformDataDir: app.isPackaged ? platformDataDir(app.getAppPath(), process.env) : null });
 const dataDir = dataChoice.dataDir;
+const relayLaunch = () => ({
+  localExe: relayReady() ? process.execPath : undefined,
+  localArgs: app.isPackaged ? ["--amo-app=relay"] : [relayDir, "--workstudio-bundled-relay"],
+  localEnv: { AMO_STUDIO_DATA_DIR: dataDir },
+  localOnly: true,
+});
 
 // Experiments for the resize flicker (2026-10-15; off unless set when starting the app): use the GPU even when
 // Chromium's blocklist says not to, and the system title bar instead of the page-drawn one.
@@ -72,6 +83,10 @@ app.setPath("userData", dataChoice.firstRun ? SETUP_TEMP_PROFILE(tmpdir()) : joi
 
 let host: HostConnection | null = null;
 let stopKeepAlive: (() => void) | null = null;
+/** 启动窗口 (R3-11): while the Host starts; closed once the workbench window shows. */
+let startWindow: StartWindow | null = null;
+/** The Host stopped answering while Studio is open (R4-11): the same window, until it answers or the person is done with it. */
+let silentWindow: StartWindow | null = null;
 let mainWindow: BrowserWindow | null = null;
 let focusWindow: BrowserWindow | null = null;
 /** 拖拽调整大小: the open Focus window's resizer (focusResizer). */
@@ -90,8 +105,11 @@ const focusMouseSet = new WeakMap<Electron.WebContents, boolean>();
 /** 界面大小 one step (Ctrl + = / - / 0), set up with the IPC handlers. */
 let stepUiScaleRef: (dir: 1 | -1 | 0) => void = () => undefined;
 const prefs = new ShellPrefs(dataDir);
-const breakReminder = setupBreakReminder({ image: join(here, "..", "assets", "break-reminder.png"), testMode, enabled: () => prefs.breakReminder(), owner: () => mainWindow });
-const reviews = setupReviewWindows({ url: () => (host ? (process.env.AMO_STUDIO_DEV_URL ?? `${host.url}/`) : null), preload: join(here, "preload.cjs"), icon: APP_ICON, testMode });
+const breakReminder = setupBreakReminder({ imageDir: join(studioRoot, "packages", "ui", "dist", "shin-chan"), testMode, enabled: () => prefs.breakReminder(), owner: () => mainWindow });
+// 崩溃转储 (2026-11-10): Crashpad minidumps in <data>\electron\Crashpad, on by default on the platform's test channel;
+// 设置 → 维护 turns it on or off (from the next start). Tests leave it off unless AMO_CRASH_DUMPS says otherwise.
+const crashDumps = dataChoice.firstRun ? null : startCrashDumps({ app, crashReporter }, "AMO Studio", crashDumpsChoice(prefs.crashDumps()), testMode);
+const reviews = setupReviewWindows({ url: () => (host ? (process.env.AMO_STUDIO_DEV_URL ?? `${host.url}/`) : null), preload: join(here, "preload.cjs"), icon: APP_ICON, testMode, bySession: true });
 // Compatibility with retired pet IPC; no idle-triggered flying windows are created.
 const bot = setupBotFlight({
   url: () => (host ? (process.env.AMO_STUDIO_DEV_URL ?? `${host.url}/`) : null),
@@ -101,7 +119,7 @@ const bot = setupBotFlight({
   onCaught: () => focusWindow?.webContents.send("amo:bot-caught"),
   note: (what) => trace?.note("bot", what),
 });
-const viewers = setupViewerWindows({ url: () => (host ? (process.env.AMO_STUDIO_DEV_URL ?? `${host.url}/`) : null), preload: join(here, "preload.cjs"), icon: APP_ICON, testMode });
+const viewers = setupViewerWindows({ url: () => (host ? (process.env.AMO_STUDIO_DEV_URL ?? `${host.url}/`) : null), preload: join(here, "preload.cjs"), icon: APP_ICON, testMode, bySession: true });
 
 /** Focus is on by default for people and off in tests unless a test turns it on. */
 function setFocusVisible(on: boolean): void {
@@ -186,7 +204,7 @@ async function ask(options: { message: string; detail: string; yes: string }): P
     (g.__amoQuitAsked ??= []).push(options);
     return g.__amoQuitAnswers?.shift() ?? false;
   }
-  const r = await dialog.showMessageBox({ type: "warning", title: "完全退出 AgentGlass", message: options.message, detail: options.detail, buttons: [options.yes, "取消"], defaultId: 1, cancelId: 1, noLink: true });
+  const r = await dialog.showMessageBox({ type: "warning", title: `完全退出${STUDIO_DISPLAY_NAME}`, message: options.message, detail: options.detail, buttons: [options.yes, "取消"], defaultId: 1, cancelId: 1, noLink: true });
   return r.response === 0;
 }
 
@@ -242,7 +260,7 @@ async function quitCompletely(): Promise<void> {
       stopKeepAlive?.();
       mainWindow?.hide();
       focusWindow?.hide();
-      tray?.setToolTip("AgentGlass · 正在退出…");
+      tray?.setToolTip(`${STUDIO_DISPLAY_NAME} · 正在退出…`);
       trace?.note("host", `完全退出: the Host is stopping${answer.running ? ` (${answer.running} sessions interrupted)` : ""}`);
       if (conn.pid && !(await waitForExit(conn.pid, 30_000))) trace?.note("host", "完全退出: the Host still runs after 30 s; quitting anyway");
     }
@@ -281,11 +299,11 @@ function watchRemoteUse(): void {
 }
 
 function trayItems(devUi = false): Array<{ label: string; click: () => void } | { type: "separator" }> {
-  return [{ label: "打开 Studio", click: showMain }, ...(devUi ? [{ label: "恢复安装版界面", click: () => void leaveDevUi() }] : []), { type: "separator" as const }, { label: "完全退出", click: () => void quitCompletely() }];
+  return [{ label: `打开${STUDIO_DISPLAY_NAME}`, click: showMain }, ...(devUi ? [{ label: "恢复安装版界面", click: () => void leaveDevUi() }] : []), { type: "separator" as const }, { label: "完全退出", click: () => void quitCompletely() }];
 }
 
 /**
- * 设置 → 测试功能 → 开发界面目录 (2026-11-05): the windows' UI comes from a worktree's build; when that build does not
+ * 设置 → 维护 → 开发界面目录 (2026-11-05): the windows' UI comes from a worktree's build; when that build does not
  * even draw the window (so its own 恢复安装版 cannot be clicked), the tray puts the installed one back and reloads.
  */
 async function devUiOn(): Promise<boolean> {
@@ -301,9 +319,9 @@ async function leaveDevUi(): Promise<void> {
 }
 
 /** The menu on a right-click (2026-10-29, the user: like 便签's, not Windows' own; @amo-studio/traymenu). */
-const trayWindow = new TrayMenu({ label: "AgentGlass 菜单" });
+const trayWindow = new TrayMenu({ label: `${STUDIO_DISPLAY_NAME} 菜单` });
 async function openTrayMenu(): Promise<void> {
-  const entries: MenuEntry[] = [{ kind: "title", label: "AgentGlass" }];
+  const entries: MenuEntry[] = [{ kind: "title", label: STUDIO_DISPLAY_NAME }];
   for (const i of trayItems(await devUiOn())) entries.push("label" in i ? { kind: "item", label: i.label, strong: i.click === showMain, run: i.click } : { kind: "rule" });
   trayWindow.open(entries);
 }
@@ -325,7 +343,7 @@ function trayImage(): Electron.NativeImage {
 
 function createTray(): void {
   tray = new Tray(trayImage());
-  tray.setToolTip("AgentGlass");
+  tray.setToolTip(STUDIO_DISPLAY_NAME);
   tray.on("click", showMain);
   tray.on("right-click", () => void openTrayMenu());
 }
@@ -377,6 +395,10 @@ if (!app.requestSingleInstanceLock() || quitAsked(process.argv)) {
   // (2026-10-29: 书签, the 画布小窗, Git Review, the viewer and the setup too). The workbench's × only hides it: its
   // close handler (createMainWindow) does that.
   installWindowControls();
+  // 另存为 of a picture (2026-11-11): the system's save dialog, from any window.
+  installSaveFile();
+  // 复制图片 (2026-11-11): Ctrl+C on a picture puts the picture itself on the clipboard.
+  installCopyImage({ testMode });
   // Copy through the main process: navigator.clipboard needs a focused document, which is not always the case.
   // Tests never touch the user's clipboard; they read the recorded text instead.
   // A page's top bar needs this much width (CSS px, lib/fitWidth.ts): the window keeps at least that, never less than
@@ -442,6 +464,22 @@ if (!app.requestSingleInstanceLock() || quitAsked(process.argv)) {
   stepUiScaleRef = stepUiScale;
   ipcMain.handle("amo:focus-get", () => focusWindow !== null);
   ipcMain.handle("amo:focus-set", (_event, on: unknown) => setFocusVisible(on === true));
+  // 设置 → 维护 → 崩溃转储: what runs now, what the next start does, and the dumps there are.
+  const crashInfo = () => {
+    const dir = crashDumps?.dir ?? join(dataDir, "electron", "Crashpad");
+    const dumps = listCrashDumps(dir);
+    const next = crashDumpsChoice(prefs.crashDumps());
+    return { running: crashDumps?.started ?? false, next, setting: prefs.crashDumps(), channel: platformChannel(), dir, count: dumps.length, newest: dumps[0]?.mtimeMs ?? null };
+  };
+  ipcMain.handle("amo:crash-dumps-get", () => crashInfo());
+  ipcMain.handle("amo:crash-dumps-set", (_event, on: unknown) => {
+    prefs.setCrashDumps(on === true ? true : on === false ? false : null);
+    return crashInfo();
+  });
+  ipcMain.handle("amo:crash-dumps-open", async () => {
+    const dir = crashInfo().dir;
+    return existsSync(dir) ? shell.openPath(dir) : "还没有这个文件夹：还没有记下过崩溃。";
+  });
   // Only the Focus window may set its own shape and click-through.
   ipcMain.on("amo:focus-shape", (event, rects: unknown) => {
     if (!focusWindow || event.sender !== focusWindow.webContents || !Array.isArray(rects)) return;
@@ -506,13 +544,25 @@ if (!app.requestSingleInstanceLock() || quitAsked(process.argv)) {
     trace?.note("focus", on === true ? "sizing on" : "sizing off");
     if (testMode) (globalThis as { __amoFocusSizing?: boolean }).__amoFocusSizing = on === true;
   });
+  // 回复 on a tracked session (R4-30): Focus takes the keyboard from a press on the field until the field is left.
+  ipcMain.on("amo:focus-typing", (event, on: unknown) => {
+    if (!focusWindow || event.sender !== focusWindow.webContents) return;
+    setFocusActivatable(focusWindow, on === true);
+    // (Tests leave the person's keyboard alone.)
+    if (on === true && !testMode) focusWindow.focus();
+    trace?.note("focus", on === true ? "typing on" : "typing off");
+  });
   ipcMain.on("amo:focus-resize", (event, phase: unknown) => {
     if (!focusWindow || event.sender !== focusWindow.webContents || (phase !== "start" && phase !== "move" && phase !== "end")) return;
     resizeFocus?.(phase);
   });
   // 在中转里打开 (2026-11-05, relay-link.ts): the AMO 中转 client shows a thread a session sent. Tests only record it.
-  ipcMain.handle("amo:relay-available", () => testMode || findRelayExe(process.env, relayLaunch.localExe) !== null);
-  ipcMain.handle("amo:relay-open", (_event, threadId: unknown) => (threadId === undefined || typeof threadId === "string") && openInRelay(threadId, { testMode, ...relayLaunch }));
+  ipcMain.handle("amo:relay-available", () => testMode || relayReady());
+  ipcMain.handle("amo:relay-open", (_event, threadId: unknown) => (threadId === undefined || typeof threadId === "string") && openInRelay(threadId, { testMode, ...relayLaunch() }));
+  ipcMain.on("amo:relay-theme", (event, theme: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) return;
+    if (theme === "codex" || theme === "system" || theme === "light" || theme === "dark") prefs.setRelayTheme(theme);
+  });
   // "在工作台打开" from Focus: the workbench shows that task and session (and comes forward, except in tests).
   ipcMain.handle("amo:open-in-workbench", (_event, target: unknown) => {
     const t = target as { taskId?: unknown; sessionId?: unknown; show?: unknown; passage?: unknown; topicId?: unknown; calloutId?: unknown; settings?: unknown } | null;
@@ -523,10 +573,11 @@ if (!app.requestSingleInstanceLock() || quitAsked(process.argv)) {
     if (t?.settings === "remote") mainWindow.webContents.send("amo:navigate", { taskId: "", settings: "remote" });
     else if (t?.show !== true) {
       const taskId = typeof t?.taskId === "string" ? t.taskId : "";
-      const passage = taskId && typeof t?.sessionId === "string" ? passageOf(t.passage) : null;
+      const passage = typeof t?.sessionId === "string" ? passageOf(t.passage) : null;
       // 画布审阅 (2026-10-27): a topic's canvas, with a question there to open.
       const topic = !taskId && typeof t?.topicId === "string" && t.topicId ? { topicId: t.topicId, ...(typeof t.calloutId === "string" && t.calloutId ? { calloutId: t.calloutId } : {}) } : {};
-      mainWindow.webContents.send("amo:navigate", { taskId, ...(taskId && typeof t?.sessionId === "string" ? { sessionId: t.sessionId } : {}), ...(passage ? { passage } : {}), ...topic });
+      // A session without a task (R3-25): the workbench opens its window.
+      mainWindow.webContents.send("amo:navigate", { taskId, ...(typeof t?.sessionId === "string" ? { sessionId: t.sessionId } : {}), ...(passage ? { passage } : {}), ...topic });
     }
     if (testMode) {
       const g = globalThis as { __amoMainShown?: number };
@@ -595,8 +646,9 @@ if (!app.requestSingleInstanceLock() || quitAsked(process.argv)) {
         });
       }
       // Throwaway profiles of earlier first-run setups (they cannot be removed while their process runs). Off the main
-      // thread, and a file still held (EBUSY) no longer ends the start (2026-10-20).
-      for (const name of safeList(tmpdir())) if (/^amo-studio-setup-\d+$/.test(name)) void rm(join(tmpdir(), name), { recursive: true, force: true }).catch(() => undefined);
+      // thread, and a file still held (EBUSY) no longer ends the start (2026-10-20). Only those whose process is gone
+      // (2026-12-03): another Studio may be in its first-run setup right now.
+      for (const name of staleSetupProfiles(safeList(tmpdir()), processAlive)) void rm(join(tmpdir(), name), { recursive: true, force: true }).catch(() => undefined);
       const link: HostLinkOptions = {
         dataDir,
         hostBin: join(studioRoot, "packages", "host", "dist", "bin.js"),
@@ -605,14 +657,88 @@ if (!app.requestSingleInstanceLock() || quitAsked(process.argv)) {
         attached: testMode,
         version: STUDIO_VERSION,
       };
-      host = await connectHost(link);
+      // 启动窗口 (R3-11, 2026-12-04): each step of the Host's start, waited for as long as it moves on; the person decides
+      // when to give up (it was a fixed 20 s, then the Host was killed and an English line shown).
+      const look = async (step: HostStartPhase): Promise<HostStanding> => {
+        const seen = await lookAtHost(dataDir);
+        // A step of its start is known: this shell started it.
+        if (step !== "connect" && seen.kind !== "foreign")
+          return { text: seen.pid && seen.kind !== "none" ? `后台正在启动，停在「${startPhaseLabel(step)}」（进程 ${seen.pid}）。` : "后台没有在运行。", canEnd: step !== "upgrade" && seen.kind === "running" };
+        return { text: hostLookText(seen), canEnd: seen.kind === "running" || seen.kind === "foreign" };
+      };
+      const windowOptions = {
+        preload: join(here, "preload.cjs"),
+        icon: APP_ICON,
+        testMode,
+        logFile: join(dataDir, "host.log"),
+        display: !testMode || process.env.AMO_STUDIO_TEST_START_WINDOW === "1",
+        ...(process.env.AMO_STUDIO_START_STALL_MS ? { stallMs: Number(process.env.AMO_STUDIO_START_STALL_MS) } : {}),
+        ...(process.env.AMO_STUDIO_START_SLOW_MS ? { slowMs: Number(process.env.AMO_STUDIO_START_SLOW_MS) } : {}),
+        look,
+      };
+      startWindow = new StartWindow(windowOptions);
+      if (testMode) (globalThis as { __amoStartWindow?: StartWindow }).__amoStartWindow = startWindow;
+      for (;;) {
+        try {
+          host = await connectHost({ ...link, stallMs: null, signal: startWindow.signal, onProgress: (p) => startWindow?.progress(p) });
+          break;
+        } catch (err) {
+          if (!(err instanceof HostStartError)) throw err;
+          // 结束后台并重新启动, asked for twice by the person (R4-11): ended only when it is certainly this data dir's Host.
+          if (err.detail.quit && startWindow.ending) {
+            startWindow.end();
+            const ended = await endHost(dataDir);
+            trace?.mark("start", `the person ended the Host: ${JSON.stringify(ended)}`);
+            if (!ended.ok && ended.reason !== "answers" && (await startWindow.failed(hostEndText(ended))) === "quit") throw err;
+            startWindow.restart();
+            continue;
+          }
+          if (err.detail.quit) throw err;
+          trace?.mark("start", `the Host did not start: ${err.message}`);
+          // Tests see the error (the window would wait for an answer nobody gives), but one that brings the window answers it.
+          if (testMode && process.env.AMO_STUDIO_TEST_START_WINDOW !== "1") throw err;
+          if ((await startWindow.failed(startErrorText(err))) === "quit") throw new HostStartError(err.message, err.forPerson, { ...err.detail, quit: true });
+          startWindow.restart();
+        }
+      }
+      startWindow.ready();
       writeShellFile();
+      // R4-11: not answering for as long as the 启动窗口 waits — the person is asked, again every 5 minutes after 继续等.
+      let askAgain = 0;
+      const askSilent = async (since: number): Promise<void> => {
+        if (silentWindow || appQuitting || Date.now() < Math.max(since + (windowOptions.stallMs ?? 90_000), askAgain)) return;
+        const win = (silentWindow = new StartWindow({ ...windowOptions, display: !testMode || process.env.AMO_STUDIO_TEST_SILENT_WINDOW === "1" }));
+        let choice = await win.silent(since);
+        while (choice === "end") {
+          win.end();
+          const ended = await endHost(dataDir);
+          trace?.mark("host", `the person ended the Host: ${JSON.stringify(ended)}`);
+          // Gone: the keepalive starts it again.
+          if (ended.ok || ended.reason === "answers") return closeSilent();
+          choice = await win.silent(since, hostEndText(ended));
+        }
+        // Closed because the Host is back: the next time is a new one.
+        if (silentWindow !== win) return;
+        askAgain = Date.now() + 5 * 60_000;
+        closeSilent();
+      };
+      const closeSilent = (): void => {
+        const win = silentWindow;
+        silentWindow = null;
+        win?.close();
+      };
       // The Host crashed or was killed: start it again; the windows reconnect and say what happened.
       stopKeepAlive = keepHostAlive({
         link,
         current: () => host!,
+        onBusy: (since) => void askSilent(since),
+        onAnswers: () => {
+          askAgain = 0;
+          closeSilent();
+        },
         onRestarted: (conn) => {
           host = conn;
+          closeSilent();
           for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.webContents.send("amo:host-restarted");
         },
         // Also into logs/resize-trace.log (2026-10-27): the shell runs detached, so its console went nowhere.
@@ -631,6 +757,13 @@ if (!app.requestSingleInstanceLock() || quitAsked(process.argv)) {
       watchRemoteUse();
       mainWindow = createMainWindow(host);
       breakReminder.start();
+      // The 启动窗口 says 已就绪 until the workbench is on screen (or a moment, for a start into the tray).
+      const closeStart = (): void => {
+        startWindow?.close();
+        startWindow = null;
+      };
+      mainWindow.once("ready-to-show", closeStart);
+      setTimeout(closeStart, 15_000).unref();
       mainWindow.on("closed", () => {
         mainWindow = null;
         // Focus, the review and the viewer windows live with the workbench window.
@@ -676,6 +809,12 @@ if (!app.requestSingleInstanceLock() || quitAsked(process.argv)) {
       installCanvasWindow({ url: process.env.AMO_STUDIO_DEV_URL ?? `${host.url}/`, preload: join(here, "preload.cjs"), icon: APP_ICON, testMode, mainWindow });
       // 计划窗口 (2026-11-09): a plan Claude asks to have reviewed, one window per session.
       installPlanWindows({ url: process.env.AMO_STUDIO_DEV_URL ?? `${host.url}/`, preload: join(here, "preload.cjs"), icon: APP_ICON, testMode, mainWindow });
+      // 开启协作窗口 (2026-11-26): an AI's cowork_start, for the person to confirm and pick people.
+      installCoworkStartWindows({ url: process.env.AMO_STUDIO_DEV_URL ?? `${host.url}/`, preload: join(here, "preload.cjs"), icon: APP_ICON, testMode, mainWindow });
+      // 会话弹窗 (2026-11-16): a card of 脉络's building, its conversation in a window of its own.
+      installRoundWindows({ url: process.env.AMO_STUDIO_DEV_URL ?? `${host.url}/`, preload: join(here, "preload.cjs"), icon: APP_ICON, testMode, mainWindow, prefs });
+      // 工作台窗口 (R3-6, 2026-12-03): windows the 工作台 page opens (amo.window.*), pinned ones back after a restart.
+      installDeskWindows({ url: process.env.AMO_STUDIO_DEV_URL ?? `${host.url}/`, preload: join(here, "preload.cjs"), icon: APP_ICON, testMode, mainWindow, dataDir });
       if (!testMode) {
         // Displays unplugged, rearranged or rescaled: keep both windows reachable.
         const refit = () => {
@@ -701,12 +840,19 @@ if (!app.requestSingleInstanceLock() || quitAsked(process.argv)) {
     })
     .catch((err: unknown) => {
       console.error("WorkStudio failed to start:", err);
+      startWindow?.close();
+      startWindow = null;
       // Said to the person, not only logged (2026-10-28): the shell runs detached, and without a window it just
-      // vanished. A Host that said why in words (data of a newer Studio) is shown as it is. Tests only log.
+      // vanished. A Host that said why in words (data of a newer Studio) is shown as it is. Tests only log. Since R3-11 a
+      // Host's failure was already said in the 启动窗口; the person chose 退出 there (or stopped the start).
+      if (err instanceof HostStartError && err.detail.quit) {
+        app.exit(1);
+        return;
+      }
       if (!testMode) {
         const detail = err instanceof Error ? err.message : String(err);
         const text = err instanceof HostStartError ? (err.forPerson ?? `Studio 的后台（Host）没能启动：${detail}\n\n记录在 ${join(dataDir, "host.log")}。`) : `启动时出错：${detail}`;
-        dialog.showErrorBox("AgentGlass 没能启动", text);
+        dialog.showErrorBox(`${STUDIO_DISPLAY_NAME}没能启动`, text);
       }
       app.exit(1);
     });
@@ -728,6 +874,9 @@ if (!app.requestSingleInstanceLock() || quitAsked(process.argv)) {
     appQuitting = true;
     // Quitting stops (in tests) or leaves the Host; it is not to be restarted.
     stopKeepAlive?.();
+    // It keeps its × from closing it otherwise.
+    silentWindow?.close();
+    silentWindow = null;
     // The Host is resident; only a Host this shell attached (tests) stops with the app.
     if (quitting || !host?.child || !testMode) return;
     event.preventDefault();
@@ -762,6 +911,16 @@ if (!app.requestSingleInstanceLock() || quitAsked(process.argv)) {
   });
 }
 
+/** Whether a process still runs (EPERM: it does, as another user's). */
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 function safeList(dir: string): string[] {
   try {
     return readdirSync(dir);
@@ -780,7 +939,7 @@ function createMainWindow(conn: HostConnection): BrowserWindow {
     ...bounds,
     // The smallest size: kept by the resize handler below, not by the window (2026-10-15 flicker; see there).
     ...(windowMinSize ? { minWidth: MAIN_MIN.width, minHeight: MAIN_MIN.height } : {}),
-    title: "AgentGlass",
+    title: STUDIO_DISPLAY_NAME,
     icon: APP_ICON,
     // Before the page paints: the light (editorial) theme is the default.
     backgroundColor: "#efede8",

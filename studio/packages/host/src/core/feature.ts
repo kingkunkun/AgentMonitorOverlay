@@ -15,6 +15,7 @@ export type FeatureName =
   | "downloads"
   | "config"
   | "claudeAccounts"
+  | "accounts"
   | "tasks"
   | "topics"
   | "sessions"
@@ -38,15 +39,24 @@ export type FeatureName =
   | "chatFiles"
   | "cli"
   | "data"
+  | "retention"
   | "stats"
   | "channels"
   | "dsh"
+  | "agy"
   | "maintenance"
   | "remote"
   | "teamRelay"
   | "issues"
   | "delivery"
-  | "duty";
+  | "duty"
+  | "tracks"
+  | "reviewProgress"
+  | "whiteboard"
+  | "pending"
+  | "titles"
+  | "permissions"
+  | "desk";
 
 /** The Host without its features: the store, the runtimes, the event stream and the helpers every feature shares. */
 export type HostCore = Omit<HostService, FeatureName>;

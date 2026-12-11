@@ -1,24 +1,29 @@
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { createReadStream } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { readFile } from "node:fs/promises";
 import { pipeline } from "node:stream";
-import { extname, join, normalize, resolve, sep } from "node:path";
-import { timingSafeEqual } from "node:crypto";
 import { WebSocketServer, type WebSocket } from "ws";
-import type { HostErrorBody, HostEvent } from "@amo-studio/protocol";
+import type { HostEvent } from "@amo-studio/protocol";
 import { HostError, type HostService } from "../service.js";
 import { handleMcpRequest } from "../mcp/amo-mcp.js";
-import { listenInStudioRange } from "../net.js";
+import { listenInStudioRange, listenOnPort } from "../net.js";
 import { FEATURES } from "../features/index.js";
 import { isRemoteCopy, sessionMoving } from "../core/shared.js";
-import { FileReply, JsonReply, route, str, obj, type Route, type RouteContext } from "./route.js";
+import { step } from "../core/stalls.js";
+import { callerOf, type Credentials } from "./caller.js";
+import { createDispatcher, failed, isApi, mayCall, unauthorized, type Dispatcher, type HostReply, type RouteHandler } from "./dispatch.js";
+import { JsonReply, route, obj, type Route } from "./route.js";
 
 export type { RouteContext } from "./route.js";
+export { NOT_MATCHED, type RouteHandler } from "./dispatch.js";
 import type { McpIdentities } from "../mcp/identity.js";
 
 // Host API over HTTP (REST) and WebSocket (events). Binds 127.0.0.1 only; every /api call needs the host token
 // (Authorization: Bearer for REST, ?token= for the event socket since browsers cannot set WS headers).
+// This is the HTTP side only (plans/callers.md, 2026-12-08): read the request, tell who is calling (caller.ts), write back
+// what dispatch.ts answers. Two things cannot go through that, as they need the connection itself: /mcp (the MCP SDK's
+// transport reads the request and writes the response) and the event socket. They tell their caller the same way.
 
 export interface HostServerOptions {
   service: HostService;
@@ -43,26 +48,13 @@ export interface HostServerOptions {
   onShutdown?: (running: number) => void;
 }
 
-
-export type RouteHandler = (ctx: RouteContext) => Promise<unknown | typeof NOT_MATCHED> | unknown | typeof NOT_MATCHED;
-export const NOT_MATCHED = Symbol("not matched");
-
 export interface HostServer {
   port: number;
   url: string;
+  /** The same answers without the port: who calls it has told who is asking (caller.ts). */
+  dispatch: Dispatcher["dispatch"];
   close(): Promise<void>;
 }
-
-
-const MIME: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".json": "application/json",
-  ".woff2": "font/woff2",
-};
 
 export async function startHostServer(options: HostServerOptions): Promise<HostServer> {
   const { service } = options;
@@ -102,23 +94,8 @@ export async function startHostServer(options: HostServerOptions): Promise<HostS
     ...FEATURES.flatMap((f) => f.routes(service)),
   ];
 
-  const match = (method: string, path: string): { route: Route; params: Record<string, string> } | undefined => {
-    for (const r of routes) {
-      if (r.method !== method) continue;
-      const m = r.pattern.exec(path);
-      if (!m) continue;
-      return { route: r, params: Object.fromEntries(r.keys.map((k, i) => [k, decodeURIComponent(m[i + 1]!)])) };
-    }
-    return undefined;
-  };
-
-  const same = (given: string, expected: string) => {
-    const a = Buffer.from(given);
-    const b = Buffer.from(expected);
-    return a.length === b.length && timingSafeEqual(a, b);
-  };
-  const tokenOk = (given: string | null | undefined) => !!given && same(given, options.token);
-  const mcpTokenOk = (given: string | null | undefined) => !!given && (same(given, options.token) || (!!options.mcpToken && same(given, options.mcpToken)));
+  const { find, dispatch } = createDispatcher({ service, routes, uiDir: options.uiDir, extraRoutes: options.extraRoutes });
+  const tellCaller = (given: Credentials) => callerOf(given, { host: options.token, mcp: options.mcpToken });
 
   const allowed = new Set(options.allowedOrigins ?? []);
   const cors = (req: IncomingMessage, res: ServerResponse) => {
@@ -129,21 +106,6 @@ export async function startHostServer(options: HostServerOptions): Promise<HostS
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
       res.setHeader("Vary", "Origin");
     }
-  };
-
-  const send = (res: ServerResponse, status: number, payload: unknown) => {
-    res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
-    res.end(JSON.stringify(payload));
-  };
-  const fail = (res: ServerResponse, status: number, code: HostErrorBody["error"]["code"], message: string) =>
-    send(res, status, { error: { code, message } } satisfies HostErrorBody);
-  const statusOf: Record<HostErrorBody["error"]["code"], number> = {
-    bad_request: 400,
-    not_found: 404,
-    conflict: 409,
-    read_only: 409,
-    runtime_error: 502,
-    internal: 500,
   };
 
   const readBody = (req: IncomingMessage) =>
@@ -182,13 +144,13 @@ export async function startHostServer(options: HostServerOptions): Promise<HostS
       req.on("error", reject);
     });
 
-  const sendFile = (res: ServerResponse, file: FileReply) => {
-    if (!existsSync(file.path)) return fail(res, 404, "not_found", "file not found");
-    res.writeHead(200, { "content-type": file.mime, "cache-control": file.options.fresh ? "no-store" : "private, max-age=31536000, immutable", ...(file.options.cors ? { "access-control-allow-origin": "*" } : {}) });
+  const write = (res: ServerResponse, reply: HostReply) => {
+    res.writeHead(reply.status, reply.headers);
+    if (!("file" in reply)) return void res.end(reply.text);
     // A remote task's copy (at most 20 MB) is read whole: a stream to a picture the page no longer shows was seen to
     // stay open, holding the file, so archiving the copy could not delete its folder (2026-10-29).
-    if (file.options.whole) {
-      readFile(file.path).then(
+    if (reply.whole) {
+      readFile(reply.file).then(
         (data) => res.end(data),
         () => res.destroy(),
       );
@@ -196,74 +158,38 @@ export async function startHostServer(options: HostServerOptions): Promise<HostS
     }
     // pipeline, not pipe: a request given up halfway (a picture replaced before it loaded) closes the file too, so a
     // folder of fetched files can be removed (远程 step 3, 2026-10-29).
-    pipeline(createReadStream(file.path), res, () => undefined);
+    pipeline(createReadStream(reply.file), res, () => undefined);
   };
 
-  const serveUi = (req: IncomingMessage, res: ServerResponse, path: string) => {
-    // 设置 → 测试功能 → 开发界面目录 (2026-11-05): a UI build from a worktree instead of the installed one, while it is set.
-    const dev = options.service.config.devUiDir();
-    const dir = dev ?? options.uiDir;
-    if (!dir || (req.method !== "GET" && req.method !== "HEAD")) return false;
-    const root = resolve(dir);
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(path);
-    } catch {
-      return false; // malformed escape: answer 404 instead of throwing inside the request handler
-    }
-    let file = normalize(join(root, decoded));
-    if (!file.startsWith(root + sep) && file !== root) return false;
-    if (!existsSync(file) || statSync(file).isDirectory()) file = join(root, "index.html");
-    if (!existsSync(file)) return false;
-    // The person may name any folder there: only the kinds of file a UI build is made of are served from it.
-    if (dev && !MIME[extname(file)]) return false;
-    res.writeHead(200, { "content-type": MIME[extname(file)] ?? "application/octet-stream" });
-    createReadStream(file).pipe(res);
-    return true;
-  };
-
-  const server: Server = createServer(async (req, res) => {
+  const take = async (req: IncomingMessage, res: ServerResponse): Promise<unknown> => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     cors(req, res);
     if (req.method === "OPTIONS") return res.writeHead(204).end();
-    const isMcp = url.pathname === "/mcp";
-    if (!url.pathname.startsWith("/api/") && !isMcp) {
-      if (serveUi(req, res, url.pathname)) return;
-      return fail(res, 404, "not_found", "not found");
+    const method = req.method ?? "GET";
+    const { pathname: path, searchParams: query } = url;
+    const { authorization } = req.headers;
+    if (path === "/mcp") {
+      const caller = tellCaller({ authorization });
+      if (caller?.kind !== "session" && caller?.kind !== "local") return write(res, unauthorized());
+      return await handleMcpRequest(service, req, res, method === "POST" ? await readBody(req) : undefined, options.mcpIdentities);
     }
-    const auth = req.headers.authorization;
-    const matched = isMcp ? undefined : match(req.method ?? "GET", url.pathname);
+    // The UI's files: for anyone.
+    if (!isApi(path)) return write(res, await dispatch({ method, path, query }, null));
+    const route = find(method, path)?.route;
     // An <img> cannot send a header: routes that allow it take the token from the query (GET only).
-    const given = auth?.startsWith("Bearer ") ? auth.slice(7) : matched?.route.queryToken && req.method === "GET" ? url.searchParams.get("token") : null;
-    const open = !!matched?.route.open && req.method === "GET";
-    if (!open && !(isMcp ? mcpTokenOk(given) : tokenOk(given))) return fail(res, 401, "bad_request", "missing or invalid host token");
-    if (isMcp) {
-      // AMO MCP (read-only): the same token as the REST API.
-      try {
-        return await handleMcpRequest(options.service, req, res, req.method === "POST" ? await readBody(req) : undefined, options.mcpIdentities);
-      } catch (err) {
-        if (!res.headersSent) return fail(res, err instanceof HostError ? statusOf[err.code] : 500, err instanceof HostError ? err.code : "internal", String((err as Error).message ?? err));
-        return;
-      }
-    }
-    try {
-      const body =
-        req.method === "GET" || req.method === "DELETE" ? undefined : matched?.route.rawBody ? await readRaw(req, matched.route.rawBody) : await readBody(req);
-      if (matched) {
-        // A copy of a paired device's task (远程, step 2) takes only some of the API.
-        service.remote.guardRoute(matched.route, matched.params);
-        const out = await matched.route.handle({ method: req.method!, path: url.pathname, params: matched.params, query: url.searchParams, body });
-        return out instanceof FileReply ? sendFile(res, out) : out instanceof JsonReply ? send(res, out.status, out.body) : send(res, 200, out);
-      }
-      for (const extra of options.extraRoutes ?? []) {
-        const out = await extra({ method: req.method ?? "GET", path: url.pathname, params: {}, query: url.searchParams, body });
-        if (out !== NOT_MATCHED) return send(res, 200, out);
-      }
-      return fail(res, 404, "not_found", `no route for ${req.method} ${url.pathname}`);
-    } catch (err) {
-      if (err instanceof HostError) return fail(res, statusOf[err.code], err.code, err.message);
-      return fail(res, 500, "internal", (err as Error).message ?? String(err));
-    }
+    const caller = tellCaller({ authorization, query: route?.queryToken && method === "GET" ? query.get("token") : null });
+    // Refused before any of the body is read.
+    if (!mayCall(caller, route)) return write(res, unauthorized());
+    const body = method === "GET" || method === "DELETE" ? undefined : route?.rawBody ? await readRaw(req, route.rawBody) : await readBody(req);
+    return write(res, await dispatch({ method, path, query, body }, caller));
+  };
+  // Whatever goes wrong is answered (a body that is not JSON, an address with a broken % escape, a header that cannot be
+  // sent): a request nobody answers would hang.
+  const server: Server = createServer((req, res) => {
+    take(req, res).catch((err: unknown) => {
+      if (!res.headersSent) write(res, failed(err));
+      else if (!res.writableEnded) res.destroy();
+    });
   });
 
   // Event stream: backlog after ?since=, then live events.
@@ -273,7 +199,7 @@ export async function startHostServer(options: HostServerOptions): Promise<HostS
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const origin = req.headers.origin;
     const originOk = !origin || allowed.has(origin) || origin === `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    if (url.pathname !== "/api/events" || !tokenOk(url.searchParams.get("token")) || !originOk) {
+    if (url.pathname !== "/api/events" || tellCaller({ query: url.searchParams.get("token") })?.kind !== "local" || !originOk) {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
       socket.destroy();
       return;
@@ -287,12 +213,14 @@ export async function startHostServer(options: HostServerOptions): Promise<HostS
       });
       const since = Number(url.searchParams.get("since") ?? 0) || 0;
       let cursor = since;
-      for (;;) {
-        const batch = service.store.listEvents(cursor, 1000);
-        for (const e of batch) ws.send(JSON.stringify(e));
-        if (batch.length < 1000) break;
-        cursor = batch.at(-1)!.seq;
-      }
+      step("events a window missed", () => {
+        for (;;) {
+          const batch = service.store.listEvents(cursor, 1000);
+          for (const e of batch) ws.send(JSON.stringify(e));
+          if (batch.length < 1000) break;
+          cursor = batch.at(-1)!.seq;
+        }
+      });
     });
   });
   const broadcast = (e: HostEvent) => {
@@ -302,12 +230,14 @@ export async function startHostServer(options: HostServerOptions): Promise<HostS
   service.on("event", broadcast);
 
   // Port 0 (tests, e2e): a free port in Studio's range, never an arbitrary one (red line 6).
-  if (options.port) await new Promise<void>((r) => server.listen(options.port, "127.0.0.1", r));
+  // A fixed one taken: tried again a moment, then PortInUseError (R3-23), which the Host says and exits on.
+  if (options.port) await listenOnPort(server, options.port);
   else await listenInStudioRange(server);
   const port = (server.address() as AddressInfo).port;
   return {
     port,
     url: `http://127.0.0.1:${port}`,
+    dispatch,
     close: () =>
       new Promise<void>((r) => {
         service.off("event", broadcast);

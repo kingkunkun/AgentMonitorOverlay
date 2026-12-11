@@ -11,7 +11,7 @@ export function RemoteIcon() {
 
 /**
  * The way back from a task or new-task page (2026-10-15): a chevron, the icon of where it returns (看板: columns,
- * 画布: linked cards) and its name. Named 「返回看板」 / 「返回画布」 for screen readers.
+ * 画布: linked cards). The board has no visible label; both still have accessible names.
  */
 export function BackButton({ label, onClick }: { label: string; onClick(): void }) {
   return (
@@ -39,7 +39,7 @@ export function BackButton({ label, onClick }: { label: string; onClick(): void 
           <path d="M6 2.5v11M10 2.5v11" />
         </svg>
       )}
-      <span>{label}</span>
+      {label !== "看板" && <span>{label}</span>}
     </button>
   );
 }

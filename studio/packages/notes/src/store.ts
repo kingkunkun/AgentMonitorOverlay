@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { writeFileWhole } from "@amo-studio/account";
 import {
   ATTACHMENT_MIMES,
   DEFAULT_SCRATCHPAD_SHORTCUT,
   MAX_ATTACHMENT_BYTES,
+  NOTE_RECORD_MAX_FILES,
   normalizeShortcut,
   readScratchpad,
   SCRATCHPAD_MAX_IMAGES,
@@ -16,6 +18,9 @@ import {
   withPage,
   withPageCount,
   type Attachment,
+  type NoteRecord,
+  type NoteRecordFile,
+  type NoteRecordList,
   type Scratchpad,
   type StoredScratchpad,
 } from "@amo-studio/protocol";
@@ -60,9 +65,11 @@ export interface NotesSettings {
 export interface FolderUsage {
   /** pages.json */
   pages: number;
-  /** Images some page (shown or kept) holds. */
+  /** Images referenced by a record or a legacy page. */
   images: number;
-  /** Images no page holds any more, and cache\. */
+  /** Files referenced by a record. */
+  files: number;
+  /** Unreferenced images and files, and cache\. */
   cache: number;
 }
 
@@ -72,14 +79,7 @@ const scaleOk = (n: unknown): n is number => typeof n === "number" && Number.isF
 const keepOk = (n: unknown): n is number => (TODO_KEEP_CHOICES as readonly unknown[]).includes(n);
 const EXT: Record<string, string> = { "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp" };
 const IMAGE_ID = /^att-[0-9a-f-]{36}$/;
-
-/** Writes through a temporary file, so a crash never leaves half a file. */
-function writeAtomic(path: string, text: string): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, text);
-  renameSync(tmp, path);
-}
+const FILE_ID = /^file-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function readJson(path: string): Record<string, unknown> | null {
   try {
@@ -154,7 +154,7 @@ export class NotesStore {
     }
     if (patch.importedAt !== undefined) next.importedAt = typeof patch.importedAt === "string" ? patch.importedAt : null;
     if (patch.workFolder !== undefined) next.workFolder = typeof patch.workFolder === "string" && patch.workFolder ? resolve(patch.workFolder) : null;
-    writeAtomic(this.settingsFile, JSON.stringify(next, null, 2));
+    writeFileWhole(this.settingsFile, JSON.stringify(next, null, 2));
     this.settingsCache = next;
     return next;
   }
@@ -173,8 +173,16 @@ export class NotesStore {
     return join(this.folder, "pages.json");
   }
 
+  private get recordsFile(): string {
+    return join(this.folder, "records.json");
+  }
+
   get imagesDir(): string {
     return join(this.folder, "images");
+  }
+
+  private get filesDir(): string {
+    return join(this.folder, "files");
   }
 
   get cacheDir(): string {
@@ -189,7 +197,7 @@ export class NotesStore {
 
   private save(doc: StoredScratchpad): Scratchpad {
     const updatedAt = new Date().toISOString();
-    writeAtomic(this.pagesFile, JSON.stringify({ ...doc, updatedAt }, null, 2));
+    writeFileWhole(this.pagesFile, JSON.stringify({ ...doc, updatedAt }, null, 2));
     return visibleScratchpad(doc, updatedAt);
   }
 
@@ -201,7 +209,90 @@ export class NotesStore {
   /** Whether the folder holds anything written (an empty one can take Studio's pages). */
   isEmpty(): boolean {
     const { doc } = this.stored();
-    return doc.pages.every((p) => !p.text && !p.attachments.length);
+    return !existsSync(this.recordsFile) && doc.pages.every((p) => !p.text && !p.attachments.length);
+  }
+
+  records(): NoteRecordList {
+    const folder = this.folder;
+    if (!existsSync(this.recordsFile)) {
+      // Old notes have no per-page timestamp. Preserve their order, including previously hidden pages.
+      const records = this.stored().doc.pages.flatMap((p, i) => p.text || p.attachments.length ? [{ ...p, id: `legacy-${i + 1}`, createdAt: null }] : []);
+      return { folder, records };
+    }
+    const doc = readJson(this.recordsFile);
+    if (!Array.isArray(doc?.records)) throw new NotesError("conflict", "记录文件无法读取，请检查工作文件夹里的 records.json。" );
+    const records = (doc.records as NoteRecord[]).sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? ""));
+    return { folder, records };
+  }
+
+  saveRecord(input: Record<string, unknown>, id?: string): NoteRecordList {
+    this.requireRecordFolder(input.folder);
+    if (typeof input.text !== "string" || input.text.length > SCRATCHPAD_MAX_TEXT) throw new NotesError("bad_request", `每条记录最多 ${SCRATCHPAD_MAX_TEXT} 字。`);
+    const attachments = this.checkedImages(input.attachments);
+    const { folder, records } = this.records();
+    const at = id === undefined ? -1 : records.findIndex((entry) => entry.id === id);
+    if (id !== undefined && at < 0) throw new NotesError("not_found", "这条记录已被移除。");
+    const files = input.fileIds === undefined ? records[at]?.files ?? [] : this.checkedFiles(input.fileIds);
+    if (at < 0 && !input.text.trim() && !attachments.length && !files.length) throw new NotesError("bad_request", "写点内容或添加附件后再保存。");
+    const entry: NoteRecord = {
+      id: id ?? randomUUID(), text: input.text, attachments,
+      createdAt: at < 0 ? new Date().toISOString() : records[at]!.createdAt,
+      ...(files.length ? { files } : {}),
+    };
+    if (at < 0) records.unshift(entry);
+    else records[at] = entry;
+    return this.writeRecords({ folder, records });
+  }
+
+  removeRecords(input: Record<string, unknown>): NoteRecordList {
+    this.requireRecordFolder(input.folder);
+    if (!Array.isArray(input.ids) || !input.ids.length || input.ids.some((id) => typeof id !== "string")) throw new NotesError("bad_request", "请先选择要移除的记录。" );
+    const ids = new Set(input.ids);
+    const { folder, records } = this.records();
+    return this.writeRecords({ folder, records: records.filter((record) => !ids.has(record.id)) });
+  }
+
+  private requireRecordFolder(folder: unknown): void {
+    if (folder !== this.folder) throw new NotesError("conflict", "工作文件夹已切换，请返回记录列表后重试。" );
+  }
+
+  private writeRecords(list: NoteRecordList): NoteRecordList {
+    list.records.sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? ""));
+    writeFileWhole(this.recordsFile, JSON.stringify({ records: list.records }, null, 2));
+    return list;
+  }
+
+  saveFile(data: Buffer, folder: unknown, rawName: string): NoteRecordFile {
+    this.requireRecordFolder(folder);
+    if (data.length > MAX_ATTACHMENT_BYTES) throw new NotesError("bad_request", "单个文件最多 20 MB。");
+    const id = `file-${randomUUID()}`;
+    // The storage name is generated; the original name is only for display and download.
+    const label = rawName.split(/[\\/]/).at(-1)!.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+    const name = Array.from(label).slice(0, 160).join("") || "附件";
+    const file = { id, name, size: data.length };
+    mkdirSync(this.filesDir, { recursive: true });
+    writeFileSync(join(this.filesDir, `${id}.bin`), data, { flag: "wx" });
+    writeFileWhole(join(this.filesDir, `${id}.json`), JSON.stringify(file));
+    return file;
+  }
+
+  file(id: string, folder: unknown): NoteRecordFile & { path: string } {
+    this.requireRecordFolder(folder);
+    if (!FILE_ID.test(id)) throw new NotesError("not_found", "找不到这个附件。");
+    const meta = readJson(join(this.filesDir, `${id}.json`));
+    const path = join(this.filesDir, `${id}.bin`);
+    if (!meta || typeof meta.name !== "string" || typeof meta.size !== "number" || !existsSync(path)) throw new NotesError("not_found", "找不到这个附件。");
+    return { id, name: meta.name, size: meta.size, path };
+  }
+
+  private checkedFiles(ids: unknown): NoteRecordFile[] {
+    if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) throw new NotesError("bad_request", "附件列表无效。");
+    const unique = [...new Set(ids as string[])];
+    if (unique.length > NOTE_RECORD_MAX_FILES) throw new NotesError("bad_request", `每条记录最多添加 ${NOTE_RECORD_MAX_FILES} 个文件。`);
+    return unique.map((id) => {
+      const { name, size } = this.file(id, this.folder);
+      return { id, name, size };
+    });
   }
 
   update(input: { activePage?: unknown; pageCount?: unknown }): Scratchpad {
@@ -221,14 +312,17 @@ export class NotesStore {
       patch.text = input.text;
     }
     if (input.attachments !== undefined) {
-      const ids = input.attachments;
-      if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) throw new NotesError("bad_request", "attachments must be a list of image ids");
-      const unique = [...new Set(ids as string[])];
-      if (unique.length > SCRATCHPAD_MAX_IMAGES) throw new NotesError("bad_request", `a page holds at most ${SCRATCHPAD_MAX_IMAGES} images`);
-      for (const id of unique) this.image(id);
-      patch.attachments = unique;
+      patch.attachments = this.checkedImages(input.attachments);
     }
     return this.save(withPage(this.stored().doc, index, patch));
+  }
+
+  private checkedImages(ids: unknown): string[] {
+    if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) throw new NotesError("bad_request", "attachments must be a list of image ids");
+    const unique = [...new Set(ids as string[])];
+    if (unique.length > SCRATCHPAD_MAX_IMAGES) throw new NotesError("bad_request", `最多可添加 ${SCRATCHPAD_MAX_IMAGES} 张图片。`);
+    for (const id of unique) this.image(id);
+    return unique;
   }
 
   private number(value: unknown, name: string, lo: number, hi: number): number {
@@ -271,7 +365,7 @@ export class NotesStore {
 
   /** The images some page holds, the shown pages and the kept ones beyond the count. */
   private usedImages(): Set<string> {
-    return new Set(this.stored().doc.pages.flatMap((p) => p.attachments));
+    return new Set([...this.stored().doc.pages, ...this.records().records].flatMap((p) => p.attachments));
   }
 
   private imageFiles(): Array<{ id: string; files: string[] }> {
@@ -285,6 +379,18 @@ export class NotesStore {
     return [...byId].map(([id, files]) => ({ id, files }));
   }
 
+  private noteFiles(): Array<{ id: string; path: string }> {
+    if (!existsSync(this.filesDir)) return [];
+    return readdirSync(this.filesDir).flatMap((name) => {
+      const id = name.replace(/\.(?:json|bin)$/, "");
+      return FILE_ID.test(id) && id !== name ? [{ id, path: join(this.filesDir, name) }] : [];
+    });
+  }
+
+  private usedFiles(): Set<string> {
+    return new Set(this.records().records.flatMap((record) => record.files?.map((file) => file.id) ?? []));
+  }
+
   usage(): FolderUsage {
     const used = this.usedImages();
     let images = 0;
@@ -294,14 +400,22 @@ export class NotesStore {
       if (used.has(id)) images += n;
       else unused += n;
     }
-    return { pages: sizeOf(this.pagesFile), images, cache: unused + sizeOf(this.cacheDir) };
+    const usedFiles = this.usedFiles();
+    let files = 0;
+    for (const { id, path } of this.noteFiles()) {
+      if (usedFiles.has(id)) files += sizeOf(path);
+      else unused += sizeOf(path);
+    }
+    return { pages: sizeOf(this.pagesFile) + sizeOf(this.recordsFile), images, files, cache: unused + sizeOf(this.cacheDir) };
   }
 
-  /** Deletes the images no page holds and empties cache\; returns the bytes freed. */
+  /** Deletes unreferenced attachments and empties cache\; returns the bytes freed. */
   clearCache(): number {
     const before = this.usage().cache;
     const used = this.usedImages();
     for (const { id, files } of this.imageFiles()) if (!used.has(id)) for (const f of files) rmSync(f, { force: true });
+    const usedFiles = this.usedFiles();
+    for (const { id, path } of this.noteFiles()) if (!usedFiles.has(id)) rmSync(path, { force: true });
     rmSync(this.cacheDir, { recursive: true, force: true });
     mkdirSync(this.cacheDir, { recursive: true });
     return before;
@@ -322,9 +436,11 @@ export class NotesStore {
     }
     mkdirSync(to, { recursive: true });
     if (move) {
-      if (existsSync(join(to, "pages.json"))) throw new NotesError("conflict", "那个文件夹里已经有便签了：换一个空文件夹，或者选「不迁移」直接用它的");
+      if (existsSync(join(to, "pages.json")) || existsSync(join(to, "records.json"))) throw new NotesError("conflict", "那个文件夹里已经有记录或便签了：换一个空文件夹，或者选「不迁移」直接用它的");
       if (existsSync(this.pagesFile)) cpSync(this.pagesFile, join(to, "pages.json"));
+      if (existsSync(this.recordsFile)) cpSync(this.recordsFile, join(to, "records.json"));
       if (existsSync(this.imagesDir)) cpSync(this.imagesDir, join(to, "images"), { recursive: true });
+      if (existsSync(this.filesDir)) cpSync(this.filesDir, join(to, "files"), { recursive: true });
     }
     mkdirSync(join(to, "cache"), { recursive: true });
     this.updateSettings({ workFolder: to.toLowerCase() === resolve(this.defaultFolder).toLowerCase() ? null : to });

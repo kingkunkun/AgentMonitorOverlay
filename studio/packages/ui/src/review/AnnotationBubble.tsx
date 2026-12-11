@@ -1,10 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
-import { BOOKMARKS_ENABLED, type Annotation } from "@amo-studio/protocol";
+import type { Annotation } from "@amo-studio/protocol";
 import type { SelectionAnchor } from "../lib/selection.js";
 import { FloatBox } from "./FloatBox.js";
 
 // Annotating in place (after the ChatGPT app): selecting text in a reply shows a small bar by the selection
-// (批注 / 引用); 批注 turns it into a bubble to write the note in, right there. Clicking an annotated passage opens the
+// (批注 / 复制; 2026-12-02 the user: its 引用 into the composer went, 和批注重复了, and its 书签 moved to the right-click
+// menu on the selection, 选中弹出也把书签去掉，改为只有右键 — task/Thread.tsx); 批注 turns it into a bubble to write the note in, right there. Clicking an annotated passage opens the
 // same bubble to change or delete its note. Both live inside the conversation's scroller, so they move with the text.
 
 /** Where, in the scroller's content, a selection or a block sits. */
@@ -42,25 +43,18 @@ function usePlacement(scroller: RefObject<HTMLElement | null>, at: ContentRect, 
 export function SelectionBar({
   scroller,
   at,
-  canQuote,
   noun = "批注",
   onTranslate,
   onAnnotate,
-  onQuote,
   onCopy,
-  onBookmark,
 }: {
   scroller: RefObject<HTMLElement | null>;
   at: ContentRect;
-  canQuote: boolean;
   noun?: "批注" | "追问";
   onTranslate?(): void;
   onAnnotate(): void;
-  onQuote(): void;
   /** 复制 (2026-10-19, in place of the right-click menu): the bar stays, saying 已复制 a moment. */
   onCopy?(): void;
-  /** 书签 (2026-10-19): keeps the passage under the session's topic. */
-  onBookmark?(): void;
 }) {
   const [copied, setCopied] = useState(false);
   useEffect(() => {
@@ -68,14 +62,11 @@ export function SelectionBar({
     const t = setTimeout(() => setCopied(false), 1200);
     return () => clearTimeout(t);
   }, [copied]);
-  const { style, ref } = usePlacement(scroller, at, 132 + (BOOKMARKS_ENABLED && onBookmark ? 54 : 0) + (onCopy ? 64 : 0) + (onTranslate ? 54 : 0));
+  const { style, ref } = usePlacement(scroller, at, 66 + (onTranslate ? 54 : 0) + (onCopy ? 64 : 0));
   return (
     <div ref={ref} className="sel-bar" style={style} role="toolbar" aria-label="选中的文字" data-testid="selection-bar" onMouseDown={(e) => e.preventDefault()}>
       <button type="button" onClick={onAnnotate}>
         {noun}
-      </button>
-      <button type="button" disabled={!canQuote} onClick={onQuote}>
-        引用
       </button>
       {onTranslate && <button type="button" onClick={onTranslate}>翻译</button>}
       {onCopy && (
@@ -91,11 +82,6 @@ export function SelectionBar({
           {copied ? "已复制" : "复制"}
         </button>
       )}
-      {BOOKMARKS_ENABLED && onBookmark && (
-        <button type="button" onClick={onBookmark} title="加到这个专题的书签" data-testid="selection-bookmark">
-          书签
-        </button>
-      )}
     </div>
   );
 }
@@ -109,6 +95,7 @@ export function AnnotationBubble({
   onSave,
   onDelete,
   onClose,
+  keepInView = false,
 }: {
   scroller: RefObject<HTMLElement | null>;
   target: BubbleTarget;
@@ -117,6 +104,11 @@ export function AnnotationBubble({
   onSave(note: string): Promise<boolean>;
   onDelete?(): void;
   onClose(): void;
+  /**
+   * A short conversation (the 会话弹窗 over 脉络的楼, 2026-11-16): when it fits neither below nor above the passage, the
+   * conversation is scrolled when it opens so that it is seen whole below (its own quote says what it is about).
+   */
+  keepInView?: boolean;
 }) {
   const initial = target.kind === "edit" ? target.annotation.note : "";
   const quote = target.kind === "edit" ? target.annotation.quote : target.anchor.quote;
@@ -124,6 +116,17 @@ export function AnnotationBubble({
   const [busy, setBusy] = useState(false);
   const input = useRef<HTMLTextAreaElement>(null);
   const { style, ref, above } = usePlacement(scroller, target.at, 340);
+  useLayoutEffect(() => {
+    const s = scroller.current;
+    const h = ref.current?.offsetHeight ?? 0;
+    if (!keepInView || !s || !h) return;
+    // As usePlacement decides: above when it fits there and not below — then nothing to do.
+    const roomBelow = s.scrollTop + s.clientHeight - target.at.bottom;
+    if (roomBelow >= h + 12 || target.at.top - s.scrollTop > h + 12) return;
+    const over = target.at.bottom + 6 + h + 8 - (s.scrollTop + s.clientHeight);
+    // Never so far that its own top goes out of sight.
+    s.scrollTop += Math.max(0, Math.min(over, target.at.bottom + 6 - s.scrollTop));
+  }, []);
   // Moved by its head (2026-10-20), to see the text it covers while writing; it still scrolls with the conversation.
   // Sized by its corner too (2026-10-31, 问题 #2): FloatBox, shared with Reviewer's comment boxes.
   const left = typeof style.left === "number" ? style.left : 0;

@@ -37,7 +37,8 @@
         "在 feature 的 mcp.ts 里加一项（写法看 tool-kit.ts 的 AmoTool、json / answer / fail / write）。",
         "feature 还没有 tools 的，在 features/index.ts 的 FEATURES 那一行加 tools。",
         "工具说明是给模型读的：写清什么时候用、参数、谁要批准；必要时同步 amo_guide 的说明（features/guide/guide.ts）。",
-        "远程副本上不能用的工具要挡住（mcp/tools.ts 的 remoteCopyNamed 一带）。"
+        "远程副本上不能用的工具要挡住（mcp/tools.ts 的 remoteCopyNamed 一带）。",
+        "放进一个工具组（mcp/groups.ts 的 TOOL_GROUPS，2026-11-26）：会话只列出它带的组；不在任何组、也不在 GIVEN_AS_BEFORE 里的工具 groups.test.ts 会报。各种会话的总字节有上限（同一个测试），超了先看是不是该放进不常带的组。"
       ],
       "anchors": [
         { "label": "工具写法", "path": "studio/packages/host/src/mcp/tool-kit.ts", "anchor": "export interface AmoTool" },
@@ -78,7 +79,7 @@
       "category": "flow",
       "purpose": "平台卡片和「设置 → 平台更新」里的更新记录：发布时把这个工具 CHANGELOG.md 里到这一版为止已发布的各节写进这一版清单的 history，平台从通道清单和本机装过的版本记录里合并出来显示。没有另放 changelog 文件，中转服务不用改。",
       "steps": [
-        "写：改动说明进各包 CHANGELOG.md 的「## 下一版」；`npm run release` 发布时把它改成 `## <版本>（日期）`。",
+        "写：改动说明是各包 changes/ 里的小文件；`npm run release` 发布时并进 CHANGELOG.md 的 `## <版本>（日期）` 那一节。",
         "生成：relay-mac.mjs publish → amo-tools.mjs 的 changelogHistory（releasedSections 切节）→ platform-publish.mjs 的 historyFor → buildManifest 写进这一版清单的 history。",
         "服务：中转服务给的 summary（relay platform.ts manifestServed）原样带出 history。",
         "读：平台 manifest.ts 的 checkHistory，Platform.changelog(tool) 合并通道版本和本机装过的版本记录，旧清单退回各版本的 notes；界面 ChangelogPage。"
@@ -100,20 +101,25 @@
     {
       "id": "infra.release",
       "label": "发布：npm run release",
-      "aliases": ["发布", "release", "测试通道", "正式通道", "promote", "自动打包", "land", "下一版", "CHANGELOG", "tag", "relay-mac", "platform-prune"],
+      "aliases": ["发布", "release", "测试通道", "正式通道", "promote", "自动打包", "land", "下一版", "CHANGELOG", "改动说明", "changes", "tag", "relay-mac", "platform-prune", "维护记录", "轮次", "工作台记版本", "maint"],
       "category": "infra",
-      "purpose": "所有工具的发布都走 `npm run release`（用法在 release.mjs 开头）：status / due / <工具…> / auto（跑测试、升版本、「下一版」改成版本标题、提交、打包、发到测试通道、打 tag）/ relay-service / ios / promote。只从提交过的 master 打包；自动打包（值守项）跑 `auto --if-due`。工具 id 和包的对应在 amo-tools.mjs。",
+      "purpose": "所有工具的发布都走 `npm run release`（用法在 release.mjs 开头）：status / due / <工具…> / auto（跑测试、升版本、改动说明并进版本那一节、提交、打包、发到测试通道、打 tag）/ relay-service / ios / promote。只从提交过的 master 打包；自动打包（值守项）跑 `auto --if-due`。工具 id 和包的对应在 amo-tools.mjs。",
       "steps": [
-        "改动说明写进各包 CHANGELOG.md「## 下一版」，没写的不发（工具和包见 amo-tools.mjs 的 TOOLS）。",
+        "改动说明：各包 changes/ 里一件事一个小文件，第一行以「- 」开头，没写的不发（工具和包见 amo-tools.mjs 的 TOOLS）。发布提交把它们并进 CHANGELOG.md 再删掉；直接写在「## 下一版」里的老写法照旧算（plans/done/change-notes.md）。",
         "主工作区有没提交的改动时到值守目录发。中转服务只用 `release -- relay-service` 部署（先问用户）。",
-        "发布后自动删旧版本（留最新 3 个和两个通道指着的）。"
+        "发布后自动删旧版本（留最新 3 个和两个通道指着的）。",
+        "维护记录在工作台的 `AMO维护/items/R<轮>-<号>.json`（领队写）；发布后 release.mjs 给提交标题开头写了编号、又在这次包里的事项记上版本，done 改 released（desk-release.mjs 的 noteDesk；工作台位置问开着的 Studio 的 GET /api/desk，找不到就跳过）。",
+        "工作台里点「发布打包」：页面写 `AMO维护/发布/请求.json`，`auto --if-due` 转给问题页的接口，把进度写进 `状态.json`（desk-publish.mjs，格式见 plans/release.md「在工作台点「发布打包」」）。"
       ],
       "anchors": [
         { "label": "入口和用法", "path": "studio/scripts/release.mjs", "anchor": "case \"auto\"" },
+        { "label": "等着发的改动说明", "path": "studio/scripts/release.mjs", "anchor": "function pending(t, ref)" },
         { "label": "工具清单", "path": "studio/scripts/amo-tools.mjs", "anchor": "export const TOOLS" },
         { "label": "上传和通道", "path": "studio/scripts/relay-mac.mjs" },
         { "label": "发布到平台", "path": "studio/scripts/platform-publish.mjs", "anchor": "export async function publish" },
-        { "label": "中转服务打包", "path": "studio/scripts/relay-release.mjs" }
+        { "label": "中转服务打包", "path": "studio/scripts/relay-release.mjs" },
+        { "label": "发布后记进工作台", "path": "studio/scripts/desk-release.mjs", "anchor": "export function noteItems" },
+        { "label": "工作台里点发布打包", "path": "studio/scripts/desk-publish.mjs", "anchor": "export async function syncPublish" }
       ],
       "related": ["flow.platformChangelog", "infra.packaging", "studio.duty", "tool.issues"],
       "next": ["studio/plans/release.md", "studio/packages/relay/README.md"]
@@ -136,9 +142,9 @@
     {
       "id": "infra.e2e",
       "label": "测试：e2e、假服务器和 mock 模型",
-      "aliases": ["e2e", "Playwright", "testkit", "mock", "假服务器", "launchStudio", "截图", "vitest"],
+      "aliases": ["e2e", "Playwright", "testkit", "mock", "假服务器", "launchStudio", "截图", "vitest", "端口", "standInPort", "listenInStudioRange", "偶发", "flaky", "flaky.jsonl", "e2e:timings", "重试才过", "打包失败"],
       "category": "infra",
-      "purpose": "单测用 vitest（packages/*/src/**/*.test.ts 和 scripts/**/*.test.mjs）；e2e 用 Playwright，按程序分 project（studio、notes、reviewer、relay、platform）；testkit 有假的 Codex app-server、Anthropic、ACP agent、团队服务器。都用 BelowNormal 和 --maxWorkers=6 跑，截图放 screenshots/<程序>/。",
+      "purpose": "单测用 vitest（packages/*/src/**/*.test.ts 和 scripts/**/*.test.mjs）；e2e 用 Playwright，按程序分 project（studio、notes、reviewer、relay、platform）；testkit 有假的 Codex app-server、Anthropic、ACP agent、团队服务器。都用 BelowNormal 和 --maxWorkers=6 跑，截图放 screenshots/<程序>/。每次 e2e 把挂了、重试才过的用例记进 %LOCALAPPDATA%\\amo-dev\\e2e\\flaky.jsonl（本机各目录共用），查「这条是不是老毛病」用 `npm run e2e:timings -- --flaky`。",
       "anchors": [
         { "label": "e2e 配置", "path": "studio/e2e/playwright.config.ts", "anchor": "projects" },
         { "label": "开一个测试用 Studio", "path": "studio/e2e/support/studio.ts", "anchor": "launchStudio" },
@@ -146,10 +152,46 @@
         { "label": "mock 模型", "path": "studio/packages/testkit/src/mock-model.ts" },
         { "label": "假 Codex", "path": "studio/packages/testkit/src/fake-app-server.ts", "anchor": "export async function startFakeAppServer" },
         { "label": "假 Anthropic", "path": "studio/packages/testkit/src/mock-anthropic.ts", "anchor": "export async function startMockAnthropic" },
-        { "label": "假团队服务器", "path": "studio/packages/testkit/src/fake-platform-server.ts", "anchor": "export async function startFakePlatformServer" }
+        { "label": "假团队服务器", "path": "studio/packages/testkit/src/fake-platform-server.ts", "anchor": "export async function startFakePlatformServer" },
+        { "label": "测试的端口：随机拿一个、假地址用的", "path": "studio/packages/testkit/src/ports.ts", "anchor": "export function standInPort" },
+        { "label": "不让测试写死随机端口段的检查", "path": "studio/scripts/test-ports.test.mjs", "anchor": "export function fixedSparePorts" },
+        { "label": "本机同一时间只跑一套 e2e：开跑前拿的锁", "path": "studio/scripts/e2e-lock.mjs", "anchor": "export async function takeE2eLock" },
+        { "label": "最慢、最吃资源的用例", "path": "studio/scripts/e2e-timings.mjs", "anchor": "export function testsOf" },
+        { "label": "挂了、重试才过的记录和汇总", "path": "studio/scripts/e2e-flaky.mjs", "anchor": "export function recordFlaky" }
       ],
-      "related": ["infra.release"],
-      "next": ["studio/HANDOFF.md"]
+      "related": ["infra.e2eLane", "infra.release"],
+      "next": ["studio/HANDOFF.md", "studio/plans/maintenance.md"]
+    },
+    {
+      "id": "infra.e2eLane",
+      "label": "全量 e2e 的车道：在 master 上统一跑",
+      "aliases": ["车道", "e2e 车道", "e2e:lane", "e2e-lane", "lane.jsonl", "-lane 目录", "master 上跑全量", "全量 e2e 关卡", "打包前的关卡", "laneVerdict", "--lane-dir", "--accept", "放行", "runs.jsonl"],
+      "category": "infra",
+      "purpose": "一条不开模型的值守命令（e2e-lane.mjs --if-due）在专用的 -lane worktree 里给 master 的新提交跑全量 e2e，一次记一行到 %LOCALAPPDATA%\\amo-dev\\e2e\\lane.jsonl；`npm run e2e:lane` 看。R5-16 起也是打包前的关卡：release.mjs 带 --lane-dir 时只发车道过了的 master（laneVerdict），挂了算打包失败交给值守，值守查过可以 --accept 放行。",
+      "steps": [
+        "什么时候跑：notDue（提交没跑过、master 安静够了、没有别的目录在跑 e2e、上一次跑完了）；能不能切这个目录：dirProblem。",
+        "结果那一行从 Playwright 的 JSON 报告算：laneLine。`stopped` 不为空的是没跑完，同一个提交隔 30 分钟再跑；别的目录抢了 e2e 锁不算一次（lockedOut）。",
+        "跑完要把 studio/screenshots 还原（e2e 会覆盖已跟踪的截图），不然目录脏了不能再切：cleanupPlan 算清单，restoreShots 照做，别的路径不动。",
+        "上次跑过之后只改了文档或只有发布提交的不跑，照上次的结果记一行 inherited：docsOnly、shipsNothing、commitsBetween。",
+        "打包读的结果：verdictOf / laneVerdict（过了、挂了、放行、在跑、没跑完、还没跑），说明文字 verdictText；release.mjs 的 laneGate 照它决定发不发。",
+        "本机每次 e2e 记一行 runs.jsonl（scripts/e2e-runs.mjs，`npm run e2e:timings -- --runs`）。",
+        "值守项怎么写在 docs/prompt-templates/start-maintenance.md；车道挂了值守怎么查在 docs/prompt-templates/issues-duty.md。"
+      ],
+      "anchors": [
+        { "label": "什么时候跑", "path": "studio/scripts/e2e-lane.mjs", "anchor": "export function notDue" },
+        { "label": "能不能切这个目录", "path": "studio/scripts/e2e-lane.mjs", "anchor": "export function dirProblem" },
+        { "label": "报告到那一行", "path": "studio/scripts/e2e-lane.mjs", "anchor": "export function laneLine" },
+        { "label": "还原截图", "path": "studio/scripts/e2e-lane.mjs", "anchor": "export function restoreShots" },
+        { "label": "整个流程", "path": "studio/scripts/e2e-lane.mjs", "anchor": "export async function ifDue" },
+        { "label": "只改文档的不跑", "path": "studio/scripts/e2e-lane.mjs", "anchor": "export function shipsNothing" },
+        { "label": "给打包的结果", "path": "studio/scripts/e2e-lane.mjs", "anchor": "export function laneVerdict" },
+        { "label": "放行", "path": "studio/scripts/e2e-lane.mjs", "anchor": "export function accept" },
+        { "label": "打包前看关卡", "path": "studio/scripts/release.mjs", "anchor": "async function laneGate" },
+        { "label": "运行记录", "path": "studio/scripts/e2e-runs.mjs", "anchor": "export function recordRun" },
+        { "label": "单测", "path": "studio/scripts/e2e-lane.test.mjs", "anchor": "a folder it may move" }
+      ],
+      "related": ["infra.e2e", "studio.duty"],
+      "next": ["studio/plans/e2e-lane.md", "studio/plans/e2e-flow.md"]
     },
     {
       "id": "infra.docs",

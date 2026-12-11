@@ -4,7 +4,7 @@ import type { ApprovalDecision, Attachment, Id, ModelProfile, ProfileChoices, Qu
 import type { Store } from "../../store/store.js";
 import { CLAUDE_BUILTIN_MODELS } from "../choices.js";
 import { lowerAgentPriority } from "../priority.js";
-import { RuntimeBase, type SendMode, type SendOptions, type SessionRuntimeApi } from "../runtime.js";
+import { RuntimeBase, type ForkSpec, type SendMode, type SendOptions, type SessionRuntimeApi } from "../runtime.js";
 import { assertSanitizedCageEnv, buildCageEnv, CAGE_MISSING_MESSAGE, findCageExecutable, resolveCageProjectDir, sanitizeCageStderr } from "./cage-env.js";
 import { CageTurnStream } from "./cage-stream.js";
 
@@ -253,15 +253,23 @@ export class CageRuntime extends RuntimeBase implements SessionRuntimeApi {
     this.setStatus(sessionId, "idle");
   }
 
-  async fork(_sessionId: Id, _profileId?: Id): Promise<Session> {
+  async fork(_sessionId: Id, _spec?: ForkSpec): Promise<Session> {
     throw Object.assign(new Error("安全隔离限制：Cage 会话不支持分支，请直接新建 Cage 对话"), { code: "read_only" });
   }
 
   async archive(sessionId: Id): Promise<Session[]> {
-    if (this.active?.sessionId === sessionId) await this.interrupt(sessionId);
-    return this.archiveTree(sessionId);
+    const changed = this.archiveTree(sessionId);
+    await this.putAway(changed);
+    return changed;
   }
 
+  async putAway(sessions: readonly Session[]): Promise<void> {
+    for (const s of sessions) {
+      if (this.active?.sessionId === s.id) await this.interrupt(s.id);
+    }
+  }
+
+  async takeBack(): Promise<void> {}
   async unarchive(sessionId: Id): Promise<Session[]> {
     return this.unarchiveTree(sessionId);
   }

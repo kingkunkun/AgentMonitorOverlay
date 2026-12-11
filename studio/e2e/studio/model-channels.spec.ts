@@ -2,6 +2,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { expect, test } from "@playwright/test";
 import type { ModelChannel, ModelProfile, Session, StateSnapshot, StudioSettings, Task, Workspace } from "@amo-studio/protocol";
+import { listenInStudioRange } from "@amo-studio/testkit";
 import { launchStudio, screenshot, type Studio } from "../support/studio.js";
 
 // 设置 → 模型 → 渠道 (2026-10-15): the person's own third-party Codex and Claude endpoints, run against the mocks; the
@@ -105,27 +106,24 @@ test("a third-party Claude channel runs Claude Code against its address; the las
   await expect(studio.api("PUT", `/api/profiles/${channel.id}/hidden`, { hidden: true })).rejects.toThrow(/至少要留一个/);
 });
 
-test("设置 → 额度: which accounts show at the bottom of the left column (Focus shows none since 2026-10-29)", async () => {
+test("设置 → 额度: the bottom of the left column shows Claude only (2026-11-23); other accounts are seen here", async () => {
   studio = await launchStudio();
   const { page, app } = studio;
   const channel = await studio.api<ModelChannel>("POST", "/api/channels", { kind: "codex", label: "中转 GPT", baseUrl: studio.mock!.baseUrl, key: "mock-channel-key", balance: { template: "general" } });
-  const footer = page.locator(".usage-toggle");
-  await expect(footer).toContainText("中转 GPT $12.50");
 
   await page.getByRole("button", { name: "设置" }).click();
   const dialog = page.getByRole("dialog", { name: "设置" });
   await dialog.getByRole("tab", { name: "额度" }).click();
   const row = dialog.locator(`[data-testid="quota-row"][data-id="${channel.id}"]`);
   await expect(row).toContainText("余额 · 余额 $12.50");
-  await expect(row.getByTestId("quota-footer")).toBeChecked();
+  await expect(row.getByTestId("quota-here")).toHaveText("只在这里看");
+  await expect(row.getByTestId("quota-footer")).toHaveCount(0);
   await expect(row.getByTestId("quota-focus")).toHaveCount(0);
-  await row.getByTestId("quota-footer").click();
-  await expect(row.getByTestId("quota-footer")).not.toBeChecked();
   await screenshot(app, "stage-14", "S14-H-quota", page);
-  const settings = await studio.api<StudioSettings>("GET", "/api/settings");
-  expect(settings.quotaDisplay[channel.id]).toMatchObject({ footer: false });
   await page.keyboard.press("Escape");
-  await expect(footer).not.toContainText("中转 GPT");
+  await expect(page.locator(".nav-footer", { hasText: "中转 GPT" })).toHaveCount(0);
+  // 本机总 Token 的数值默认藏起来。
+  await expect(page.getByTestId("device-token-value")).toHaveText("***");
 });
 
 test("设置 → 模型 → 快速选择: the automatic row, dragged into the person's own order (2026-10-18)", async () => {
@@ -223,7 +221,7 @@ test("a third-party DeepSeek channel run by DSH: its address, its own key and th
     res.end(JSON.stringify(ok ? { object: "list", data: [{ id: "deepseek/deepseek-v4.1-flash" }, { id: "deepseek/deepseek-v4-pro" }, { id: "deepseek/deepseek-ocr" }] } : { error: "no" }));
   });
   server = relay;
-  await new Promise<void>((r) => relay.listen(0, "127.0.0.1", r));
+  await listenInStudioRange(relay);
   const relayUrl = `http://127.0.0.1:${(relay.address() as AddressInfo).port}`;
   studio = await launchStudio({ dsh: true });
   const { page, app } = studio;
@@ -246,13 +244,24 @@ test("a third-party DeepSeek channel run by DSH: its address, its own key and th
   await site.getByRole("button", { name: "deepseek/deepseek-v4.1-flash" }).click();
   await expect(form.getByTestId("channel-models")).toHaveValue("deepseek/deepseek-v4-pro\ndeepseek/deepseek-v4.1-flash");
   await screenshot(app, "stage-18", "S18-dsh-channel", page);
+  // 能看图 (2026-11-11): the relay's own name for V4.1-Flash is not known to take pictures until it is lit; a typed-in
+  // deepseek-flash (DSH's own name for it) comes lit.
+  const images = form.getByTestId("channel-image-models").getByRole("button");
+  await expect(images).toHaveText(["deepseek/deepseek-v4-pro", "deepseek/deepseek-v4.1-flash"]);
+  await images.filter({ hasText: "deepseek/deepseek-v4.1-flash" }).click();
+  await expect(images.filter({ hasText: "deepseek/deepseek-v4.1-flash" })).toHaveAttribute("aria-pressed", "true");
+  await expect(images.filter({ hasText: "deepseek/deepseek-v4.1-flash" })).toHaveText("✓ deepseek/deepseek-v4.1-flash");
+  await form.getByTestId("channel-models").fill("deepseek/deepseek-v4-pro\ndeepseek/deepseek-v4.1-flash\ndeepseek-flash");
+  await expect(images).toHaveText(["deepseek/deepseek-v4-pro", "✓ deepseek/deepseek-v4.1-flash", "✓ deepseek-flash"]);
+  await screenshot(app, "studio", "dsh-channel-image-models", page);
+  await form.getByTestId("channel-models").fill("deepseek/deepseek-v4-pro\ndeepseek/deepseek-v4.1-flash");
   await form.getByTestId("channel-save").click();
   await expect(form).toHaveCount(0);
   const card = dialog.getByTestId("channel-page");
   await expect(card.getByTestId("channel-title")).toHaveText("中转 DeepSeek");
   await expect(card).toContainText("DSH 方案");
   const channel = (await studio.api<ModelChannel[]>("GET", "/api/channels")).find((c) => c.kind === "dsh")!;
-  expect(channel).toMatchObject({ label: "中转 DeepSeek", baseUrl: relayUrl, model: null, models: ["deepseek/deepseek-v4-pro", "deepseek/deepseek-v4.1-flash"], keySaved: true });
+  expect(channel).toMatchObject({ label: "中转 DeepSeek", baseUrl: relayUrl, model: null, models: ["deepseek/deepseek-v4-pro", "deepseek/deepseek-v4.1-flash"], imageModels: ["deepseek/deepseek-v4.1-flash"], keySaved: true });
   expect(JSON.stringify(channel)).not.toContain("sk-relay-ds");
 
   // A session on it: DSH starts with the channel's address, key and model.
@@ -369,4 +378,40 @@ test("hiding the picked model moves 新建任务 to the default; Claude 订阅 s
   await page.keyboard.press("Escape");
   await expect(tiles.filter({ hasText: "Mock 模型" })).toHaveCount(0);
   await expect(page.getByRole("group", { name: "模型" }).locator('[data-testid="model-tile"][aria-pressed="true"]')).toHaveCount(1);
+});
+
+// R5-11 (2026-12-09): a friend's 「添加」 answered with the whole PowerShell command line and 「CredWrite failed: 8」. Now a
+// key over the Credential Manager's 2560 bytes is refused before saving, saying how long it is; a failure of the store
+// itself is one sentence, PowerShell's words folded under 详情, the key in neither.
+test("a key too long for the Credential Manager is refused in words; a store failure keeps PowerShell's text under 详情", async () => {
+  studio = await launchStudio();
+  const { page, app } = studio;
+  await page.getByRole("button", { name: "设置" }).click();
+  const dialog = page.getByRole("dialog", { name: "设置" });
+  await dialog.getByRole("tab", { name: "模型" }).click();
+  await dialog.getByTestId("channel-add-claude").click();
+  const form = page.getByTestId("channel-dialog");
+  await form.getByTestId("channel-label").fill("长 Key 的中转");
+  await form.getByTestId("channel-url").fill("https://relay.example.com/claude");
+  await form.getByTestId("channel-key").fill(`sk-${"x".repeat(2997)}`);
+  await form.getByTestId("channel-save").click();
+  const error = form.getByTestId("channel-error");
+  await expect(error).toHaveText("Key 太长了，存不进 Windows 凭据管理器：一条最多 2560 字节，你粘进来的有 3000 字节。常见原因是粘进了整段配置或多行，这里只要 Key 本身。");
+  await expect(error.locator("details")).toHaveCount(0);
+  expect(await studio.api<ModelChannel[]>("GET", "/api/channels")).toEqual([]);
+
+  // The store's own failure, as the friend's Windows gave it (the Host here has no such failure to give).
+  const detail = 'Command failed: powershell -NoLogo -NoProfile -NonInteractive -Command -\n使用"2"个参数调用"Write"时发生异常:"CredWrite failed: 8"';
+  await page.route("**/api/channels", (route) =>
+    route.request().method() === "POST"
+      ? route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: { code: "internal", message: "Windows 凭据管理器没存进去（错误码 8）。可以再试一次；还不行，把「详情」里的原文发给我们。", detail } }) })
+      : route.fallback(),
+  );
+  await form.getByTestId("channel-key").fill("sk-short");
+  await form.getByTestId("channel-save").click();
+  await expect(error).toContainText("Windows 凭据管理器没存进去（错误码 8）");
+  await expect(error.locator("details pre")).not.toBeVisible();
+  await error.locator("details summary").click();
+  await expect(error.locator("details pre")).toHaveText(detail);
+  await screenshot(app, "studio", "channel-save-error", page);
 });

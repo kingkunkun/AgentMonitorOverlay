@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
-import { FileChip, FileViewer, loadNotedFiles, PickFiles, useThreadFiles, useUpload } from "./Files.js";
-import { sessionStatus, waitedText } from "./bits.js";
+import { FilesList, FileViewer, loadNotedFiles, useThreadFiles, useUpload } from "./Files.js";
+import { AvatarScope, sessionStatus, timeText, waitedText, Who } from "./bits.js";
+import { SideBlock, SidePanel, useSidePanel } from "./Layout.js";
 import { Dialog, Field } from "./Dialog.js";
 import { copyText, shell } from "./env.js";
 import { Composer, MessageList, errorText, useMessages } from "./Messages.js";
 import { useSession, type Session } from "./session.js";
-import { carriedNotes, fileNotesText, newRepliesText, notePlaces, sinceLastWord, threadAsText, VERDICT_LABEL, type Answer, type FileNote, type NotePlaces, type Question, type RelayFile, type SessionAction, type ThreadView, type Verdict } from "./shared.js";
+import { carriedNotes, fileNotesText, filesAsText, newRepliesText, notePlaces, sinceLastWord, threadAsText, VERDICT_LABEL, type Answer, type FileNote, type NotePlaces, type Question, type RelayFile, type SessionAction, type ThreadView, type Verdict } from "./shared.js";
 import { writeUsageFile } from "./usageFile.js";
+import { copyRef } from "./RefChips.js";
+import { messageRef, requestRef } from "./refs.js";
 
 // A session (stage 2a): someone — often their AI — asks a person to handle one thing. It is always in someone's hands:
 // the person asked answers it one question at a time and returns it (回复并返回); back with the asker, their AI takes it
@@ -43,6 +46,8 @@ export function SessionView(props: {
   const files = useThreadFiles(session, thread.id, thread.updatedAt);
   const [viewing, setViewing] = useState<string | null>(null);
   const { upload, busy: uploading } = useUpload(session, { threadId: thread.id }, toast);
+  // The 信息栏 on the right (layout A, 2026-11-23): the session's files, and who asked whom.
+  const side = useSidePanel("session");
 
   const act = async (action: SessionAction, done: string) => {
     try {
@@ -73,11 +78,15 @@ export function SessionView(props: {
   // reply carried did, so the asker's own, ones written after replying or before it, and unticked ones were left out.
   // Each with its place (文件:行), its words and what was said, as Reviewer copies them.
   // `since`: only notes written after it (复制新回复). `body(places)` writes the messages, the carried notes with their lines.
+  // The session's files are listed after the messages, with their fileId and how an AI saves one (2026-11-16, the user:
+  // relay 里有附件，但是 ai 说拿不到 — a session pasted into a conversation said 「写在附件里」 and named no file), the ones
+  // sent since `since` marked 新.
   const withNotes = async (carried: ReadonlySet<string>, body: (places: NotePlaces) => string, since = 0) => {
     const noted = (await loadNotedFiles(session, files)).map((f) => ({ ...f, notes: f.notes.filter((n) => n.at > since || carried.has(n.id)) }));
     const rest = fileNotesText(noted, carried);
     const count = noted.reduce((s, f) => s + f.notes.filter((n) => !carried.has(n.id)).length, 0);
-    return { text: body(notePlaces(noted)) + (rest ? `\n\n${rest}` : ""), count };
+    const listed = filesAsText(files, FILES_HOW, since ? (f) => f.at > since : undefined);
+    return { text: body(notePlaces(noted)) + (listed ? `\n\n${listed}` : "") + (rest ? `\n\n${rest}` : ""), count };
   };
   const notesSaid = (n: number) => (n ? `，带上附件上的 ${n} 条批注` : "");
   const copyAll = async () => {
@@ -197,26 +206,27 @@ export function SessionView(props: {
   }
 
   return (
-    <section className="view" aria-label={thread.title}>
+    <section className="view session-view" aria-label={thread.title}>
+      <div className="session-main">
       <header className="page-head">
         <div className="head-main">
-          {!props.embedded && (
-            <div className="page-crumb">
-              待处理
-              {!props.onOpenTask ? null : task ? (
-                <>
-                  {" / "}
-                  <button type="button" className="link" onClick={() => props.onOpenTask?.(task.id)}>
-                    任务 · {task.title}
-                  </button>
-                </>
-              ) : (
-                " / 单独会话"
-              )}
-            </div>
-          )}
           <h1 className="head-title">{thread.title}</h1>
           <div className="head-meta">
+            {!props.embedded && (
+              <span className="page-crumb">
+                待处理
+                {!props.onOpenTask ? null : task ? (
+                  <>
+                    {" / "}
+                    <button type="button" className="link" onClick={() => props.onOpenTask?.(task.id)}>
+                      任务 · {task.title}
+                    </button>
+                  </>
+                ) : (
+                  " / 单独会话"
+                )}
+              </span>
+            )}
             <span>
               {asker} → {r.to}
             </span>
@@ -228,37 +238,71 @@ export function SessionView(props: {
             )}
             {r.verdict && <span className={`chip v-${r.verdict}`}>{VERDICT_LABEL[r.verdict]}</span>}
             {r.needsReply && r.takenAt == null && <span className="chip">需要回复</span>}
+            {/* Moved left from the head's right end, where the files side now is (2026-11-10, the user: 把复制给 ai 左移). */}
+            <span className="head-tools">
+              <button type="button" className="small" onClick={() => void copyAll()} title="复制整个会话（含逐条回答和附件上的批注），贴给 AI">
+                复制给 AI
+              </button>
+              <button type="button" className="small ghost" onClick={() => copyRef(requestRef(thread), `中转会话「${thread.title}」`, toast)} title="复制一行引用（标题和 thread:<id>），贴进聊天或 AI 会话里都认得">
+                复制引用
+              </button>
+              {inStudio && (
+                <button type="button" className="small" onClick={() => void openStudio()} title="这个会话是这台电脑上的 AMO Studio 发的：去 Studio 里发起它的那个对话">
+                  在 Studio 里打开
+                </button>
+              )}
+            </span>
           </div>
         </div>
         <div className="head-actions">
-          {inStudio && (
-            <button type="button" onClick={() => void openStudio()} title="这个会话是这台电脑上的 AMO Studio 发的：去 Studio 里发起它的那个对话">
-              在 Studio 里打开
-            </button>
-          )}
-          <button type="button" onClick={() => void copyAll()} title="复制整个会话（含逐条回答和附件上的批注），贴给 AI">
-            复制给 AI
+          <button type="button" className="side-toggle" aria-pressed={side.open} onClick={() => side.setOpen(!side.open)} title={side.open ? "收起右边的信息栏" : "打开信息栏：双方在这个会话里发的文件"}>
+            {side.open ? "收起信息栏" : `信息栏${files.length ? ` · 文件 ${files.length}` : ""}`}
           </button>
         </div>
       </header>
       <AiBand thread={thread} me={me} limits={settings} onPickup={() => void copyPickup()} onCopy={() => void copyAll()} onCopyNew={sinceMine ? () => void copyNew() : undefined} onAct={(a, t) => void act(a, t)} />
-      {(files.length > 0 || r.state !== "done") && (
-        <div className="atts">
-          <span className="muted tiny">附件</span>
-          {files.map((f) => (
-            <FileChip key={f.id} file={f} onOpen={setViewing} />
-          ))}
-          {!files.length && <span className="muted tiny">没有</span>}
-          {r.state !== "done" && <PickFiles small label={uploading ? "上传中…" : "＋ 附加文件"} disabled={uploading} onFiles={(fl) => void upload(fl)} />}
-        </div>
-      )}
       {viewing && <FileViewer session={session} fileId={viewing} onClose={() => setViewing(null)} toast={toast} />}
       {taking && <TakeDialog session={session} thread={thread} onClose={() => setTaking(false)} toast={toast} />}
-      <MessageList messages={messages} error={error} me={me} questions={questions} empty="还没有消息" />
+      {/* (the asker first, then whom it went to: two colours, 2026-11-26) */}
+      <AvatarScope names={[r.from, r.to, ...thread.members]}>
+        <MessageList messages={messages} error={error} me={me} questions={questions} empty="还没有消息" refOf={(m) => ({ text: messageRef(m.seq, { name: requestRef(thread) }), what: `这条消息（#${m.seq}）` })} />
+      </AvatarScope>
       {dock}
+      </div>
+      {side.open && (
+        <SidePanel label="信息栏" title="会话信息" onClose={() => side.setOpen(false)} className="info-panel">
+          <SideBlock title="文件" count={files.length}>
+            <FilesList session={session} files={files} onOpen={setViewing} onFiles={r.state !== "done" ? (fl) => void upload(fl) : undefined} uploading={uploading} />
+          </SideBlock>
+          <SideBlock title="来往">
+            <dl className="facts">
+              <dt>发起</dt>
+              <dd>
+                <Who name={r.from} />
+                {r.byAi ? " 的 AI" : ""}
+              </dd>
+              <dt>交给</dt>
+              <dd>
+                <Who name={r.to} />
+              </dd>
+              <dt>开始</dt>
+              <dd>{timeText(thread.createdAt)}</dd>
+              {task && (
+                <>
+                  <dt>任务</dt>
+                  <dd className="ellipsis">{task.title}</dd>
+                </>
+              )}
+            </dl>
+          </SideBlock>
+        </SidePanel>
+      )}
     </section>
   );
 }
+
+/** How an AI the session is pasted to saves one of its files: Studio's own tool, the relay's MCP, its command line. */
+const FILES_HOW = { download: "AMO Studio 里的 team_file_get（threadId, fileId），或 AMO 中转的 relay_file_download（fileId）、命令行 relay download <fileId>" };
 
 const agoText = (ms: number) => (ms < 60_000 ? "刚刚" : `${waitedText(ms)}前`);
 

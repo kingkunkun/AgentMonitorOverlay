@@ -9,6 +9,16 @@ export type Passage = { itemId: string; start: number; end: number; quote: strin
 export type FolderResult<T> = { ok: true; value: T } | { ok: false; error: string };
 /** A folder and its folders; `parent` null at a drive's root. */
 export type FolderListing = { path: string; parent: string | null; folders: string[] };
+/** 崩溃转储 (packages/app/src/main.ts, amo:crash-dumps-get): `running` this run, `next` the next start. */
+export type CrashDumpsInfo = {
+  running: boolean;
+  next: { on: boolean; why: "env" | "setting" | "test-channel" | "stable-channel" | "no-platform" };
+  setting: boolean | null;
+  channel: "test" | "stable" | null;
+  dir: string;
+  count: number;
+  newest: number | null;
+};
 
 declare global {
   interface Window {
@@ -30,9 +40,16 @@ declare global {
       setAppIcon?(face: string | null): void;
       /** Writes text to the system clipboard (Electron); works without window focus. */
       copyText?(text: string): Promise<void>;
+      /** 另存为 (2026-11-11, Studio and the Reviewer): the system's save dialog, then the file written there (`bytes`, else read from `url`). */
+      saveFile?(input: { name: string; bytes?: Uint8Array; url?: string }): Promise<{ saved: boolean; path?: string; error?: string }>;
+      /** 复制图片 (2026-11-11, Studio and the Reviewer): the picture itself on the clipboard (`bytes` PNG or JPEG, else read from `url`). */
+      copyImage?(input: { bytes?: Uint8Array; url?: string }): Promise<{ copied: boolean; width?: number; height?: number; error?: string }>;
       /** The 便签 program (2026-10-30): text and pictures together. */
       copyRich?(input: { text: string; images: Uint8Array[] }): Promise<void>;
       setMinWidth?(px: number): void;
+      /** Viewer windows in Studio (R4-20): 关掉其他查看器; whether this one has comments that would be lost with it. */
+      closeOtherViewers?(): Promise<{ closed: number; kept: number }>;
+      viewerNotes?(on: boolean): void;
       /** The AMO Reviewer program alone (2026-10-29): its 主题, which its main process sets for all its windows. */
       theme?(): Promise<"light" | "dark" | "system">;
       setTheme?(theme: "light" | "dark" | "system"): Promise<void>;
@@ -47,6 +64,8 @@ declare global {
         setMoving?(on: boolean): void;
         /** Focus window: 拖拽调整大小 on or off (2026-11-06); while on the window may activate. */
         setSizing?(on: boolean): void;
+        /** Focus window: a field in it was pressed (true) or left (R4-30); meanwhile the window has the keyboard. */
+        setTyping?(on: boolean): void;
         /** Focus window: a drag of the resize grip starts, moves or ends (the main process follows the pointer). */
         resize?(phase: "start" | "move" | "end"): void;
         /** Focus window: the parts of the window that take clicks (2026-10-15); the rest lets them through. */
@@ -75,6 +94,14 @@ declare global {
         set(scale: number): Promise<void>;
         onChange(cb: (scale: number) => void): () => void;
       };
+      /** 设置 → 维护 → 崩溃转储 (2026-11-10, Electron): Crashpad minidumps of this Studio's processes. */
+      crashDumps?: {
+        get(): Promise<CrashDumpsInfo>;
+        /** true / false: the person's choice; null: back to what the channel says. From the next start. */
+        set(on: boolean | null): Promise<CrashDumpsInfo>;
+        /** Opens the folder; an error message, or "" when it opened. */
+        open(): Promise<string>;
+      };
       /** From Focus: show a task (and session) in the workbench. */
       /** A task (and session); without a task (a topic session) the workbench shows the board; `topicId`: that topic's
        * canvas (画布审阅, 2026-10-27), opening the question `calloutId`. */
@@ -82,12 +109,30 @@ declare global {
       /** 在中转里打开 (2026-11-05): an AMO 中转 client Studio can find; showing a thread in it (false: none found). */
       relayAvailable?(): Promise<boolean>;
       openInRelay?(threadId?: string): Promise<boolean>;
+      setRelayTheme?(theme: "codex" | "system" | "light" | "dark"): void;
       /** 画布小窗 (2026-10-27): a topic's canvas in the small window on top. */
       openCanvasMini?(target: { topicId?: string }): Promise<void>;
       /** In the 画布小窗: keep it on top of other windows (or not); without a value, whether it is. */
       canvasMiniTop?(on?: boolean): Promise<boolean>;
       /** 计划窗口 (2026-11-09): a session's plan (its latest, or the version `itemId`) in a window of its own. */
       openPlan?(target: { sessionId: string; itemId?: string }): Promise<void>;
+      /** 开启协作窗口 (2026-11-26): an AI's cowork_start draft in a window of its own. */
+      openCoworkStart?(target: { id: string }): Promise<void>;
+      /** 会话弹窗 (2026-11-16): a card of 脉络's building in a window of its own (tracks/rounds.ts). */
+      round?: {
+        open(target: { taskId: string; sessionId: string; towerFor: string; itemId?: string; title?: string }): Promise<void>;
+        close(target: { towerFor: string; all?: boolean }): Promise<void>;
+        show(sessionId: string): Promise<void>;
+        list(): Promise<unknown>;
+        onList(cb: (list: unknown) => void): () => void;
+        onChat(cb: (target: unknown) => void): () => void;
+        pin(): Promise<boolean>;
+        state(): Promise<{ pinned: boolean }>;
+        /** `offset`: how far the row's top was from the window's view top (px), for the workbench to put it there too. */
+        toChat(itemId?: string, offset?: number): Promise<void>;
+      };
+      /** 工作台窗口 (R3-6, 2026-12-03): amo.window.* in the shell (desk/windows/shell.ts wraps it); absent in older preloads. */
+      deskWin?: import("../desk/windows/shell.js").DeskWinShell;
       /** One window drag's summary, for logs/resize-trace.log (Electron). */
       trace?(summary: unknown): void;
       windowControls?: {
@@ -104,6 +149,7 @@ declare global {
       onHostRestarted?(cb: () => void): () => void;
       /** The 便签 program's windows (packages/notes, 2026-10-23); absent inside Studio. */
       notes?: {
+        openAttachment?(id: string, folder: string): Promise<void>;
         openSettings(): Promise<void>;
         closeSettings(): void;
         pickFolder(start?: string | null): Promise<string | null>;
@@ -134,7 +180,13 @@ export async function discoverHost(): Promise<HostLink | null> {
 }
 
 export class HostApiError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) {
+  /** `detail`: the raw words behind `message` when the Host sent them (R5-11), for a 详情 folded under it. */
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly detail?: string,
+  ) {
     super(message);
     this.name = "HostApiError";
   }
@@ -167,7 +219,7 @@ export async function request<T>(link: HostLink, method: string, path: string, b
     ...(body === undefined ? {} : { body: raw ? body : JSON.stringify(body) }),
   });
   const data = (await res.json().catch(() => undefined)) as (T & Partial<HostErrorBody>) | undefined;
-  if (!res.ok) throw new HostApiError(res.status, data?.error?.code ?? "internal", data?.error?.message ?? (res.statusText || `HTTP ${res.status}`));
+  if (!res.ok) throw new HostApiError(res.status, data?.error?.code ?? "internal", data?.error?.message ?? (res.statusText || `HTTP ${res.status}`), data?.error?.detail);
   if (data === undefined) throw new HostApiError(res.status, "internal", "回应读不出来（不是 JSON）");
   return data;
 }

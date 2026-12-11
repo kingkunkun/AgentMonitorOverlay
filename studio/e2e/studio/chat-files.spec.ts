@@ -85,7 +85,7 @@ test("names of existing files in a reply open the viewer, the quick look, VS Cod
   writeFileSync(join(dir, DEMO_FILE), DEMO_FILE_TEXT);
   writeFileSync(join(dir, "README.md"), "# 导入器\n\n从接口拉数据，**失败时重试**。\n\n- `importer.py`：入口\n- 接口文档见 [API 说明](https://example.com/api)\n\n> 重试间隔用 *指数退避*。\n");
   const ws = await studio.api<Workspace>("POST", "/api/workspaces", { path: dir });
-  const { vscode } = await studio.api<OpenInApps>("GET", "/api/open-in/apps");
+  const { vscode, antigravity } = await studio.api<OpenInApps>("GET", "/api/open-in/apps");
   await studio.api<{ task: Task; session: Session }>("POST", "/api/tasks", {
     title: "看文件",
     workspaceId: ws.id,
@@ -180,10 +180,17 @@ test("names of existing files in a reply open the viewer, the quick look, VS Cod
   // line 2; then rendered.
   await links.last().click({ button: "right" });
   const menu = page.getByTestId("file-menu");
-  const items: Array<[string, string]> = [["在查看器中打开", "O"], ["在侧栏预览", "P"], ["查看未提交的改动", "D"], ...(vscode ? [["用 VS Code 打开", "V"] as [string, string]] : []), ["在资源管理器中显示", "E"], ["复制路径", "C"], ...(BOOKMARKS_ENABLED ? [["加书签", "B"] as [string, string]] : [])];
+  const items: Array<[string, string]> = [["在查看器中打开", "O"], ["在侧栏预览", "P"], ["查看未提交的改动", "D"], ...(vscode ? [["用 VS Code 打开", "V"] as [string, string]] : []), ...(antigravity ? [["用 Antigravity 打开", "A"] as [string, string]] : []), ["在资源管理器中显示", "E"], ["复制路径", "C"], ...(BOOKMARKS_ENABLED ? [["加书签", "B"] as [string, string]] : [])];
   await expect(menu.getByRole("menuitem")).toHaveText(items.map(([label, key]) => label + key));
   await expect(menu.getByRole("group")).toHaveCount(3);
   await screenshot(app, "stage-13", "S13-A-file-menu", page);
+  if (antigravity) {
+    const open = await nextOpenIn(page, () => page.keyboard.press("a"));
+    expect(open.asked).toMatchObject({ app: "antigravity", line: 2 });
+    expect(open.result).toMatchObject({ app: "antigravity", dryRun: true });
+    await expect(menu).toHaveCount(0);
+    await links.last().click({ button: "right" });
+  }
   await page.keyboard.press("p");
   await expect(menu).toHaveCount(0);
   const preview = page.getByTestId("file-preview");

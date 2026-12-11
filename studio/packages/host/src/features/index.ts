@@ -4,6 +4,7 @@ import type { AmoTool, ToolContext } from "../mcp/tool-kit.js";
 import { projectsRoutes } from "./projects/routes.js";
 import { projectsTools } from "./projects/mcp.js";
 import { configRoutes } from "./config/routes.js";
+import { accountsRoutes } from "./accounts/routes.js";
 import { claudeAccountsRoutes } from "./claudeaccounts/routes.js";
 import { tasksRoutes } from "./tasks/routes.js";
 import { tasksTools } from "./tasks/mcp.js";
@@ -44,8 +45,10 @@ import { relaysTools } from "./relays/mcp.js";
 import { chatFilesRoutes } from "./chatfiles/routes.js";
 import { cliRoutes } from "./cli/routes.js";
 import { dataRoutes } from "./datamgmt/routes.js";
+import { retentionRoutes } from "./retention/routes.js";
 import { channelsRoutes } from "./channels/routes.js";
 import { dshRoutes } from "./dsh/routes.js";
+import { agyRoutes } from "./agy/routes.js";
 import { maintenanceRoutes } from "./maintenance/routes.js";
 import { statsRoutes } from "./stats/routes.js";
 import { remoteRoutes } from "./remote/routes.js";
@@ -57,6 +60,17 @@ import { dutyTools } from "./duty/mcp.js";
 import { companyRoutes } from "./company/routes.js";
 import { companyTools } from "./company/mcp.js";
 import { downloadsRoutes } from "./downloads/routes.js";
+import { tracksRoutes } from "./tracks/routes.js";
+import { tracksTools } from "./tracks/mcp.js";
+import { reviewProgressRoutes } from "./reviewprogress/routes.js";
+import { whiteboardRoutes } from "./whiteboard/routes.js";
+import { whiteboardTools } from "./whiteboard/mcp.js";
+import { deskRoutes } from "./desk/routes.js";
+import { deskTools } from "./desk/mcp.js";
+import { deskWindowRoutes, windowTools } from "./desk/windows.js";
+import { pendingRoutes } from "./pending/routes.js";
+import { titlesRoutes } from "./titles/routes.js";
+import { permissionsRoutes } from "./permissions/routes.js";
 
 /**
  * Every Host feature (features/<name>/): its service class lives on HostService, its routes and MCP tools are listed
@@ -76,8 +90,10 @@ export const FEATURES: readonly HostFeature[] = [
   { name: "projects", routes: projectsRoutes, tools: projectsTools },
   { name: "config", routes: configRoutes },
   { name: "claudeaccounts", routes: claudeAccountsRoutes },
+  { name: "accounts", routes: accountsRoutes },
   { name: "channels", routes: channelsRoutes },
   { name: "dsh", routes: dshRoutes },
+  { name: "agy", routes: agyRoutes },
   { name: "tasks", routes: tasksRoutes, tools: tasksTools },
   { name: "topics", routes: topicsRoutes, tools: topicsTools },
   { name: "sessions", routes: sessionsRoutes, tools: sessionsTools },
@@ -102,10 +118,20 @@ export const FEATURES: readonly HostFeature[] = [
   { name: "chatfiles", routes: chatFilesRoutes },
   { name: "cli", routes: cliRoutes },
   { name: "datamgmt", routes: dataRoutes },
+  { name: "retention", routes: retentionRoutes },
   { name: "maintenance", routes: maintenanceRoutes },
   { name: "stats", routes: statsRoutes },
   { name: "remote", routes: remoteRoutes },
   { name: "teamrelay", routes: teamRelayRoutes, tools: teamRelayTools },
   { name: "duty", routes: dutyRoutes, tools: dutyTools },
   { name: "issues", routes: () => [], tools: issuesTools },
+  { name: "tracks", routes: tracksRoutes, tools: tracksTools },
+  { name: "reviewprogress", routes: reviewProgressRoutes },
+  { name: "whiteboard", routes: whiteboardRoutes, tools: whiteboardTools },
+  { name: "desk", routes: deskRoutes, tools: deskTools },
+  { name: "deskwindows", routes: deskWindowRoutes, tools: windowTools },
+  { name: "pending", routes: pendingRoutes },
+  { name: "titles", routes: titlesRoutes },
+  // No tools on purpose: an AI must not write its own 审批规则.
+  { name: "permissions", routes: permissionsRoutes },
 ];

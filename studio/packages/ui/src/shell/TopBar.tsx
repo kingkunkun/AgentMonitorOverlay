@@ -1,14 +1,21 @@
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { STUDIO_DISPLAY_NAME } from "@amo-studio/protocol";
 import type { Scope } from "../board/Board.js";
 import { scratchpadBridge } from "../scratchpad/bridge.js";
 import { showToast } from "../lib/toast.js";
-import type { AnyViewDef, View } from "./views.js";
+import type { AnyViewDef, AppData, View } from "./views.js";
 import { RemoteIcon } from "./BackButton.js";
 import { WindowControls } from "./WindowControls.js";
 import { CooperationMenu } from "./CooperationMenu.js";
 import { BuildMenu } from "./BuildMenu.js";
 import { HashPresetButton } from "../attach/HashPresets.js";
 import type { HostLink } from "../host/client.js";
+import { useShinChanFrame } from "../lib/shinChan.js";
+
+function BrandMark() {
+  const src = useShinChanFrame(8_000);
+  return <img className="brand-mark" src={src} alt="" aria-hidden="true" data-testid="brand-mark" />;
+}
 
 /**
  * 东八区 clock (2026-11-16, the user: the computer runs on a US time zone): the title bar always shows Beijing
@@ -55,35 +62,22 @@ function ZoneClock() {
         <polygon className="sand sand-bottom" points="7.75,8.95 8.25,8.95 9.8,12.05 6.2,12.05" />
         <path className="sand-stream" d="M8 7.05v1.9" />
       </svg>
-      北京 <strong>{short}</strong>
+      北京 <strong className="zone-clock-full">{short}</strong><strong className="zone-clock-compact">{parts.get("hour")}:{parts.get("minute")}</strong>
     </span>
   );
 }
 
-/** Focus window on/off, mirrored from the Electron shell (absent in a plain browser). */
-export function useFocusToggle(): { on: boolean; available: boolean; set(on: boolean): void } {
-  const api = window.amo?.focus;
-  const [on, setOn] = useState(false);
-  useEffect(() => {
-    if (!api) return;
-    void api.get().then(setOn);
-    return api.onChange(setOn);
-  }, [api]);
-  return { on, available: !!api, set: (next) => void api?.set(next) };
-}
-
 /**
  * The top bar, which is also the window's title bar: brand and scope, what needs the person, the marks, 远程 (its own
- * page), scratchpad and Focus windows, and the window buttons. The views' tabs and "+ 新任务" sit in the row below (ViewBar).
+ * page), the scratchpad, and the window buttons. The views' tabs and "+ 新任务" sit in the row below (ViewBar).
  */
 export function TopBar({
   onView,
   onMarks,
   nav,
   needs,
+  onNeeds,
   scopeName,
-  focus,
-  mark = "./icon.svg",
   remote,
   duty,
   cooperationLink,
@@ -93,27 +87,26 @@ export function TopBar({
   duty?: { on: number; total: number; running: boolean; open(): void };
   /** 远程 (2026-10-29): the button that opens the remote page (remote/remote.ts remoteButton says what it shows). */
   remote?: { shown: boolean; label: string; waiting: boolean; sync?: { done: number; total: number }; current: boolean; open(): void };
-  /** The top-left icon: 「AMO 娘」's while she is the 桌宠 (focus/mascot.ts), else the app's viewfinder. */
-  mark?: string | undefined;
   /** 后退 / 前进 (2026-10-19). */
   nav?: { canBack: boolean; canForward: boolean; go(dir: -1 | 1): void };
   onView(view: View): void;
-  focus: { on: boolean; available: boolean; set(on: boolean): void };
   /** 书签 (文件标记 before 2026-10-19): the bookmarks window. */
   onMarks?: () => void;
   needs: number;
+  /** 「需要你」 clicked; without it, the list. */
+  onNeeds?(): void;
   scopeName: string;
 }) {
   const scratchpad = scratchpadBridge();
   return (
     <header className="topbar">
       <div className="brand">
-        <img className={mark.includes("/mascot/") ? "brand-mark mascot" : "brand-mark"} src={mark} alt="" aria-hidden="true" data-testid="brand-mark" />
-        <span className="brand-name">AgentGlass</span>
+        <BrandMark />
+        <span className="brand-name">{STUDIO_DISPLAY_NAME}</span>
         {scopeName && (
           <>
             <span className="brand-sep">/</span>
-            <span style={{ fontWeight: 500 }}>{scopeName}</span>
+            <span className="brand-scope" title={scopeName}>{scopeName}</span>
           </>
         )}
       </div>
@@ -122,7 +115,7 @@ export function TopBar({
       {cooperationLink && <HashPresetButton link={cooperationLink} />}
       {cooperationLink && <BuildMenu link={cooperationLink} />}
       {needs > 0 && (
-        <button type="button" className="needs" onClick={() => onView({ kind: "board" })} data-testid="needs-you">
+        <button type="button" className="needs" onClick={onNeeds ?? (() => onView({ kind: "board" }))} data-testid="needs-you">
           <span className="dot" style={{ background: "var(--attention)", width: 7, height: 7 }} />
           需要你 {needs}
         </button>
@@ -179,30 +172,12 @@ export function TopBar({
         </button>
       )}
       {scratchpad && (
-        <button type="button" className="tb-btn" title="打开便签（它是单独的小程序，也可以用它的全局快捷键）" onClick={() => void scratchpad.open().catch((err: unknown) => showToast({ text: err instanceof Error ? err.message : String(err), error: true }))} data-testid="open-scratchpad">
+        <button type="button" className="tb-btn" title="打开记录（也可以用全局快捷键）" onClick={() => void scratchpad.open().catch((err: unknown) => showToast({ text: err instanceof Error ? err.message : String(err), error: true }))} data-testid="open-scratchpad">
           <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
             <path d="M3 2.5h10a.5.5 0 0 1 .5.5v6.3L9.3 13.5H3a.5.5 0 0 1-.5-.5V3a.5.5 0 0 1 .5-.5Z" />
             <path d="M13.5 9.3H10a.7.7 0 0 0-.7.7v3.5M5 5.5h6M5 8h3.5" />
           </svg>
-          便签
-        </button>
-      )}
-      {focus.available && (
-        <button
-          type="button"
-          className="tb-btn focus-toggle"
-          aria-pressed={focus.on}
-          title={focus.on ? "Focus 已开：桌面角落的悬浮窗，只列需要你处理的会话。点击关闭" : "打开 Focus：桌面角落的悬浮窗，只列需要你处理的会话"}
-          onClick={() => focus.set(!focus.on)}
-          data-testid="focus-toggle"
-        >
-          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
-            <rect x="1.5" y="2.5" width="13" height="10" rx="1.5" />
-            <rect className="fill" x="8.3" y="4.3" width="4.4" height="3.4" rx="0.7" />
-            <path d="M5.5 14.5h5" />
-          </svg>
-          Focus
-          <span className="focus-state" aria-hidden="true" />
+          记录
         </button>
       )}
       {/* 置顶 (stage 14) is gone (2026-10-31, 问题 #4: the workbench never needs to float); the viewer and Git Review keep theirs. */}
@@ -218,15 +193,21 @@ export function ViewBar({
   view,
   scope,
   onView,
+  lead,
+  data,
   disabled = false,
 }: {
   views: readonly AnyViewDef[];
+  /** For a tab's count (待我处理). */
+  data?: AppData;
   view: View | null;
   scope: Scope;
   onView(view: View): void;
   onNew?: () => void;
   /** 搜索 (stage 14), left of "+ 新任务". */
   search?: ReactNode;
+  /** 工作台's 「主控」 (desk/LeadPop.tsx, 测试功能), right beside "+ 新任务". */
+  lead?: ReactNode;
   disabled?: boolean;
 }) {
   return (
@@ -239,13 +220,22 @@ export function ViewBar({
           const from = view && "back" in view ? view.back : undefined;
           const current = !!view && (view.kind === def.kind || (from ? from.kind === def.kind : !!def.tab.alsoFor?.includes(view.kind)));
           return (
-            <button key={def.kind} type="button" className="view-tab" aria-current={current ? "page" : undefined} onClick={() => onView(target)} disabled={disabled}>
+            <button key={def.kind} type="button" className="view-tab" aria-current={current ? "page" : undefined} title={def.kind === "board" ? "打开看板（~）" : undefined} onClick={() => onView(target)} disabled={disabled}>
               {def.tab.label}
+              {(() => {
+                const n = data && def.tab.count ? def.tab.count(data) : 0;
+                return n > 0 ? (
+                  <span className="view-tab-count" data-testid={`tab-count-${def.kind}`}>
+                    {n}
+                  </span>
+                ) : null;
+              })()}
             </button>
           );
         })}
       </nav>
       <div className="spacer" />
+      {lead}
     </div>
   );
 }

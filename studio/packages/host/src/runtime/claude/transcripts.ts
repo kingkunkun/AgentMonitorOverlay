@@ -1,8 +1,8 @@
 import { createRequire } from "node:module";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getSessionMessages } from "@anthropic-ai/claude-agent-sdk";
-import type { Id } from "@amo-studio/protocol";
+import type { Id, MessageSender } from "@amo-studio/protocol";
 import type { RuntimeCore } from "../runtime.js";
 import type { Store } from "../../store/store.js";
 import { tail } from "../items.js";
@@ -12,16 +12,26 @@ import { describeToolUse, toolResultText } from "./tool-use.js";
 // Claude Code's own transcripts of Studio's sessions (stage 16 split out of claude-runtime.ts): whether one exists,
 // reading it, and importing what a terminal added while the session was handed off.
 
-/** In-process SDK helpers (forkSession, getSessionMessages) read CLAUDE_CONFIG_DIR from this process. */
-export async function withConfigDir<T>(home: ClaudeHome, fn: () => Promise<T>): Promise<T> {
-  const previous = process.env.CLAUDE_CONFIG_DIR;
-  process.env.CLAUDE_CONFIG_DIR = home.dir;
-  try {
-    return await fn();
-  } finally {
-    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-    else process.env.CLAUDE_CONFIG_DIR = previous;
-  }
+let configDirFree: Promise<unknown> = Promise.resolve();
+
+/**
+ * In-process SDK helpers (forkSession, getSessionMessages) read CLAUDE_CONFIG_DIR from this process. One at a time
+ * (R4-18, 2026-12-08): two at once read each other's dir, and the one that ended last left its own behind for the whole
+ * Host. Never one inside another: it would wait for itself.
+ */
+export function withConfigDir<T>(home: ClaudeHome, fn: () => Promise<T>): Promise<T> {
+  const run = configDirFree.then(async () => {
+    const previous = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = home.dir;
+    try {
+      return await fn();
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = previous;
+    }
+  });
+  configDirFree = run.catch(() => undefined);
+  return run;
 }
 
 export function isWorkStudioTranscript(ref: string, store: Store): boolean {
@@ -46,8 +56,32 @@ export function hasTranscript(ref: string, home: ClaudeHome, store: Store): bool
   return readdirSync(projects).some((dir) => existsSync(join(projects, dir, `${ref}.jsonl`)));
 }
 
-/** Turns transcript messages (written by a terminal) into items; returns how many were added. */
-export function importTranscript(core: RuntimeCore, sessionId: Id, cwd: string | undefined, messages: Array<{ type: string; message: unknown }>): number {
+/**
+ * Whether a config dir has the transcript (R4-16): `none` only when everything was read and it is not there. A folder that
+ * cannot be read, or a link whose target is away (an account's `projects`, a project's folder moved to another disk),
+ * says nothing about it.
+ */
+export function lookForTranscript(ref: string, configDir: string): "here" | "none" | { unreadable: string } {
+  const projects = join(configDir, "projects");
+  try {
+    const entries = readdirSync(projects, { withFileTypes: true }).filter((e) => !e.isFile());
+    if (entries.some((e) => existsSync(join(projects, e.name, `${ref}.jsonl`)))) return "here";
+    for (const e of entries) {
+      if (statSync(join(projects, e.name, `${ref}.jsonl`), { throwIfNoEntry: false })) return "here";
+      if (e.isSymbolicLink()) statSync(join(projects, e.name));
+      else readdirSync(join(projects, e.name));
+    }
+    return "none";
+  } catch (err) {
+    const { code = "", path = projects } = err as NodeJS.ErrnoException;
+    // No conversation was ever kept here, or all of them were deleted.
+    if (code === "ENOENT" && path === projects && existsSync(configDir) && !lstatSync(projects, { throwIfNoEntry: false })) return "none";
+    return { unreadable: `${path}${code ? `，${code}` : ""}` };
+  }
+}
+
+/** Turns transcript messages (written by a terminal) into items (`by`: whose its messages are, when known: an outside session may be a script's); returns how many were added. In the caller's transaction: all of them or none. */
+export function importTranscript(core: RuntimeCore, sessionId: Id, cwd: string | undefined, messages: Array<{ type: string; message: unknown }>, by?: MessageSender): number {
   let added = 0;
   const tools = new Map<string, Id>();
   for (const m of messages) {
@@ -55,7 +89,7 @@ export function importTranscript(core: RuntimeCore, sessionId: Id, cwd: string |
     const blocks: Array<Record<string, unknown>> = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
     for (const b of blocks) {
       if (m.type === "user" && b.type === "text" && typeof b.text === "string" && !/^\s*(<[a-z-]+>|\[Request interrupted|\[Image: source:)/.test(b.text)) {
-        core.appendItem(sessionId, { type: "user", text: b.text }, { method: "transcript" });
+        core.appendItem(sessionId, { type: "user", text: b.text, ...(by ? { by } : {}) }, { method: "transcript" });
         added++;
       } else if (m.type === "user" && b.type === "tool_result") {
         const itemId = tools.get(String(b.tool_use_id));

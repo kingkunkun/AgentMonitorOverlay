@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import type { Session, Task, TokenStats, Workspace } from "@amo-studio/protocol";
 import { launchStudio, screenshot, type Studio } from "../support/studio.js";
+import { fmtTokens, ymd } from "../../packages/ui/src/settings/statsData.js";
 
 // 设置 → 统计 (2026-10-27): tokens per day / week / month and model, counted when the page opens; 设置 resizes from its
 // corner and keeps the size.
@@ -20,24 +21,34 @@ test("设置 → 统计 counts the turns' tokens by model, as a line, an area or
   for (const profileId of ["codex-mock", "claude-mock"]) {
     await studio.api<{ task: Task; session: Session }>("POST", "/api/tasks", { title: profileId, workspaceId: ws.id, firstSession: { profileId, text: `hello ${profileId}` } });
   }
-  await expect.poll(async () => (await studio!.api<TokenStats>("GET", "/api/stats/tokens")).models.map((m) => m.profileId).sort(), { timeout: 60_000 }).toEqual(["claude-mock", "codex-mock"]);
+  await expect.poll(async () => (await studio!.api<TokenStats>("GET", "/api/stats/tokens?refresh=1")).models.map((m) => m.profileId).sort(), { timeout: 60_000 }).toEqual(["claude-mock", "codex-mock"]);
   const counted = await studio.api<TokenStats>("GET", "/api/stats/tokens");
   expect(counted.days.every((d) => d.input + d.cached + d.output > 0 && d.turns >= 1)).toBe(true);
 
-  await page.getByRole("button", { name: "设置" }).click();
+  await page.getByTestId("device-token-total").click();
   const dialog = page.getByRole("dialog", { name: "设置" });
-  await dialog.getByRole("tab", { name: "统计" }).click();
-  await expect(dialog.getByTestId("stats-counted")).toContainText("打开时已重新统计");
+  await expect(dialog.getByRole("tab", { name: "统计" })).toHaveAttribute("aria-selected", "true");
+  await dialog.getByRole("button", { name: "重新统计" }).click();
+  await expect(dialog.getByTestId("stats-counted")).toContainText("每 30 分钟更新");
   await expect(dialog.getByTestId("stats-tile")).toHaveCount(4);
   await expect(dialog.getByTestId("stats-tile").first()).toContainText("今天");
   await expect(dialog.getByTestId("stats-model")).toHaveCount(2);
   await expect(dialog.getByTestId("stats-mini")).toHaveCount(2);
   await expect(dialog.getByTestId("stats-detail").locator("tbody tr")).toHaveCount(3); // two models + 合计
 
+  const month = dialog.getByTestId("stats-tile").filter({ hasText: "本月" }).locator(".stats-tile-v");
+  const monthKey = ymd(new Date(counted.generatedAt)).slice(0, 7);
+  const monthTokens = counted.days.filter(d => d.date.startsWith(monthKey)).reduce((n, d) => n + d.input + d.cached + d.output + d.unclassified, 0);
+  const chartMetric = dialog.getByRole("group", { name: "图表指标" });
+  await expect(month).toHaveText(fmtTokens(monthTokens).replace(" ", ""));
+  await chartMetric.getByRole("button", { name: "非缓存输入" }).click();
+  await expect(dialog.locator(".stats-card-sub").filter({ hasText: "非缓存输入" })).toBeVisible();
+  await expect(month).toHaveText(fmtTokens(monthTokens).replace(" ", ""));
+  await chartMetric.getByRole("button", { name: "全部" }).click();
+
   // Hovering today shows each model and the total.
   const chart = dialog.getByTestId("stats-chart");
-  const box = (await chart.boundingBox())!;
-  await page.mouse.move(box.x + box.width - 70, box.y + box.height / 2);
+  await chart.locator('rect[fill="transparent"]').last().hover();
   await expect(dialog.getByTestId("stats-tip")).toContainText("（进行中）");
   await expect(dialog.getByTestId("stats-tip")).toContainText("合计");
   await screenshot(app, "settings", "settings-stats", page);
@@ -54,6 +65,24 @@ test("设置 → 统计 counts the turns' tokens by model, as a line, an area or
   await expect(dialog.getByTestId("stats-chart")).toContainText("%");
   await dialog.getByRole("group", { name: "图或表" }).getByRole("button", { name: "表" }).click();
   await expect(dialog.locator(".stats-table").first()).toContainText("合计");
+
+  // 按时间段查 (2026-11-10): today so far on opening; a range before the turns has none; 最近 1 小时 has both models.
+  const range = dialog.getByTestId("stats-range");
+  await range.scrollIntoViewIfNeeded();
+  await expect(range.getByTestId("stats-range-table").locator("tbody tr")).toHaveCount(3);
+  await expect(range).toContainText("– 现在");
+  await range.getByTestId("stats-range-from").fill("2020-01-01T08:00");
+  await range.getByTestId("stats-range-to").fill("2020-01-01T09:30");
+  await range.getByTestId("stats-range-run").click();
+  await expect(range.getByTestId("stats-range-none")).toHaveText("这段时间没有用量。");
+  await expect(range).toContainText("2020-01-01 08:00 – 2020-01-01 09:30 · 0 轮");
+  await range.getByTestId("stats-range-to").fill("2020-01-01T07:00");
+  await range.getByTestId("stats-range-run").click();
+  await expect(range.getByRole("alert")).toHaveText("开始时间要早于结束时间");
+  await range.getByRole("button", { name: "最近 1 小时" }).click();
+  await expect(range.getByTestId("stats-range-table").locator("tbody tr")).toHaveCount(3);
+  await expect(range.getByTestId("stats-range-to")).toHaveValue("");
+  await screenshot(app, "settings", "settings-stats-range", page);
 
   // The corner resizes 设置; the size is kept for the next time; a double click restores the default.
   const before = (await dialog.boundingBox())!;

@@ -8,9 +8,14 @@ import { ChannelDialog } from "./ChannelDialog.js";
 import { QuickModelsSection } from "./QuickModelsSection.js";
 import { TranslationSection } from "./TranslationSection.js";
 import { DshSection } from "./DshSection.js";
+import { AgySection } from "./AgySection.js";
 import { ClaudeCodeSection } from "./ClaudeCodeSection.js";
 import { ClaudeAccountsSection } from "./ClaudeAccountsSection.js";
+import { GeminiSection } from "./GeminiSection.js";
+import { VisibleModelsSection } from "./VisibleModelsSection.js";
+import { NewChatDefaultsSection } from "./NewChatDefaultsSection.js";
 import { useProfiles } from "../lib/balance.js";
+import { lastModelView, type ModelView } from "./model-view.js";
 
 /** What each 「+ … 方案」 adds. */
 const ADD_HINT = {
@@ -27,16 +32,21 @@ const ADD_HINT = {
 /** The built-in Claude subscription channel: it signs in through the person's own Claude Code. */
 const CLAUDE_SUBSCRIPTION = "claude-subscription";
 
-type View = { kind: "channel"; id: string } | { kind: "quick" } | { kind: "presets" } | { kind: "translation" };
+type View = ModelView | { kind: "visible" } | { kind: "new-chat" } | { kind: "translation" };
 
 /** What was open last: 设置 opens on it again (for this window). */
 let lastView: View | null = null;
 
-export function ModelsPage({ link, settings }: { link: HostLink; settings: StudioSettings | null }) {
+export function ModelsPage({ link, settings, initialView }: { link: HostLink; settings: StudioSettings | null; initialView?: "visible" | undefined }) {
   const [list] = useCredentials(link);
   const profiles = useProfiles(link);
   const [channels, reloadChannels] = useChannels(link);
-  const [view, setViewState] = useState<View | null>(lastView);
+  const [view, setViewState] = useState<View | null>(() => {
+    const requested = lastModelView.view;
+    lastModelView.view = null;
+    if (initialView) return { kind: initialView };
+    return requested ?? lastView;
+  });
   const setView = (v: View | null) => {
     lastView = v;
     setViewState(v);
@@ -47,9 +57,9 @@ export function ModelsPage({ link, settings }: { link: HostLink; settings: Studi
 
   const builtin = profiles.filter((p) => !p.custom);
   const custom = profiles.filter((p) => p.custom);
-  // The chosen channel, or the first one when nothing (or a channel since removed) is chosen.
+  // Model visibility is the first screen; keep the last choice if it still exists.
   const chosen = view?.kind === "channel" ? profiles.find((p) => p.id === view.id) : undefined;
-  const current: View = view && (view.kind !== "channel" || chosen) ? view : profiles[0] ? { kind: "channel", id: profiles[0].id } : { kind: "quick" };
+  const current: View = view && (view.kind !== "channel" || chosen) ? view : { kind: "visible" };
   const profile = current.kind === "channel" ? profiles.find((p) => p.id === current.id) : undefined;
   const channel = profile ? channels.find((c) => c.id === profile.id) : undefined;
 
@@ -63,6 +73,10 @@ export function ModelsPage({ link, settings }: { link: HostLink; settings: Studi
       </>
     ) : profile && !profile.custom && profile.runtime === "dsh" ? (
       <DshSection link={link} credentialId={profile.credentialId} />
+    ) : profile?.runtime === "gemini" ? (
+      <GeminiSection link={link} profileId={profile.id} />
+    ) : profile?.runtime === "agy" ? (
+      <AgySection link={link} />
     ) : undefined;
 
   const select = (v: View) => {
@@ -73,6 +87,9 @@ export function ModelsPage({ link, settings }: { link: HostLink; settings: Studi
   return (
     <div className="models-layout">
       <nav className="models-nav" aria-label="渠道">
+        <button type="button" aria-current={current.kind === "visible" ? "page" : undefined} className="models-nav-item plain" onClick={() => select({ kind: "visible" })} data-testid="models-nav-visible">显示模型</button>
+        <button type="button" aria-current={current.kind === "new-chat" ? "page" : undefined} className="models-nav-item plain" onClick={() => select({ kind: "new-chat" })}>新建聊天默认值</button>
+        <span className="models-nav-sep" aria-hidden="true" />
         <span className="models-nav-group">支持的渠道</span>
         {builtin.map((p) => (
           <ChannelNavItem key={p.id} profile={p} channel={undefined} selected={current.kind === "channel" && current.id === p.id} onSelect={() => select({ kind: "channel", id: p.id })} />
@@ -112,6 +129,8 @@ export function ModelsPage({ link, settings }: { link: HostLink; settings: Studi
             }}
           />
         )}
+        {current.kind === "visible" && <VisibleModelsSection link={link} settings={settings} profiles={profiles} />}
+        {current.kind === "new-chat" && <NewChatDefaultsSection link={link} profiles={profiles} hidden={settings?.hiddenModels} />}
         {current.kind === "quick" && <QuickModelsSection link={link} settings={settings} profiles={profiles} />}
         {current.kind === "presets" && <PresetsSection link={link} presets={settings?.presets ?? []} />}
         {current.kind === "translation" && <TranslationSection link={link} />}

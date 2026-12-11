@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { textOf } from "../../mcp/tool-kit.js";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { basename, join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
-import { REMOTE_FILE_CHUNK, REMOTE_KINDS, REMOTE_LOST_MS, remoteHeldTasks, remoteInUse, remoteProfileId, remoteQuitNote, remoteStartFor, splitFileRefItems, withFileRefs, type HostEvent, type ModelProfile, type RemoteCatalog, type RemoteState, type SessionItem } from "@amo-studio/protocol";
+import { REMOTE_FILE_CHUNK, REMOTE_FILES_SINCE, REMOTE_FORK_SINCE, REMOTE_MCP_SINCE, REMOTE_SESSION_TITLE_SINCE, REMOTE_ORDER_SINCE, REMOTE_KINDS, REMOTE_SEND_NOW_SINCE, REMOTE_TRACKS_SINCE, REMOTE_WITHDRAW_SINCE, REMOTE_LOST_MS, remoteHeldTasks, remoteInUse, remoteProfileId, remoteQuitNote, remoteStartFor, splitFileRefItems, withFileRefs, type HostEvent, type ModelProfile, type RemoteCatalog, type RemoteState, type SessionItem } from "@amo-studio/protocol";
 import { saveAccount, type Protector } from "@amo-studio/account";
 import { RelayStore, startRelayServer, type DeviceEvent, type RelayServer } from "@amo-studio/relay";
 import { removeTempDir } from "@amo-studio/testkit";
@@ -12,10 +13,11 @@ import { FakeServers } from "../../runtime/codex/fake-servers.test-support.js";
 import { HostService } from "../../service.js";
 import { Store } from "../../store/store.js";
 import { Backoff } from "./link.js";
-import { fitItem } from "./grants.js";
+import { fitItem, senderOf } from "./grants.js";
 import { amoToolsFor } from "../../mcp/tools.js";
 import { FEATURES } from "../index.js";
 import { untypedRoute } from "../../http/route.js";
+import { HostError } from "../../core/shared.js";
 
 // 远程, step 2 (plans/done/remote-session.md, 2026-10-29): A grants a task to a paired B; B's copy follows A, B's messages,
 // approvals, 打断 and new sessions run on A, a revoked grant stays readable on B, and catch-up goes by seq. Two Hosts
@@ -62,13 +64,14 @@ async function relayService(): Promise<{ url: string; keys: Record<string, strin
   return { url: relay.url, keys };
 }
 
-async function host(name: string, server: string, account: string, key: string) {
+/** `profiles`: the Host's models (the runtime runs Codex's only: PROFILES). */
+async function host(name: string, server: string, account: string, key: string, profiles: ModelProfile[] = PROFILES) {
   const home = tempDir(name);
   const env = { AMO_HOME: home, COMPUTERNAME: name };
   await saveAccount({ server, name: account, key }, { env, protector: fake });
   const store = new Store(join(tempDir(`${name}-data`), "studio.db"));
   const servers = new FakeServers(PROFILES);
-  const service = new HostService(store, new CodexRuntime({ store, servers, profiles: PROFILES }), PROFILES);
+  const service = new HostService(store, new CodexRuntime({ store, servers, profiles: PROFILES }), profiles);
   // This fixture simulates the person approving each requested transfer; production has no test-mode bypass.
   const approve = setInterval(() => { for (const request of service.cooperation.state().transfers) service.cooperation.answer(request.id, true); }, 10);
   cleanups.push(() => clearInterval(approve));
@@ -88,9 +91,9 @@ async function host(name: string, server: string, account: string, key: string) 
 const online = (s: RemoteState) => s.connection.state === "online";
 
 /** A (台式机的我) and B (笔记本的我), paired: A allowed B. */
-async function paired() {
+async function paired(aProfiles: ModelProfile[] = PROFILES) {
   const { url, keys } = await relayService();
-  const a = await host("A-PC", url, "台式机的我", keys["台式机的我"]!);
+  const a = await host("A-PC", url, "台式机的我", keys["台式机的我"]!, aProfiles);
   const b = await host("B-PC", url, "笔记本的我", keys["笔记本的我"]!);
   await until(a.state, online, "A online");
   await until(b.state, online, "B online");
@@ -173,12 +176,10 @@ describe("remote tasks between two Hosts (step 2)", () => {
     // What only A does is refused on B (its Host and its runtime both).
     await expect(async () => b.service.tasks.updateTask(task.id, { column: "done" })).rejects.toThrow("远程任务");
     expect(() => guard(b, "POST", "/api/tasks/:id/unarchive", { id: task.id })).toThrow("A-PC 上的远程任务");
-    expect(() => guard(b, "POST", "/api/sessions/:id/fork", { id: session.id })).toThrow("A-PC 上的远程任务");
     expect(() => guard(b, "POST", "/api/sessions/:id/messages", { id: session.id })).not.toThrow();
     // A write added later that does not say whether a copy takes it is refused, not run here (2026-11-05, 8a).
     expect(() => b.service.remote.guardRoute(untypedRoute("POST", "/api/sessions/:id/something-new", () => ({ ok: true })), { id: session.id })).toThrow("A-PC 上的远程任务");
     expect(() => b.service.remote.guardRoute(untypedRoute("POST", "/api/sessions/:id/something-new", () => ({ ok: true }), { remoteCopy: "forward" }), { id: session.id })).not.toThrow();
-    await expect(b.service.sessions.fork(session.id)).rejects.toThrow("远程任务的会话不能在这台电脑上分支");
     // A's own tasks are never B's to reach.
     const other = await a.service.tasks.createTask({ title: "没授权的" });
     await expect(b.service.tasks.addSession(other.task.id, { profileId: remoteProfileId(aDevice, "p") })).rejects.toThrow();
@@ -246,8 +247,33 @@ describe("remote tasks between two Hosts (step 2)", () => {
     for (let i = 0; i < 450; i++) a.store.appendItem({ id: `away-${i}`, sessionId: session.id, createdAt: new Date().toISOString(), type: "notice", level: "info", message: `离开时的第 ${i} 条` });
     const seen: HostEvent[] = [];
     b.service.on("event", (e: HostEvent) => seen.push(e));
+    // R4-18: B commits a page once, A reads only what a page takes (not all that is left, every page).
+    let commits = 0;
+    let within = 0;
+    const exec = b.store.db.exec.bind(b.store.db);
+    const put = b.store.putRemoteItem.bind(b.store);
+    const list = a.store.listItems.bind(a.store);
+    let read = 0;
+    const spies = [
+      vi.spyOn(b.store.db, "exec").mockImplementation((sql) => (sql === "COMMIT" && commits++, exec(sql))),
+      vi.spyOn(b.store, "putRemoteItem").mockImplementation((item) => {
+        if (item.id.startsWith("away-") && b.store.db.isTransaction) within++;
+        if (item.id === "away-0") commits = 0;
+        return put(item);
+      }),
+      vi.spyOn(a.store, "listItems").mockImplementation((...args) => {
+        const out = list(...args);
+        read += out.length;
+        return out;
+      }),
+    ];
     b.restart();
     await until(() => b.store.getItem("away-449"), Boolean, "B caught up");
+    for (const spy of spies) spy.mockRestore();
+    expect(within).toBe(450);
+    expect(commits).toBeGreaterThan(0);
+    expect(commits).toBeLessThanOrEqual(5);
+    expect(read).toBeLessThan(650);
     await until(() => seen.filter((e) => e.type === "items.reloaded"), (r) => r.length > 0, "told once");
     expect(items(b, session.id).filter((i) => i.id.startsWith("away-")).length).toBe(450);
     // Not one by one.
@@ -269,6 +295,21 @@ describe("remote tasks between two Hosts (step 2)", () => {
     await until(() => b.store.getItem("brief-2"), Boolean, "B caught up again");
     await until(() => seen.filter((e) => e.type === "item.appended" && e.item.id.startsWith("brief-")), (r) => r.length === 3, "one by one");
     expect(seen.some((e) => e.type === "items.reloaded")).toBe(false);
+  }, 60_000);
+
+  it("A lost its last commits (power lost, R4-18) and went on: B's copy follows A", async () => {
+    const { a, b, toB } = await paired();
+    const { task, session } = await taskOnA(a);
+    a.remote.grant(task.id, toB);
+    await until(() => agentTexts(b, session.id), (t) => t.includes("FAKE: 第一句"), "B has the first reply");
+    const add = (id: string) => a.service.appendItem({ id, sessionId: session.id, createdAt: new Date().toISOString(), type: "notice", level: "info", message: id });
+    for (const id of ["kept", "lost-1", "lost-2", "lost-3"]) add(id);
+    await until(() => b.store.getItem("lost-3"), Boolean, "B has them");
+    a.store.db.prepare("DELETE FROM items WHERE id LIKE 'lost-%'").run();
+    add("after-1");
+    add("after-2");
+    await until(() => b.store.getItem("after-2"), Boolean, "B has what came after");
+    expect(items(b, session.id).map((i) => [i.seq, i.id])).toEqual(items(a, session.id).map((i) => [i.seq, i.id]));
   }, 60_000);
 
   it("A away: B cannot send (said why) and catches up once A is back; a question is answered from B", async () => {
@@ -508,7 +549,7 @@ describe("wrapping up step 2", () => {
     const tools = amoToolsFor(b.service, null);
     const call = async (name: string, args: Record<string, unknown>) => {
       const r = await tools.find((t) => t.name === name)!.run(args);
-      return { error: !!r.isError, text: r.content[0]!.text };
+      return { error: !!r.isError, text: textOf(r.content[0]!) };
     };
     const board = await call("board_list", {});
     expect(board.text).toContain("B 自己的任务");
@@ -930,6 +971,195 @@ describe("pictures and files B sends A (2026-10-29 evening)", () => {
   }, 60_000);
 });
 
+describe("远程分支 between two Hosts (2026-11-12)", () => {
+  it("B forks a session from a turn: made on A under the grant's limits, its copy on B carries the turns through it and takes B's messages; an older A or another model is refused, saying why", async () => {
+    const { a, b, toB, aDevice } = await paired();
+    const { task, session } = await taskOnA(a);
+    await a.service.sessions.sendMessage(session.id, "第二句");
+    await until(() => agentTexts(a, session.id), (t) => t.includes("FAKE: 第二句"), "A's second reply");
+    await until(() => a.store.getSession(session.id)!.status, (s) => s === "idle" || s === "completed", "A idle");
+    a.remote.setAllowed({ profiles: ["p"], defaultProfile: "p", permission: "read-only" });
+    a.remote.grant(task.id, toB);
+    const copy = await until(() => b.store.getTask(task.id), (t) => t?.remote?.state === "active", "B's copy");
+    // A says it forks for B, and which CLI runs each model (B greys 分支 on a DSH session as A does).
+    expect(copy!.remote).toMatchObject({ fork: true, profiles: [{ id: remoteProfileId(aDevice, "p"), runtime: "codex" }] });
+    await until(() => agentTexts(b, session.id), (t) => t.includes("FAKE: 第二句"), "B has both turns");
+    expect(() => guard(b, "POST", "/api/sessions/:id/fork", { id: session.id })).not.toThrow();
+
+    // The dialog's turns are A's.
+    const turns = await b.service.sessions.forkTurns(session.id);
+    expect(turns.map((t) => [t.n, t.forkable])).toEqual([[1, true], [2, true]]);
+    expect(turns).toEqual(a.service.sessions.forkTurns(session.id));
+
+    const forked = await b.service.sessions.fork(session.id, { turnId: turns[0]!.turnId, as: "peer", title: "B 分的" });
+    // On A, as A's own 分支: beside the session, through turn 1, under 远程权限上限.
+    expect(a.store.getSession(forked.id)).toMatchObject({ taskId: task.id, runtime: "codex", profileId: "p", kind: "main", parentId: null, title: "B 分的", forkOf: { sessionId: session.id, turn: 1 }, options: { permission: "read-only" } });
+    // On B, a copy like the others, with the conversation through turn 1.
+    expect(b.store.getSession(forked.id)).toMatchObject({ runtime: "remote", profileId: remoteProfileId(aDevice, "p"), taskId: task.id, title: "B 分的" });
+    // Beside its source and saying where it came from, as on A (the copy kept A's first word of it before 2026-11-12).
+    await until(() => b.store.getSession(forked.id), (s) => s?.kind === "main" && s.parentId === null && s.forkOf?.turn === 1, "B's copy placed as A's");
+    expect(b.store.getSession(forked.id)!.forkOf).toEqual({ sessionId: session.id, turn: 1 });
+    await until(() => agentTexts(b, forked.id), (t) => t.includes("FAKE: 第一句"), "B has the fork's items");
+    expect(agentTexts(b, forked.id)).not.toContain("FAKE: 第二句");
+    // B drives it on.
+    await b.service.sessions.sendMessage(forked.id, "分支里发的");
+    await until(() => agentTexts(a, forked.id), (t) => t.includes("FAKE: 分支里发的"), "A's fork replies");
+    await until(() => agentTexts(b, forked.id), (t) => t.includes("FAKE: 分支里发的"), "B sees the fork's reply");
+    expect(agentTexts(a, session.id)).not.toContain("FAKE: 分支里发的");
+
+    // A copy cannot pick A's models or settings (it has no list of them).
+    await expect(b.service.sessions.fork(session.id, { options: { effort: "high" } })).rejects.toThrow("不能在这台电脑上改");
+    // A model A does not allow any more is refused on A.
+    a.remote.setAllowed({ profiles: ["q"], defaultProfile: "q", permission: "read-only" });
+    await expect(b.service.sessions.fork(session.id)).rejects.toThrow("不在 A-PC 允许远程使用的模型里");
+    await until(() => b.store.getTask(task.id)!.remote!.allowed.join(), (l) => l === remoteProfileId(aDevice, "q"), "B hears the new list");
+    // An older A (no fork in its snapshot): refused on B before anything is sent, saying what to update to.
+    const { fork: _fork, ...older } = b.store.getTask(task.id)!.remote!;
+    b.store.updateTask(task.id, { remote: older });
+    await expect(b.service.sessions.fork(session.id)).rejects.toThrow(`A-PC 上的 Studio 要更新到 ${REMOTE_FORK_SINCE}`);
+    await expect(b.service.sessions.forkTurns(session.id)).rejects.toThrow("要更新到");
+  }, 60_000);
+});
+
+describe("远程任务的脉络 between two Hosts (2026-11-15)", () => {
+  it("B sees a copy's session as the building A puts together, and its 脉络会话 tick is A's; an older A is refused on B, saying what to update to", async () => {
+    const { a, b, toB } = await paired();
+    const { task, session } = await taskOnA(a);
+    // What only A has: its AI's title of the round and a point.
+    a.service.tracks.note(session.id, { title: "A 写的标题", points: ["数值按策划表来"] });
+    a.remote.grant(task.id, toB);
+    const copy = await until(() => b.store.getTask(task.id), (t) => t?.remote?.state === "active", "B's copy");
+    expect(copy!.remote!.kinds).toContain(REMOTE_KINDS.tracks);
+    await until(() => b.store.getSession(session.id), (s) => s?.runtime === "remote", "B's copy of the session");
+    expect(() => guard(b, "PUT", "/api/sessions/:id/tracks", { id: session.id })).not.toThrow();
+
+    const tower = await b.service.tracks.view(session.id);
+    expect(tower).toMatchObject({ sessionId: session.id, on: false, rounds: [{ n: 1, title: "A 写的标题", labelled: true }], points: [{ text: "数值按策划表来" }] });
+    expect(tower.rounds).toEqual(a.service.tracks.get(session.id).rounds);
+    expect(b.service.tracks.listOn()).toEqual([]);
+
+    // Ticked on B: on on A (whose AI is told with the next message), and listed on B so the session opens as its building there.
+    const heard: HostEvent[] = [];
+    b.service.on("event", (e) => heard.push(e));
+    expect((await b.service.tracks.view(session.id, true)).on).toBe(true);
+    expect(a.service.tracks.listOn()).toEqual([session.id]);
+    expect(b.service.tracks.listOn()).toEqual([session.id]);
+    expect(heard).toContainEqual(expect.objectContaining({ type: "tracks.changed", sessionId: session.id, on: true }));
+    // Unticked on A: B hears with its next look.
+    a.service.tracks.setOn(session.id, false);
+    expect((await b.service.tracks.view(session.id)).on).toBe(false);
+    expect(b.service.tracks.listOn()).toEqual([]);
+
+    // A change of the task (its push) leaves what A said it answers.
+    a.service.tasks.updateTask(task.id, { title: "改了名" });
+    await until(() => b.store.getTask(task.id)!.title, (t) => t === "改了名", "B hears the new title");
+    expect(b.store.getTask(task.id)!.remote!.kinds).toContain(REMOTE_KINDS.tracks);
+
+    // A session of a task not granted is not answered.
+    const other = await taskOnA(a, "没授权的");
+    await expect(a.remote.grants.serve(toB, REMOTE_KINDS.tracks, { sessionId: other.session.id })).resolves.toMatchObject({ kind: "error" });
+
+    // An older A (says no kinds): refused on B before anything is sent, saying what to update to.
+    const { kinds: _kinds, ...older } = b.store.getTask(task.id)!.remote!;
+    b.store.updateTask(task.id, { remote: older });
+    await expect(b.service.tracks.view(session.id)).rejects.toThrow(`A-PC 上的 Studio 要更新到 ${REMOTE_TRACKS_SINCE}`);
+  }, 60_000);
+});
+
+describe("远程立即发送 between two Hosts (2026-11-12)", () => {
+  it("B's 立即发送 on a waiting message gets through the relay (rt.send-now: rt.sendNow never did) and A's turn gives way to it; an older A is refused on B, saying what to update to", async () => {
+    const { a, b, toB } = await paired();
+    const { task, session } = await taskOnA(a);
+    a.remote.grant(task.id, toB);
+    const copy = await until(() => b.store.getTask(task.id), (t) => t?.remote?.state === "active", "B's copy");
+    expect(copy!.remote!.sendNow).toBe(true);
+    await until(() => agentTexts(b, session.id), (t) => t.includes("FAKE: 第一句"), "B has A's items");
+
+    // A long command on A: what B sends now waits for it.
+    await b.service.sessions.sendMessage(session.id, "[[busy: 15000]]");
+    await until(() => items(a, session.id).some((i) => i.type === "tool" && i.status === "running"), Boolean, "A's command running");
+    await b.service.sessions.sendMessage(session.id, "现在就读");
+    const row = await until(() => items(b, session.id).find((i) => i.type === "user" && i.text === "现在就读" && i.delivery === "waiting"), Boolean, "B's copy says it waits");
+    await b.service.sessions.sendNow(session.id, row!.id);
+    // Answered long before the command would end: the turn gave way.
+    await until(() => agentTexts(a, session.id), (t) => t.includes("FAKE: 现在就读"), "A answers it now", 6000);
+    expect(items(a, session.id).flatMap((i) => (i.type === "turn" ? [i.state] : []))).toContain("interrupted");
+    await until(() => agentTexts(b, session.id), (t) => t.includes("FAKE: 现在就读"), "B sees it");
+
+    // An older A (no sendNow in its snapshot): refused here before anything is sent.
+    const { sendNow: _sendNow, ...older } = b.store.getTask(task.id)!.remote!;
+    b.store.updateTask(task.id, { remote: older });
+    await expect(b.service.sessions.sendNow(session.id, row!.id)).rejects.toThrow(`A-PC 上的 Studio 要更新到 ${REMOTE_SEND_NOW_SINCE} 或更新的版本，才能从这台电脑立即发送`);
+  }, 60_000);
+});
+
+describe("whose word a message from B is (R4-27, 2026-12-08)", () => {
+  it("the person's on B is the person's on A; what B's sessions and Studio put into the copy is not", async () => {
+    const { a, b, toB } = await paired();
+    const { task, session } = await taskOnA(a);
+    a.remote.grant(task.id, toB);
+    await until(() => b.store.getTask(task.id), (t) => t?.remote?.state === "active", "B's copy");
+    await until(() => agentTexts(b, session.id), (t) => t.includes("FAKE: 第一句"), "B has A's items");
+    const kindOf = (text: string) => until(() => items(a, session.id).find((i) => i.type === "user" && i.text.startsWith(text)), Boolean, text).then((i) => (i as { by?: { kind: string } }).by?.kind);
+    await b.service.sessions.sendMessage(session.id, "人打的", [], [], { by: { kind: "person" } });
+    expect(await kindOf("人打的")).toBe("person");
+    await b.service.sessions.inbox.put(session.id, "B 的会话说的", { kind: "send", from: "主控", sessionId: "s-b" });
+    expect(await kindOf("B 的会话说的")).toBe("session");
+    await b.service.sessions.sendMessage(session.id, "页面说的", [], [], { by: { kind: "page" } });
+    expect(await kindOf("页面说的")).toBe("page");
+    // An older B says nothing: by how it begins.
+    expect(senderOf(undefined, "合吧")).toEqual({ kind: "person" });
+    expect(senderOf(undefined, "【工作台主控「工作台」传话：要回复它，用 mailbox_send 给会话 s-1】\n可以合")).toEqual({ kind: "studio" });
+    expect(senderOf({ kind: "later" }, "合吧")).toEqual({ kind: "studio" });
+  }, 60_000);
+});
+
+describe("a message from B to a session whose model lost the conversation (R4-16, 2026-12-08)", () => {
+  it("A's memory_gone comes back as such, so B can ask its person; startOver goes along", async () => {
+    const { a, b, toB } = await paired();
+    const { task, session } = await taskOnA(a);
+    a.remote.grant(task.id, toB);
+    await until(() => b.store.getTask(task.id), (t) => t?.remote?.state === "active", "B's copy");
+    await until(() => agentTexts(b, session.id), (t) => t.includes("FAKE: 第一句"), "B has A's items");
+    const sent = vi.spyOn(a.service.sessions, "sendMessage").mockImplementation(async (_id, _text, _images, _refs, options) => {
+      if (!options?.startOver) throw new HostError("memory_gone", "记录没了。\n没有发出去。");
+      return { mode: "start" };
+    });
+    await expect(b.service.sessions.sendMessage(session.id, "接着做")).rejects.toMatchObject({ code: "memory_gone", message: "记录没了。\n没有发出去。没有问的话，到 A-PC 上发，或者先更新你这边的 Studio。" });
+    await expect(b.service.sessions.sendMessage(session.id, "接着做", [], [], { startOver: true })).resolves.toEqual({ mode: "start" });
+    sent.mockRestore();
+  }, 60_000);
+});
+
+describe("远程撤回 between two Hosts (R3-5, 2026-12-03)", () => {
+  it("B's 撤回 of a waiting message is done on A (rt.withdraw-waiting, said in kinds); A's answer comes back; an older A is refused on B, saying what to update to", async () => {
+    const { a, b, toB } = await paired();
+    const { task, session } = await taskOnA(a);
+    a.remote.grant(task.id, toB);
+    const copy = await until(() => b.store.getTask(task.id), (t) => t?.remote?.state === "active", "B's copy");
+    expect(copy!.remote!.kinds).toContain(REMOTE_KINDS.withdrawWaiting);
+    await until(() => agentTexts(b, session.id), (t) => t.includes("FAKE: 第一句"), "B has A's items");
+
+    await b.service.sessions.sendMessage(session.id, "[[busy: 15000]]");
+    await until(() => items(a, session.id).some((i) => i.type === "tool" && i.status === "running"), Boolean, "A's command running");
+    await b.service.sessions.sendMessage(session.id, "打错了");
+    const row = await until(() => items(b, session.id).find((i) => i.type === "user" && i.text === "打错了" && i.delivery === "waiting"), Boolean, "B's copy says it waits");
+    // A's session is Codex here: A refuses (turn/steer handed it over already), and B hears why.
+    await expect(b.service.sessions.withdrawWaiting(session.id, row!.id)).rejects.toThrow("撤不回");
+    // A that takes it back: B's call is A's withdrawWaiting, with A's ids.
+    const taken = vi.spyOn(a.service.sessions, "withdrawWaiting").mockResolvedValue(undefined);
+    await b.service.sessions.withdrawWaiting(session.id, row!.id);
+    expect(taken).toHaveBeenCalledWith(session.id, row!.id);
+    taken.mockRestore();
+    await a.service.sessions.interrupt(session.id);
+
+    // An older A (says no such kind): refused here before anything is sent.
+    const { kinds: _kinds, ...older } = b.store.getTask(task.id)!.remote!;
+    b.store.updateTask(task.id, { remote: older });
+    await expect(b.service.sessions.withdrawWaiting(session.id, row!.id)).rejects.toThrow(`A-PC 上的 Studio 要更新到 ${REMOTE_WITHDRAW_SINCE} 或更新的版本，才能从这台电脑撤回消息`);
+  }, 60_000);
+});
+
 describe("remote files between two Hosts (step 3)", () => {
   it("B fetches a granted task's files from A, keeps them by task, asks again with what it has, and throws them away with the copy", async () => {
     const { a, b, toB } = await paired();
@@ -1024,16 +1254,291 @@ describe("what a remote copy takes of this computer's API (remoteCopy, 2026-11-0
         "forward POST /api/sessions/:id/interrupt",
         "forward POST /api/sessions/:id/items/:itemId/send-now",
         "forward POST /api/sessions/:id/items/:itemId/resend",
+        "forward POST /api/sessions/:id/items/:itemId/withdraw",
         "forward POST /api/sessions/:id/questions/:itemId/answer",
         "forward POST /api/tasks/:id/sessions",
         "forward POST /api/tasks/:id/archive",
+        "forward PUT /api/tasks/:id/session-order",
         "forward PATCH /api/tasks/:id",
         "forward PATCH /api/sessions/:id",
         "forward POST /api/sessions/:id/archive",
         "forward POST /api/sessions/:id/unarchive",
+        "forward POST /api/sessions/:id/fork",
+        "forward PUT /api/sessions/:id/tracks",
+        "forward PUT /api/sessions/:id/mcp",
         "local POST /api/sessions/:id/annotations",
         "local POST /api/sessions/:id/annotations/send",
+        "local PUT /api/sessions/:id/review-progress",
       ].sort(),
     );
   });
+});
+
+describe("拖拽排序 between two Hosts (2026-11-17)", () => {
+  const order = (h: Pair["a"], taskId: string) =>
+    h.store
+      .listSessions({ taskId })
+      .filter((s) => !s.parentId && !s.archivedAt)
+      .sort((x, y) => (x.rank ?? Infinity) - (y.rank ?? Infinity) || x.createdAt.localeCompare(y.createdAt))
+      .map((s) => s.title);
+
+  it("B's order is A's (set there, its ranks come back); A's own order shows on B; an older A is refused on B, saying what to update to", async () => {
+    const { a, b, toB } = await paired();
+    const { task } = await taskOnA(a);
+    for (const title of ["二", "三"]) await a.service.tasks.addSession(task.id, { profileId: "p", title });
+    a.store.updateSession(a.store.listSessions({ taskId: task.id })[0]!.id, { title: "一" });
+    a.remote.grant(task.id, toB);
+    const copy = await until(() => b.store.getTask(task.id), (t) => t?.remote?.state === "active" && b.store.listSessions({ taskId: task.id }).length === 3, "B's copy");
+    expect(copy!.remote).toMatchObject({ order: true });
+    expect(() => guard(b, "PUT", "/api/tasks/:id/session-order", { id: task.id })).not.toThrow();
+    const byTitle = (h: Pair["a"], title: string) => h.store.listSessions({ taskId: task.id }).find((s) => s.title === title)!.id;
+
+    // Dragged on B: set on A, and the copy has A's ranks when the call returns.
+    const changed = await b.service.tasks.orderSessions(task.id, { order: [byTitle(b, "三"), byTitle(b, "一"), byTitle(b, "二")] });
+    expect(changed).toHaveLength(3);
+    expect(order(a, task.id)).toEqual(["三", "一", "二"]);
+    expect(order(b, task.id)).toEqual(["三", "一", "二"]);
+
+    // Changed on A: B follows.
+    await a.service.tasks.orderSessions(task.id, { order: [byTitle(a, "二")] });
+    await until(() => order(b, task.id), (o) => o.join() === "二,三,一", "A's order on B");
+    // A session started later goes to the end on both.
+    await b.service.tasks.addSession(task.id, { profileId: remoteProfileId(a.state().device!.id, "p"), title: "四" });
+    await until(() => order(b, task.id), (o) => o.join() === "二,三,一,四", "the new one last on B");
+    expect(order(a, task.id)).toEqual(["二", "三", "一", "四"]);
+
+    // Across levels is refused on A, said on B.
+    const sub = a.store.createSession({ taskId: task.id, topicId: null, parentId: byTitle(a, "一"), kind: "fork", runtime: "codex", profileId: "p", workspaceId: task.workspaceId, title: "分支", status: "idle", writer: "workbench", runtimeRef: null });
+    a.service.publish({ type: "session.upserted", session: sub });
+    await until(() => b.store.getSession(sub.id), Boolean, "the fork on B");
+    await expect(b.service.tasks.orderSessions(task.id, [sub.id, byTitle(b, "二")])).rejects.toThrow("只能在同一层里调整顺序");
+
+    // An older A (no order mark): refused on B before anything goes.
+    const { order: _o, ...older } = b.store.getTask(task.id)!.remote!;
+    b.store.updateTask(task.id, { remote: older });
+    await expect(b.service.tasks.orderSessions(task.id, [byTitle(b, "一")])).rejects.toThrow(`A-PC 上的 Studio 要更新到 ${REMOTE_ORDER_SINCE}`);
+    expect(order(a, task.id)).toEqual(["二", "三", "一", "四"]);
+  }, 60_000);
+});
+
+describe("补取 between two Hosts (2026-11-17): a device that came later fetches what the conversation sent earlier", () => {
+  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const userOn = (h: Pair["a"], sessionId: string, has: string) =>
+    until(() => items(h, sessionId).filter((i): i is Extract<SessionItem, { type: "user" }> => i.type === "user").find((i) => i.text.includes(has)), Boolean, `the message «${has}»`);
+
+  it("a picture whose fetch failed is asked again; the files sent along come; gone on A it says so; what the task does not name is refused; an older A is told to update", async () => {
+    const { a, b, toB } = await paired();
+    const { task, session } = await taskOnA(a);
+    // Before B is there: two pictures and a file sent along (kept in A's attachments folder, named by its 引用文件).
+    const pic = a.service.attachments.save(Buffer.concat([PNG, Buffer.alloc(400, 1)]), { name: "早先的图.png", mime: "image/png" });
+    const gone = a.service.attachments.save(Buffer.concat([PNG, Buffer.alloc(300, 2)]), { name: "后来删掉的图.png", mime: "image/png" });
+    const file = a.service.attachments.saveFile(Buffer.from("早先发的说明"), "说明.txt");
+    await a.service.sessions.sendMessage(session.id, withFileRefs("看图和文件", [file.path]), [pic.id, gone.id]);
+    await userOn(a, session.id, "看图和文件");
+    await until(() => a.store.getSession(session.id)!.status, (s) => s === "idle" || s === "completed", "A idle");
+    // An attachment of A's no conversation of the task names, and a file outside the task's folder.
+    const other = a.service.attachments.saveFile(Buffer.from("别的任务的"), "别的.txt");
+    const outside = join(tempDir("outside"), "secret.txt");
+    writeFileSync(outside, "不该给");
+
+    // B comes later, and A does not answer its first picture fetches (no answer in time).
+    const files = b.remote.copies.files;
+    const fetch = files.fetch.bind(files);
+    let away = true;
+    files.fetch = (...args: Parameters<typeof fetch>) => (away && /\.png$/.test(args[1]) ? Promise.reject(new HostError("runtime_error", "结果未确认")) : fetch(...args));
+    a.remote.grant(task.id, toB);
+    const copy = await until(() => b.store.getTask(task.id), (t) => t?.remote?.state === "active", "B's copy");
+    expect(copy!.remote).toMatchObject({ attachedFiles: true });
+    const msg = await userOn(b, session.id, "看图和文件");
+    // Not here: the item still names A's pictures (they show broken) — nothing asks again by itself.
+    await new Promise((r) => setTimeout(r, 300));
+    const before = b.store.getItem(msg!.id) as Extract<SessionItem, { type: "user" }>;
+    expect(before.images!.map((im) => im.id)).toEqual([pic.id, gone.id]);
+    expect(() => b.service.attachments.get(pic.id)).toThrow();
+
+    // The person looks at it: asked of A now. One comes; the other is gone on A too, and B says so.
+    away = false;
+    rmSync(gone.path);
+    await expect(b.remote.copies.images.request(task.id, msg!.id)).rejects.toThrow("A-PC 上也没有这个文件了");
+    const after = b.store.getItem(msg!.id) as Extract<SessionItem, { type: "user" }>;
+    expect(after.images![0]!.id).not.toBe(pic.id);
+    expect(readFileSync(b.service.attachments.get(after.images![0]!.id!).path).equals(readFileSync(pic.path))).toBe(true);
+    // The one gone shows its name (not asked again by itself); its path still opens A's answer.
+    expect(after.images![1]).toEqual({ id: null, path: gone.path });
+    // Only a copy's own messages.
+    await expect(b.remote.copies.images.request(task.id, "i_nope")).rejects.toThrow("不在这个远程任务里");
+
+    // The file sent along (before: refused as 「不在任务的文件夹里」 on every device), by the path the message names.
+    const got = await b.remote.fetchFile(task.id, file.path);
+    expect(got).toMatchObject({ rel: `附件/${basename(file.path)}`, kind: "text", cached: false });
+    expect(readFileSync(got.path, "utf8")).toBe("早先发的说明");
+    // Gone on A since: the copy taken before, saying so.
+    rmSync(file.path);
+    expect(await b.remote.fetchFile(task.id, file.path)).toMatchObject({ cached: true, stale: "A-PC 上已经没有这个文件了，显示的是上次取来的版本" });
+    // Never taken and gone: A says it does not have it either.
+    await expect(b.remote.fetchFile(task.id, join(a.service.attachments.dir(), "nothing.txt"))).rejects.toThrow("A-PC 上也没有这个文件了");
+
+    // What the task does not name stays refused: another attachment of A's, a file outside the task's folder.
+    await expect(b.remote.fetchFile(task.id, other.path)).rejects.toThrow("不在任务的文件夹里");
+    await expect(b.remote.fetchFile(task.id, outside)).rejects.toThrow("不在任务的文件夹里");
+    await expect(b.remote.copies.ask(toA(a), REMOTE_KINDS.file, { taskId: task.id, path: outside, offset: 0 })).rejects.toThrow("不在任务的文件夹里");
+
+    // An older A (no attachedFiles): its refusal says what to update to, in case it was a file sent along.
+    const { attachedFiles: _f, ...older } = b.store.getTask(task.id)!.remote!;
+    b.store.updateTask(task.id, { remote: older });
+    await expect(b.remote.fetchFile(task.id, other.path)).rejects.toThrow(`A-PC 上的 Studio 要更新到 ${REMOTE_FILES_SINCE}`);
+  }, 60_000);
+});
+
+describe("远程选 MCP between two Hosts (2026-11-17)", () => {
+  // A Claude model on A (the runtime here runs Codex's; a session on it is started on "p" with what it was given).
+  const A_PROFILES: ModelProfile[] = [...PROFILES, { id: "c", label: "C", runtime: "claude", provider: null, model: null }];
+
+  /** A with two MCP servers of Studio's, one with a key in its env and one with a header: neither may reach B. */
+  async function withMcp() {
+    const pair = await paired(A_PROFILES);
+    const { a } = pair;
+    a.service.mcp.create({ name: "figma", spec: { type: "stdio", command: "npx", args: ["figma-mcp-secret-arg"], env: { FIGMA_KEY: "sk-secret-123" } }, note: "设计稿" });
+    a.service.mcp.create({ name: "webtool", spec: { type: "http", url: "https://mcp.example.com/x", headers: { Authorization: "Bearer tok-456" } }, on: false });
+    // Sessions on "c" start on the runtime's "p", with the options A gave them.
+    const runtime = a.service.runtime as CodexRuntime;
+    const start = runtime.startSession.bind(runtime);
+    runtime.startSession = (input) => start({ ...input, profileId: input.profileId === "c" ? "p" : input.profileId });
+    return pair;
+  }
+
+  const leaks = (v: unknown) => JSON.stringify(v).match(/sk-secret|tok-456|npx|figma-mcp|mcp\.example|FIGMA_KEY|Authorization|"command"|"url"|"env"|"headers"|"args"|"summary"/g);
+
+  it("B lists A's MCP for a new session (names, sources, notes, on or not — nothing to run them with), its choice takes effect there, and names not on A's list are refused", async () => {
+    const { a, b, toB, aDevice } = await withMcp();
+    const { task } = await taskOnA(a);
+    // A Claude session of the task (its MCP can be chosen per session), as A has it.
+    const claudeOnA = a.store.createSession({ taskId: task.id, topicId: null, parentId: null, kind: "main", profileId: "c", runtime: "claude", workspaceId: task.workspaceId, title: "Claude 会话", status: "idle", writer: "studio", runtimeRef: null, options: {} } as never);
+    a.remote.setAllowed({ profiles: ["c", "p"], defaultProfile: "c", permission: null });
+    a.remote.grant(task.id, toB);
+    const copy = await until(() => b.store.getTask(task.id), (t) => t?.remote?.state === "active" && t.remote.allowed.length === 2, "B's copy");
+    expect(copy!.remote).toMatchObject({ mcp: true });
+
+    const list = await b.remote.copies.taskMcp(copy!, remoteProfileId(aDevice, "c"));
+    expect(list).toEqual({ perSession: true, entries: [{ name: "figma", source: "studio", note: "设计稿", on: true, inherited: true }, { name: "webtool", source: "studio", on: false, inherited: false }] });
+    expect(leaks(list)).toBeNull();
+    // Codex there: its MCP is fixed when it starts, nothing to pick.
+    expect((await b.remote.copies.taskMcp(copy!, remoteProfileId(aDevice, "p"))).perSession).toBe(false);
+    // The frames on the way carry nothing to run them with either.
+    const raw = await b.remote.copies.ask(toA(a), REMOTE_KINDS.mcp, { taskId: task.id, profileId: "c" });
+    expect(leaks(raw)).toBeNull();
+
+    // A new session from B with webtool on, figma off: A starts it so.
+    const started = await b.service.tasks.addSession(task.id, { profileId: remoteProfileId(aDevice, "c"), text: "带 MCP 的会话", options: { mcp: { webtool: true, figma: false } } });
+    expect(a.store.getSession(started.id)!.options.mcp).toEqual({ webtool: true, figma: false });
+    // A name A does not have is refused there, before anything starts; so is a choice for Codex.
+    const sessions = a.store.listSessions({ taskId: task.id }).length;
+    await expect(b.service.tasks.addSession(task.id, { profileId: remoteProfileId(aDevice, "c"), options: { mcp: { "not-there": true } } })).rejects.toThrow("没有这个 MCP：not-there");
+    await expect(b.service.tasks.addSession(task.id, { profileId: remoteProfileId(aDevice, "p"), options: { mcp: { figma: true } } })).rejects.toThrow("Codex 的 MCP");
+    expect(a.store.listSessions({ taskId: task.id })).toHaveLength(sessions);
+
+    // A session's own MCP (the composer's): read on A, changed on A; only A's names.
+    await until(() => b.store.getSession(claudeOnA.id), Boolean, "B's copy of the Claude session");
+    const state = await b.remote.copies.sessionMcp(claudeOnA.id);
+    expect(state).toMatchObject({ runtime: "remote", perSession: true });
+    expect(state.entries.map((e) => [e.name, e.on, e.summary])).toEqual([["figma", true, ""], ["webtool", false, ""]]);
+    expect(leaks(await b.remote.copies.ask(toA(a), REMOTE_KINDS.mcp, { sessionId: claudeOnA.id }))).toBeNull();
+    expect(() => guard(b, "PUT", "/api/sessions/:id/mcp", { id: claudeOnA.id })).not.toThrow();
+    const changed = await b.remote.copies.setSessionMcp(claudeOnA.id, { choices: { figma: false } });
+    expect(changed.entries.find((e) => e.name === "figma")).toMatchObject({ on: false, choice: false });
+    expect(a.store.getSession(claudeOnA.id)!.options.mcp).toEqual({ figma: false });
+    await expect(b.remote.copies.setSessionMcp(claudeOnA.id, { choices: { "not-there": true } })).rejects.toThrow("A-PC 上没有这个 MCP：not-there");
+    // Codex's session there: to read only.
+    await expect(b.remote.copies.setSessionMcp(started.id, { choices: { figma: true } })).rejects.toThrow("Codex 的 MCP");
+
+    // 远程创建: the catalog says A lists them; the list for a project there; the choice goes with the task.
+    const proj = a.service.projects.addWorkspace({ path: tempDir("mcp-proj") });
+    a.remote.setAllowedProjects({ workspaceIds: [proj.id], common: false });
+    const catalog = await b.remote.catalog(toA(a));
+    expect(catalog.mcp).toBe(true);
+    const forCreate = await b.remote.catalogMcp(toA(a), proj.id, "c");
+    expect(forCreate.entries.map((e) => [e.name, e.on])).toEqual([["figma", true], ["webtool", false]]);
+    expect(leaks(forCreate)).toBeNull();
+    await expect(b.remote.catalogMcp(toA(a), null, "c")).rejects.toThrow("不允许远程任务不选项目");
+    // Another account's device: it waits for a yes on A, the choice kept with it; allowed, the session has it.
+    const made = await b.remote.create(toA(a), { title: "带 MCP 建的", text: "开始", topicId: null, workspaceId: proj.id, profileId: "c", mcp: { webtool: true } });
+    expect(made.waiting!.preset).toMatchObject({ workspaceId: proj.id, profileId: "c", mcp: { webtool: true } });
+    await until(a.state, (s) => s.taskRequests.some((r) => r.id === made.waiting!.id), "held on A");
+    await a.remote.acceptRequest(made.waiting!.id, { workspaceId: proj.id, profileId: "c" });
+    const createdTask = a.store.listTasks().find((t) => t.title === "带 MCP 建的")!;
+    expect(a.store.listSessions({ taskId: createdTask.id })[0]!.options.mcp).toEqual({ webtool: true });
+    // Starting at once (安全 says so): the session has it straight away.
+    a.remote.setSecurity({ sameAccount: "run", otherAccount: "run" });
+    const direct = await b.remote.create(toA(a), { title: "直接建的", text: "开始", topicId: null, workspaceId: proj.id, profileId: "c", mcp: { figma: false } });
+    expect(a.store.getSession(direct.sessionId!)!.options.mcp).toEqual({ figma: false });
+    await expect(b.remote.create(toA(a), { title: "名字不对", text: "开始", topicId: null, workspaceId: proj.id, profileId: "c", mcp: { nope: true } })).rejects.toThrow("没有这个 MCP：nope");
+    expect(a.store.listTasks().some((t) => t.title === "名字不对")).toBe(false);
+  }, 60_000);
+
+  it("新会话 dialog (2026-11-17): B names the session on A; A's 远程设置 can stop devices picking its MCP — the lists say why, every choice sent is refused there, sessions still start", async () => {
+    const { a, b, toB, aDevice } = await withMcp();
+    const { task } = await taskOnA(a);
+    const claudeOnA = a.store.createSession({ taskId: task.id, topicId: null, parentId: null, kind: "main", profileId: "c", runtime: "claude", workspaceId: task.workspaceId, title: "Claude 会话", status: "idle", writer: "studio", runtimeRef: null, options: {} } as never);
+    a.remote.setAllowed({ profiles: ["c"], defaultProfile: "c", permission: null });
+    a.remote.grant(task.id, toB);
+    const copy = await until(() => b.store.getTask(task.id), (t) => t?.remote?.state === "active" && t.remote.allowed.length === 1, "B's copy");
+    expect(copy!.remote).toMatchObject({ sessionTitle: true });
+    const c = remoteProfileId(aDevice, "c");
+
+    // The name picked on B is the session's on A.
+    const named = await b.service.tasks.addSession(task.id, { profileId: c, title: "  从笔记本开的  " });
+    expect(a.store.getSession(named.id)!.title).toBe("从笔记本开的");
+
+    // 允许控制端选 MCP off: kept in A's settings; lists say so; every choice refused on A.
+    a.remote.setAllowed({ profiles: ["c"], defaultProfile: "c", permission: null, mcp: false });
+    expect(a.remote.state().allowed.mcp).toBe(false);
+    const locked = "A-PC 的远程设置没有允许控制端选 MCP";
+    expect((await b.remote.copies.taskMcp(copy!, c)).locked).toContain(locked);
+    await until(() => b.store.getSession(claudeOnA.id), Boolean, "B's copy of the Claude session");
+    expect((await b.remote.copies.sessionMcp(claudeOnA.id)).locked).toContain(locked);
+    const count = a.store.listSessions({ taskId: task.id }).length;
+    await expect(b.service.tasks.addSession(task.id, { profileId: c, options: { mcp: { webtool: true } } })).rejects.toThrow(locked);
+    await expect(b.remote.copies.setSessionMcp(claudeOnA.id, { choices: { figma: false } })).rejects.toThrow(locked);
+    await expect(b.remote.copies.ask(toA(a), REMOTE_KINDS.fork, { sessionId: claudeOnA.id, mcp: { figma: false } })).rejects.toThrow(locked);
+    expect(a.store.listSessions({ taskId: task.id })).toHaveLength(count);
+    expect(a.store.getSession(claudeOnA.id)!.options.mcp).toBeUndefined();
+    // Without a choice it still starts, with A's defaults.
+    const plain = await b.service.tasks.addSession(task.id, { profileId: c, text: "照默认的" });
+    expect(a.store.getSession(plain.id)!.options.mcp).toBeUndefined();
+
+    // 远程创建 too: the list says why, a choice is refused; one held from before is let in without it.
+    const proj = a.service.projects.addWorkspace({ path: tempDir("mcp-lock-proj") });
+    a.remote.setAllowedProjects({ workspaceIds: [proj.id], common: false });
+    expect((await b.remote.catalogMcp(toA(a), proj.id, "c")).locked).toContain(locked);
+    await expect(b.remote.create(toA(a), { title: "不让选", text: "开始", topicId: null, workspaceId: proj.id, profileId: "c", mcp: { webtool: true } })).rejects.toThrow(locked);
+    a.remote.setAllowed({ profiles: ["c"], defaultProfile: "c", permission: null });
+    const held = await b.remote.create(toA(a), { title: "先等着的", text: "开始", topicId: null, workspaceId: proj.id, profileId: "c", mcp: { webtool: true } });
+    await until(a.state, (s) => s.taskRequests.some((r) => r.id === held.waiting!.id), "held on A");
+    a.remote.setAllowed({ profiles: ["c"], defaultProfile: "c", permission: null, mcp: false });
+    await a.remote.acceptRequest(held.waiting!.id, { workspaceId: proj.id, profileId: "c" });
+    const heldTask = a.store.listTasks().find((t) => t.title === "先等着的")!;
+    expect(a.store.listSessions({ taskId: heldTask.id })[0]!.options.mcp).toBeUndefined();
+
+    // An older A (no sessionTitle mark): a name is refused on B, saying what to update to.
+    const { sessionTitle: _t, ...older } = b.store.getTask(task.id)!.remote!;
+    b.store.updateTask(task.id, { remote: older });
+    await expect(b.service.tasks.addSession(task.id, { profileId: c, title: "起个名" })).rejects.toThrow(`A-PC 上的 Studio 要更新到 ${REMOTE_SESSION_TITLE_SINCE}`);
+  }, 60_000);
+
+  it("an older A (no mcp in its snapshot): picking its MCP is refused on B before anything goes, saying what to update to; a session without a choice still starts", async () => {
+    const { a, b, toB, aDevice } = await withMcp();
+    const { task } = await taskOnA(a);
+    a.remote.setAllowed({ profiles: ["c"], defaultProfile: "c", permission: null });
+    a.remote.grant(task.id, toB);
+    await until(() => b.store.getTask(task.id), (t) => t?.remote?.state === "active" && t.remote.allowed.length === 1, "B's copy");
+    const { mcp: _mcp, ...older } = b.store.getTask(task.id)!.remote!;
+    b.store.updateTask(task.id, { remote: older });
+    const copy = b.store.getTask(task.id)!;
+    const old = `A-PC 上的 Studio 要更新到 ${REMOTE_MCP_SINCE}`;
+    await expect(b.remote.copies.taskMcp(copy, remoteProfileId(aDevice, "c"))).rejects.toThrow(old);
+    await expect(b.service.tasks.addSession(task.id, { profileId: remoteProfileId(aDevice, "c"), options: { mcp: { webtool: true } } })).rejects.toThrow(old);
+    await expect(b.remote.copies.sessionMcp(a.store.listSessions({ taskId: task.id })[0]!.id)).rejects.toThrow(old);
+    const plain = await b.service.tasks.addSession(task.id, { profileId: remoteProfileId(aDevice, "c"), text: "不选 MCP" });
+    expect(a.store.getSession(plain.id)!.options.mcp).toBeUndefined();
+  }, 60_000);
 });

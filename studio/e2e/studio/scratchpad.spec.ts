@@ -39,7 +39,7 @@ test("the title bar's 便签 starts the 便签 program, which takes Studio's pag
   // Not started by Studio in tests until asked; 设置 → 便签 says so.
   await page.getByRole("button", { name: "设置" }).click();
   const dialog = page.getByRole("dialog", { name: "设置" });
-  await dialog.getByRole("tab", { name: "便签" }).click();
+  await dialog.getByRole("tab", { name: "记录" }).click();
   const section = dialog.getByTestId("notes-link");
   await expect(section.getByTestId("notes-link-state")).toHaveText("没有在运行");
   await expect(section.getByTestId("notes-start")).toBeVisible();
@@ -63,11 +63,11 @@ test("the title bar's 便签 starts the 便签 program, which takes Studio's pag
 
   // 设置 → 便签 now: running, with its shortcut, and the buttons to it.
   await page.getByRole("button", { name: "设置" }).click();
-  await dialog.getByRole("tab", { name: "便签" }).click();
+  await dialog.getByRole("tab", { name: "记录" }).click();
   await expect(section.getByTestId("notes-link-state")).toHaveText("运行中");
   await expect(section).toContainText("快捷键 Ctrl + Shift + F12");
-  await expect(section.getByRole("button", { name: "显示便签" })).toBeVisible();
-  await expect(section.getByRole("button", { name: "打开便签设置" })).toBeVisible();
+  await expect(section.getByRole("button", { name: "显示记录" })).toBeVisible();
+  await expect(section.getByRole("button", { name: "打开记录设置" })).toBeVisible();
   await screenshot(app, "stage-14", "S14-B-scratchpad-settings", page);
 
   // Tests stop the program with Studio (for the person it keeps running).

@@ -4,6 +4,7 @@ import { openReview } from "../gitreview/open.js";
 import { openViewer } from "../viewer/open.js";
 import type { FileDiff, SessionStatus } from "@amo-studio/protocol";
 import { Markdown } from "../lib/markdown.js";
+import { RuleNote } from "./ApprovalRules.js";
 import {
   ACTIVITY_ICON,
   IconAgent,
@@ -218,25 +219,29 @@ function reopenTarget(item: ToolItem): { pack: string } | { review: NonNullable<
  * The Review a review_open call opened, again. A remote task's (远程 Reviewer, 2026-11-02): its project there, read
  * through this Host — a file (mode=file) in the remote viewer.
  */
-function reopenReview(review: NonNullable<ReturnType<typeof reviewTargetOf>>, remoteTask: string | undefined): void {
+function reopenReview(review: NonNullable<ReturnType<typeof reviewTargetOf>>, remoteTask: string | undefined, sessionId: string | null): void {
+  // The window of the conversation it is clicked in (R4-20): a branch has its parent's rows, and windows of its own.
+  const own = sessionId ? { sessionId } : {};
   if (remoteTask && review.mode === "file" && review.file)
-    return openViewer({ path: remoteProjectPath(review.file), remote: remoteTask, ...(review.line ? { line: review.line, ...(review.endLine ? { endLine: review.endLine } : {}) } : {}) });
-  openReview({ ...review, nonce: `again-${Date.now()}`, ...(remoteTask ? { remote: remoteTask } : {}) });
+    return openViewer({ path: remoteProjectPath(review.file), remote: remoteTask, ...own, ...(review.line ? { line: review.line, ...(review.endLine ? { endLine: review.endLine } : {}) } : {}) });
+  openReview({ ...review, ...own, nonce: `again-${Date.now()}`, ...(remoteTask ? { remote: remoteTask } : {}) });
 }
 
 /** Opens again what the agent opened for the person; shown on the call's row, and beside its folded group. */
 function ReopenButton({ item }: { item: ToolItem }) {
   const target = reopenTarget(item);
   // 远程 Reviewer (2026-11-02): in a remote task's conversation, what the agent opened is on that computer — read from there.
-  const remoteTask = useFileLinks()?.remoteTask;
+  const links = useFileLinks();
+  const remoteTask = links?.remoteTask;
+  const sessionId = links?.sessionId ?? null;
   if (!target) return null;
   return "pack" in target ? (
-    <button type="button" className="pr-link pr-pack" onClick={() => openViewer({ path: "", pack: target.pack, ...(remoteTask ? { remote: remoteTask } : {}) })} title="再打开这个查看包" data-testid="tool-open-pack">
+    <button type="button" className="pr-link pr-pack" onClick={() => openViewer({ path: "", pack: target.pack, ...(sessionId ? { sessionId } : {}), ...(remoteTask ? { remote: remoteTask } : {}) })} title="再打开这个查看包" data-testid="tool-open-pack">
       <IconOpenWindow />
       打开查看包
     </button>
   ) : (
-    <button type="button" className="pr-link pr-pack" onClick={() => reopenReview(target.review, remoteTask)} title="再打开 agent 打开过的这个 Review" data-testid="tool-open-review">
+    <button type="button" className="pr-link pr-pack" onClick={() => reopenReview(target.review, remoteTask, sessionId)} title="再打开 agent 打开过的这个 Review" data-testid="tool-open-review">
       <IconOpenWindow />
       打开 Review
     </button>
@@ -380,16 +385,17 @@ const APPROVAL_WHAT: Record<ApprovalItem["kind"], string> = { command: "执行�
 /** An answered approval: one quiet line in the work. */
 function ApprovalRow({ item }: { item: ApprovalItem }) {
   const state = item.state === "pending" ? "accepted" : item.state;
+  // 审批规则 (R5-3): let through by the person's rules, not by a click; open to see which, and to switch it off.
+  const ruled = state === "accepted" && !!item.rules?.length;
+  const [open, setOpen] = useState(false);
   return (
-    <div className="pr pr-approval" data-testid="approval" data-state={item.state}>
-      <RowButton icon={state === "declined" ? <IconX /> : <IconCheck />} open={false} expandable={false} onToggle={() => undefined} className={state}>
-        <span className="pr-title">
-          {APPROVAL_DONE[state]}
-          {APPROVAL_WHAT[item.kind]}
-        </span>
+    <div className="pr pr-approval" data-testid="approval" data-state={item.state} data-ruled={ruled || undefined}>
+      <RowButton icon={state === "declined" ? <IconX /> : <IconCheck />} open={open} expandable={ruled} onToggle={() => setOpen((v) => !v)} className={state}>
+        <span className="pr-title">{ruled ? "按你的规则放行" : APPROVAL_DONE[state]}{ruled ? "" : APPROVAL_WHAT[item.kind]}</span>
         <span className="pr-dot" />
         <span className="pr-summary code">{item.summary}</span>
       </RowButton>
+      {ruled && open && <RuleNote rules={item.rules!} />}
     </div>
   );
 }

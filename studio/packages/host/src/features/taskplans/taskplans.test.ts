@@ -100,7 +100,8 @@ describe("task plans (拆任务提案)", () => {
       [ui!.id, "beta"],
     ]);
     expect(canvas.edges.map((e) => [e.from, e.to])).toEqual([[data!.id, ui!.id]]);
-    const mail = service.collab.readMailFromSession(leadSession.id);
+    // 2026-11-25: a message into the 主控's conversation (there is no mailbox_read); the stored message says what.
+    const mail = store.listMail({ sessionId: leadSession.id });
     expect(mail.at(-1)!.text).toContain("建了 2 个任务（1 个没有采用）");
     expect(mail.at(-1)!.text).toContain(data!.id);
     await expect(service.taskPlans.accept(plan.id, { run: false })).rejects.toThrow(/decided already/);
@@ -131,13 +132,15 @@ describe("task plans (拆任务提案)", () => {
     expect(started("慢慢查")).toMatchObject({ profileId: "p-plain", options: { model: "fake-slow" } });
     expect(started("认真改")).toMatchObject({ profileId: "p-plain", options: { effort: "low" } });
     expect(started("换个账号").profileId).toBe("p-gpt");
+    // Written by the AI that proposed it (R4-27).
+    await expect.poll(() => store.listItems(started("慢慢查").id).some((i) => i.type === "user" && i.by?.kind === "studio")).toBe(true);
     expect(started("换个账号").options.effort).toBeUndefined();
   });
 
   it("dismisses it with a note the 主控 reads", async () => {
     const plan = await service.taskPlans.propose(leadSession.id, proposal);
     expect(service.taskPlans.dismiss(plan.id, { note: "先只做装甲车" })).toMatchObject({ state: "dismissed", note: "先只做装甲车" });
-    expect(service.collab.readMailFromSession(leadSession.id).at(-1)!.text).toBe("人没有采用你的拆任务提案「把装甲车迁到两个项目」：先只做装甲车");
+    expect(store.listMail({ sessionId: leadSession.id }).at(-1)!.text).toBe("人没有采用你的拆任务提案「把装甲车迁到两个项目」：先只做装甲车");
     expect(store.listTasks().length).toBe(2);
   });
 });

@@ -1,15 +1,17 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import type { ApprovalRules } from "../../core/approval-rules.js";
 import { join } from "node:path";
-import { inTurn, type AccountUsage, type ApprovalDecision, type Attachment, type DshCheck, type FolderAccessStatus, type Id, type ModelOption, type ModelProfile, type ProfileChoices, type QuestionReply, type Session, type SessionOptions, type UserDelivery, type Workspace, type McpApply, type McpServerSpec } from "@amo-studio/protocol";
+import { inTurn, titleFromText, type AccountUsage, type ApprovalDecision, type Attachment, type DshCheck, type FolderAccessStatus, type Id, type ModelOption, type ModelProfile, type ProfileChoices, type QuestionReply, type Session, type SessionOptions, type UserDelivery, type Workspace, type McpApply, type McpServerSpec, type MessageSender } from "@amo-studio/protocol";
 import type { Store } from "../../store/store.js";
 import { newId } from "../../store/store.js";
 import { MCP_SESSION_HEADER, type McpIdentities } from "../../mcp/identity.js";
 import { DSH_DEFAULT_PERMISSION, DSH_PERMISSIONS, dshPermissionMode } from "../choices.js";
 import type { CredentialReader } from "../credentials.js";
-import { RuntimeBase, STOP_GRACE_MS, type SendMode, type SendOptions, type SessionRuntimeApi } from "../runtime.js";
+import type { CliRecord } from "../../core/purging.js";
+import { RuntimeBase, STOP_GRACE_MS, type AttachSessionInput, type SendMode, type SendOptions, type SessionRuntimeApi } from "../runtime.js";
 import { withDelivery } from "../items.js";
-import { AcpConnection, AcpError } from "./acp.js";
-import { allTurnStats, dshLogText, dshTurnStats, type DshTurnStats } from "./session-log.js";
+import { AcpConnection, AcpError } from "../acp.js";
+import { allTurnStats, dshLogText, dshTurnStats, forgetDshSession, type DshTurnStats } from "./session-log.js";
 import {
   ACP_VERSION,
   DSH_ACP_ARGS,
@@ -27,6 +29,8 @@ import {
   DSH_ACCOUNT_OPTIONS_KEY,
   DSH_ACCOUNT_PROVIDER,
   DSH_KEY_PLUGIN,
+  DSH_IMAGE_MODELS,
+  DSH_IMAGE_MODEL_LABEL,
   accountPatchYaml,
   retryPatchYaml,
   retryPolicyYaml,
@@ -44,7 +48,7 @@ import { blockText, DshTranscript, toolOutput, type AcpUpdate } from "./transcri
 import { DshSubagents } from "./subagents.js";
 import { grantFailurePath, windowsFolderAccess, type FolderAccess, type FolderAccessState } from "./folder-access.js";
 import { shellHelpEnv, withoutHostEnv } from "../agent-env.js";
-import { acpServer, mcpFits, mcpSkippedNotice, type McpSource, type McpTransports } from "../mcp-launch.js";
+import { acpServer, mcpFits, mcpSkippedNotice, type McpSkipped, type McpSource, type McpTransports } from "../mcp-launch.js";
 
 // DeepSeek sessions on a DeepSeek Harness source clone (stage 17, plans/done/stage-17-dsh.md). Each session runs its own
 // `node <clone>/apps/cli/lib/bin.js --profile acp` in its workspace: DSH's sandbox follows the process's working
@@ -62,12 +66,16 @@ export interface DshProviderDef {
    * model's catalog id as is and a relay may know DeepSeek's models by other names (`deepseek/deepseek-v4-pro`).
    */
   models?: string[];
+  /** Which of `models` take pictures (2026-11-11, the channel's 能看图); absent: DSH_IMAGE_MODELS among them. */
+  imageModels?: string[];
 }
 
 export interface DshRuntimeOptions {
   store: Store;
   profiles: readonly ModelProfile[];
   credentials: CredentialReader;
+  /** 审批规则 (R5-3): asked before a command goes to the person (core/approval-rules.ts). */
+  approvalRules?: ApprovalRules;
   /** Third-party DeepSeek channels by provider id (2026-10-19): the address their sessions' DSH talks to. */
   providers?: Record<string, DshProviderDef>;
   /** Studio's DSH folder: `home/` (DSH_HOME), `logs/`, `probe/`. */
@@ -76,7 +84,11 @@ export interface DshRuntimeOptions {
   mcp?: () => { url: string; token: string } | null;
   /** MCP 设置 (2026-11-04): the session's other MCP servers (Studio's and the person's that are on). */
   mcpServers?: McpSource;
+  /** A new session's first message as it goes out (with its role card when that is too long for the instructions, R3-30); `told` once it did. */
+  firstMessage?: (sessionId: Id, text: string) => { text: string; told: () => void };
   identities?: McpIdentities;
+  /** AMO MCP 瘦身 (plans/mcp-size.md): the session's AMO tools are out of date in its process (asked while it is idle; true counts as tried). */
+  amoToolsStale?: (sessionId: Id) => boolean;
   /** 停止 not answered by DSH this long: Studio closes the session's process (default STOP_GRACE_MS). */
   stopGraceMs?: number;
   /** Tests: the agent command instead of node + the clone's CLI (a fake ACP agent). */
@@ -158,6 +170,8 @@ interface Live {
   killedOnStop?: boolean;
   /** DSH said at initialize that this process takes images (for `model`, its ACP agent's default). */
   images: boolean;
+  /** What the channel said takes pictures when the process started (imageKey). */
+  imageKey: string;
   /** The session's model when the process started (its ACP agent's default); undefined = DSH's own default. */
   model: string | undefined;
   transcript: DshTranscript;
@@ -269,27 +283,29 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
 
   // ---- operations -------------------------------------------------------------------------------------------------
 
-  async startSession(input: { taskId: Id | null; topicId: Id | null; profileId: Id; workspace: Workspace; title?: string; text?: string; options?: SessionOptions }): Promise<Session> {
+  async startSession(input: { taskId: Id | null; topicId: Id | null; squadId?: Id; profileId: Id; workspace: Workspace; title?: string; text?: string; by?: MessageSender; options?: SessionOptions }): Promise<Session> {
     const profile = this.profile(input.profileId);
     // A channel's own model when none was picked (DSH's catalog id, `deepseek-official/<model>`).
     const options = { ...(profile.model && !input.options?.model ? { model: profile.model } : {}), ...(input.options ?? {}) };
-    const token = this.options.identities?.issue();
+    // The token stands for the session until it exists: DSH lists AMO's tools inside session/new (McpIdentities.issue).
+    const token = this.options.identities?.issue({ taskId: input.taskId, topicId: input.topicId, squadId: input.squadId, workspaceId: input.workspace.id, kind: "main", runtime: "dsh", tools: options.tools });
     const permission = dshPermissionMode(options.permission);
     const conn = this.spawn(input.workspace.path, profile, permission, `new-${Date.now()}`, options.model);
     const extra = this.extraMcp({ workspaceId: input.workspace.id, ...(options.mcp ? { mcp: options.mcp } : {}) });
     let session: Session;
     let image = false;
-    let skipped: ReturnType<typeof fitMcp>["skipped"] = [];
+    let skipped: McpSkipped[] = [];
     try {
       const init = await this.initialize(conn);
       image = init.image;
       const fit = fitMcp(extra.specs, init.mcp);
       skipped = fit.skipped;
-      const created = await conn.request<{ sessionId: string; configOptions?: ConfigOption[] }>("session/new", { cwd: input.workspace.path, mcpServers: [...this.mcpServers(token), ...fit.list] });
-      this.remember(created.configOptions, profile);
+      const created = await withoutFailingMcp(fit, skipped, (list) => conn.request<{ sessionId: string; configOptions?: ConfigOption[] }>("session/new", { cwd: input.workspace.path, mcpServers: [...this.mcpServers(token), ...list] }));
+      this.remember(created.configOptions, profile, conn);
       session = this.createSession({
         taskId: input.taskId,
         topicId: input.topicId,
+        ...(input.squadId ? { squadId: input.squadId } : {}),
         parentId: null,
         kind: "main",
         profileId: profile.id,
@@ -307,7 +323,57 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
     live.mcpKey = extra.key;
     this.tellSkippedMcp(session.id, skipped);
     await this.applyOptions(session.id, live);
-    if (input.text) await this.sendMessage(session.id, input.text);
+    if (input.text) {
+      const first = this.options.firstMessage?.(session.id, input.text);
+      await this.sendMessage(session.id, first?.text ?? input.text, [], { by: input.by });
+      first?.told();
+    }
+    return this.store.getSession(session.id)!;
+  }
+
+  async detachSession(sessionId: Id): Promise<void> {
+    const live = this.live.get(sessionId);
+    if (live?.inflight || live?.auto) throw Object.assign(new Error("请等待当前回复结束后再切换渠道"), { code: "conflict" });
+    this.mcpTold.delete(sessionId);
+    await this.release(sessionId);
+  }
+
+  async attachSession(sessionId: Id, input: AttachSessionInput): Promise<Session> {
+    const current = this.requireSession(sessionId);
+    const profile = this.profile(input.profileId);
+    const options = { ...(profile.model && !input.options?.model ? { model: profile.model } : {}), ...(input.options ?? {}) };
+    const token = this.options.identities?.issue({ taskId: current.taskId, topicId: current.topicId, ...(current.squadId ? { squadId: current.squadId } : {}), workspaceId: input.workspace.id, kind: current.kind === "fork" ? "fork" : "main", runtime: "dsh", tools: options.tools });
+    const permission = dshPermissionMode(options.permission);
+    const conn = this.spawn(input.workspace.path, profile, permission, `switch-${Date.now()}`, options.model);
+    const extra = this.extraMcp({ workspaceId: input.workspace.id, ...(options.mcp ? { mcp: options.mcp } : {}) });
+    let created: { sessionId: string; configOptions?: ConfigOption[] };
+    let image = false;
+    let skipped: McpSkipped[] = [];
+    try {
+      const init = await this.initialize(conn);
+      image = init.image;
+      const fit = fitMcp(extra.specs, init.mcp);
+      skipped = fit.skipped;
+      created = await withoutFailingMcp(fit, skipped, (list) => conn.request<{ sessionId: string; configOptions?: ConfigOption[] }>("session/new", { cwd: input.workspace.path, mcpServers: [...this.mcpServers(token), ...list] }));
+      this.remember(created.configOptions, profile, conn);
+      await this.detachSession(sessionId);
+    } catch (err) {
+      conn.kill();
+      throw this.explain(err);
+    }
+    const session = this.updateSession(sessionId, {
+      runtime: "dsh",
+      profileId: profile.id,
+      runtimeRef: created.sessionId,
+      options,
+      status: "idle",
+      wake: null,
+    });
+    if (token) this.options.identities!.bind(token, session.id);
+    const live = this.adopt(session, conn, {}, permission, image, options.model);
+    live.mcpKey = extra.key;
+    this.tellSkippedMcp(session.id, skipped);
+    await this.applyOptions(session.id, live);
     return this.store.getSession(session.id)!;
   }
 
@@ -315,10 +381,10 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
     const session = this.writable(sessionId);
     // Read the images first: a missing file fails the send before anything is shown or queued.
     const blocks = imageBlocks(images);
-    if (!session.title) this.updateSession(sessionId, { title: (text || "图片").slice(0, 60) });
+    if (!session.title) this.updateSession(sessionId, { title: titleFromText(text) || "图片" });
     const shown = images.map((a) => ({ id: a.id, path: a.path }));
     return this.deliver(session, blocks, text, options, (mode, live, delivery) => {
-      const item = { type: "user" as const, text, ...(shown.length ? { images: shown } : {}), ...(delivery ? { delivery } : {}) };
+      const item = { type: "user" as const, text, ...(shown.length ? { images: shown } : {}), ...(delivery ? { delivery } : {}), ...(options.by ? { by: options.by } : {}) };
       // Queued: shown in the running turn (as Claude's queued messages are), so that turn still reads as running.
       return this.appendItem(sessionId, item, mode === "queue" ? { method: "user/queued", ...live.transcript.turnRef() } : { method: "user" }).id;
     });
@@ -331,6 +397,11 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
    */
   private async deliver(session: Session, blocks: ImageBlock[], text: string, options: SendOptions, item: (mode: SendMode, live: Live, delivery: UserDelivery | undefined) => Id): Promise<{ mode: SendMode }> {
     const sessionId = session.id;
+    // AMO MCP 瘦身 (plans/mcp-size.md, 2026-11-26): an ACP agent lists AMO's tools when its process connects, and not
+    // again (tried 11-25 with DSH): an idle process whose list is out of date is closed, and this message resumes the
+    // session in a new one (session/resume), which lists them anew. A running turn keeps its own until the next.
+    const was = this.live.get(sessionId);
+    if (was && !was.inflight && !was.auto && this.options.amoToolsStale?.(sessionId)) await this.release(sessionId);
     let live = await this.ensureLive(session);
     if (blocks.length) live = await this.takesImages(session, live);
     if (live.inflight) {
@@ -358,6 +429,20 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
     live.conn.notify("session/cancel", { sessionId: live.acpId });
   }
 
+  /**
+   * 撤回 a waiting message (R3-5, 2026-12-03): Studio holds it until the turn ends (DSH never saw it), so it only
+   * leaves the queue. false: not in the queue any more — it went to DSH with the next turn.
+   */
+  async withdraw(sessionId: Id, itemId: Id): Promise<boolean> {
+    this.writable(sessionId);
+    const live = this.live.get(sessionId);
+    const at = live ? live.queue.findIndex((q) => q.itemId === itemId) : -1;
+    if (!live || at < 0) return false;
+    live.queue.splice(at, 1);
+    this.updateItem(itemId, (it) => (it.type === "user" ? withDelivery(it, "withdrawn") : it));
+    return true;
+  }
+
   /** 重新发送 a message DSH never read (没送到), or one of Studio's inbox: the same row goes again, with its `images`. */
   async resend(sessionId: Id, itemId: Id, images: readonly Attachment[] = [], options: SendOptions = {}): Promise<{ mode: SendMode }> {
     const session = this.writable(sessionId);
@@ -377,17 +462,30 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
    */
   private async takesImages(session: Session, live: Live): Promise<Live> {
     const model = session.options.model;
-    if ((model ?? "") !== (live.model ?? "") && !live.inflight && !live.auto) {
+    const profile = this.profile(session.profileId);
+    // The channel's 能看图 changed since the process started (2026-11-11): its catalog says so only from the next start.
+    const stale = (model ?? "") !== (live.model ?? "") || this.imageKey(profile) !== live.imageKey;
+    if (stale && !live.inflight && !live.auto) {
       await this.release(session.id);
       live = await this.ensureLive(this.requireSession(session.id));
     }
     if (live.images) return live;
-    const profile = this.profile(session.profileId);
+    const own = this.ownModels(profile);
+    const images = this.ownImages(profile);
+    const takes = (id: string) => (own ? images.has(id.slice(id.indexOf("/") + 1)) : DSH_IMAGE_MODELS.has(id.slice(id.indexOf("/") + 1)));
+    throw Object.assign(new Error(noImagesMessage(profile, this.pickable(profile), model, (model ?? "") !== (live.model ?? ""), takes)), { code: "bad_request" });
+  }
+
+  /** What the channel says takes pictures, to tell when a process started before it changed. */
+  private imageKey(profile: ModelProfile | null): string {
+    return profile && this.ownModels(profile) ? [...this.ownImages(profile)].join("\n") : "";
+  }
+
+  /** The models the session's picker offers on `profile` (as `choices` lists them), from what is known now. */
+  private pickable(profile: ModelProfile): ModelOption[] {
     const config = this.cachedOptions(profile);
-    const models = config ? this.modelsOf(profile, config) : [];
-    const name = (model ? models.find((m) => m.id === model) : models.find((m) => m.isDefault))?.label ?? model ?? "这个型号";
-    const switched = (model ?? "") !== (live.model ?? "") ? "（刚换了型号的话，等这一轮做完再发）" : "";
-    throw Object.assign(new Error(`${name} 不收图片（DSH 说这个型号不支持图片输入）${switched}；换成能看图的型号，例如 DeepSeek-V4.1-Flash，再发`), { code: "bad_request" });
+    const own = this.ownModels(profile);
+    return own ? channelModels(own, profile.model, config) : config ? this.modelsOf(profile, config) : [];
   }
 
   async choices(profileId: Id): Promise<ProfileChoices> {
@@ -480,12 +578,23 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
 
   async archive(sessionId: Id): Promise<Session[]> {
     const changed = this.archiveTree(sessionId);
-    for (const s of changed) await this.release(s.id);
+    await this.putAway(changed);
     return changed;
+  }
+
+  async putAway(sessions: readonly Session[]): Promise<void> {
+    for (const s of sessions) await this.release(s.id);
   }
 
   async unarchive(sessionId: Id): Promise<Session[]> {
     return this.unarchiveTree(sessionId);
+  }
+
+  async takeBack(): Promise<void> {}
+
+  /** DSH has no way to delete a session: its log's folder, and what it keeps read of it, in Studio's own DSH home. */
+  async forget({ ref }: CliRecord): Promise<void> {
+    forgetDshSession(join(this.options.dir, "home"), ref);
   }
 
   async respondApproval(sessionId: Id, approvalId: string, decision: ApprovalDecision): Promise<void> {
@@ -539,7 +648,7 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
       conn = this.spawn(probe, profile, "workspace-write", "check");
       const init = await this.initialize(conn);
       const created = await conn.request<{ sessionId: string; configOptions?: ConfigOption[] }>("session/new", { cwd: probe, mcpServers: [] }, 60_000);
-      this.remember(created.configOptions, profile);
+      this.remember(created.configOptions, profile, conn);
       await conn.request("session/close", { sessionId: created.sessionId }, 30_000).catch(() => undefined);
       return { protocolVersion: init.protocolVersion, models: created.configOptions ? this.modelsOf(profile, created.configOptions).length : 0 };
     } finally {
@@ -581,7 +690,7 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
       // A third-party channel: its address. (DSH reads it from the launch environment, which outranks a project's .env.)
       const baseUrl = profile?.provider ? this.options.providers?.[profile.provider]?.baseUrl : undefined;
       if (baseUrl) env[DSH_BASE_URL_ENV] = baseUrl;
-      patch = (profile ? (this.catalogPatch(profile) ?? (usable ? this.modelPatch(usable) : null)) : null) ?? this.retryPatch();
+      patch = (profile ? (this.catalogPatch(profile, usable) ?? (usable ? this.modelPatch(usable) : null)) : null) ?? this.retryPatch();
     }
     let command: string;
     let args: string[];
@@ -598,7 +707,9 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
     if (patch) args.push("--patch", patch);
     const logFile = join(this.options.dir, "logs", `${label}.log`);
     rotateLog(logFile);
-    return new AcpConnection({ command, args, cwd, env, logFile }, (method, params) => this.onRequest(method, params));
+    const conn = new AcpConnection({ command, args, cwd, env, logFile }, (method, params) => this.onRequest(method, params));
+    this.spawnedOn.set(conn, this.optionsKey(profile));
+    return conn;
   }
 
   /**
@@ -626,15 +737,15 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
       const conn = this.spawn(workspace.path, this.profile(session.profileId), permission, session.id, session.options.model);
       let image = false;
       const extra = this.extraMcp(session.id);
-      let skipped: ReturnType<typeof fitMcp>["skipped"] = [];
+      let skipped: McpSkipped[] = [];
       try {
         const init = await this.initialize(conn);
         image = init.image;
         const fit = fitMcp(extra.specs, init.mcp);
         skipped = fit.skipped;
         const token = this.options.identities?.tokenFor(session.id);
-        const resumed = await conn.request<{ configOptions?: ConfigOption[] }>("session/resume", { sessionId: session.runtimeRef, cwd: workspace.path, mcpServers: [...this.mcpServers(token), ...fit.list] });
-        this.remember(resumed.configOptions, this.profile(session.profileId));
+        const resumed = await withoutFailingMcp(fit, skipped, (list) => conn.request<{ configOptions?: ConfigOption[] }>("session/resume", { sessionId: session.runtimeRef, cwd: workspace.path, mcpServers: [...this.mcpServers(token), ...list] }));
+        this.remember(resumed.configOptions, this.profile(session.profileId), conn);
       } catch (err) {
         conn.kill();
         throw this.explain(err);
@@ -650,7 +761,7 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
   }
 
   private adopt(session: Session, conn: AcpConnection, applied: Live["applied"], permission: DshPermissionMode, images: boolean, model: string | undefined): Live {
-    const live: Live = { conn, acpId: session.runtimeRef!, permission, applied, inflight: false, queue: [], images, model, transcript: new DshTranscript(this.makeCore(), session.id, this.store.getWorkspace(session.workspaceId)?.path, this.subagents), waiting: new Map(), idleTimer: null, measuredAt: 0, auto: null, mcpKey: "" };
+    const live: Live = { conn, acpId: session.runtimeRef!, permission, applied, inflight: false, queue: [], images, imageKey: this.imageKey(this.options.profiles.find((p) => p.id === session.profileId) ?? null), model, transcript: new DshTranscript(this.makeCore(), session.id, this.store.getWorkspace(session.workspaceId)?.path, this.subagents), waiting: new Map(), idleTimer: null, measuredAt: 0, auto: null, mcpKey: "" };
     this.live.set(session.id, live);
     conn.on("notification", (method, params) => {
       if (method !== "session/update") return;
@@ -1018,12 +1129,12 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
       const value = dshModelValue(opts.model, this.cachedOptions(profile));
       const r = await live.conn.request<{ configOptions?: ConfigOption[] }>("session/set_config_option", { sessionId: live.acpId, configId: DSH_MODEL_OPTION, value });
       live.applied.model = opts.model;
-      this.remember(r.configOptions, profile);
+      this.remember(r.configOptions, profile, live.conn);
     }
     if (opts.effort && opts.effort !== live.applied.effort) {
       const r = await live.conn.request<{ configOptions?: ConfigOption[] }>("session/set_config_option", { sessionId: live.acpId, configId: DSH_EFFORT_OPTION, value: opts.effort });
       live.applied.effort = opts.effort;
-      this.remember(r.configOptions, profile);
+      this.remember(r.configOptions, profile, live.conn);
     }
   }
 
@@ -1042,7 +1153,9 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
     let filled = 0;
     for (const s of this.store.listSessions()) {
       if (s.runtime !== "dsh" || !s.runtimeRef) continue;
-      const missing = this.store.findItems(s.id, "turn").filter((t) => t.type === "turn" && t.state !== "running" && !t.decode);
+      // One session per turn of the event loop (R3-11): the Host answers meanwhile.
+      await new Promise((r) => setImmediate(r));
+      const missing =this.store.findItems(s.id, "turn").filter((t) => t.type === "turn" && t.state !== "running" && !t.decode);
       if (!missing.length) continue;
       await new Promise((r) => setTimeout(r, gapMs));
       try {
@@ -1093,6 +1206,12 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
       this.appendItem(sessionId, { type: "approval", approvalId, kind: shown.kind, summary: shown.summary, detail: [shown.detail, "完全访问：Studio 已直接同意"].filter(Boolean).join(" · "), state: "accepted" }, { method, ...(p.toolCall?.toolCallId ? { itemId: p.toolCall.toolCallId } : {}), ...live.transcript.turnRef() });
       return { outcome: { outcome: "selected", optionId: allow.optionId } };
     }
+    const command = live.transcript.commandOf(p.toolCall?.toolCallId, p.toolCall);
+    const rules = allow && command ? this.options.approvalRules?.({ sessionId, approvalId, kind: "command", ...command }) : null;
+    if (allow && rules) {
+      this.appendItem(sessionId, { type: "approval", approvalId, kind: shown.kind, summary: shown.summary, ...(shown.detail ? { detail: shown.detail } : {}), state: "accepted", rules }, { method, ...(p.toolCall?.toolCallId ? { itemId: p.toolCall.toolCallId } : {}), ...live.transcript.turnRef() });
+      return { outcome: { outcome: "selected", optionId: allow.optionId } };
+    }
     return new Promise((resolve) => {
       const item = this.appendItem(sessionId, { type: "approval", approvalId, kind: shown.kind, summary: shown.summary, ...(shown.detail ? { detail: shown.detail } : {}), state: "pending" }, { method, ...(p.toolCall?.toolCallId ? { itemId: p.toolCall.toolCallId } : {}), ...live.transcript.turnRef() });
       live.waiting.set(approvalId, { approvalId, itemId: item.id, options: p.options ?? [], answer: resolve });
@@ -1125,7 +1244,7 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
   }
 
   /** Which servers that are on could not go with the session: said when its process starts, not again while it is the same. */
-  private tellSkippedMcp(sessionId: Id, skipped: ReadonlyArray<{ name: string; type: string }>): void {
+  private tellSkippedMcp(sessionId: Id, skipped: ReadonlyArray<McpSkipped>): void {
     const message = skipped.length ? mcpSkippedNotice(skipped, "DeepSeek") : "";
     if (this.mcpTold.get(sessionId) === message) return;
     this.mcpTold.set(sessionId, message);
@@ -1153,9 +1272,15 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
   }
 
   /** Keeps what DSH offers, for the pickers; not from a channel with its own catalog (that is not DSH's own list). */
-  private remember(config: ConfigOption[] | undefined, profile: ModelProfile | null): void {
-    if (config?.length && !(profile && this.ownModels(profile))) this.store.setKv(this.optionsKey(profile), JSON.stringify(config));
+  private remember(config: ConfigOption[] | undefined, profile: ModelProfile | null, conn: AcpConnection): void {
+    // Under the sign-in the process was started on, not the one chosen now: 设置 switched from the key to the account
+    // while a probe ran, and the key's models were kept as the account's — none of the account's listed until the next
+    // check (2026-12-04, R3-9: dsh.spec.ts「signs in with the DSH desktop app's account」, 6 of 8 with 4 at once).
+    if (config?.length && !(profile && this.ownModels(profile))) this.store.setKv(this.spawnedOn.get(conn) ?? this.optionsKey(profile), JSON.stringify(config));
   }
+
+  /** The options key (optionsKey) of the sign-in each process was started on. */
+  private readonly spawnedOn = new WeakMap<AcpConnection, string>();
 
   /** Where the options DSH offers are kept: on the desktop app's account they are other models than with a key. */
   private optionsKey(profile: ModelProfile | null): string {
@@ -1173,16 +1298,29 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
     return models?.length ? models : null;
   }
 
-  /** A channel's catalog as a DSH patch file (written fresh for each process), or null when it has none. */
-  private catalogPatch(profile: ModelProfile): string | null {
+  /** Which of a channel's own names take pictures: its 能看图 (2026-11-11), else DSH_IMAGE_MODELS among them. */
+  private ownImages(profile: ModelProfile): ReadonlySet<string> {
+    const def = profile.provider ? this.options.providers?.[profile.provider] : undefined;
+    const models = def?.models ?? [];
+    return new Set(def?.imageModels ? def.imageModels.filter((m) => models.includes(m)) : models.filter((m) => DSH_IMAGE_MODELS.has(m)));
+  }
+
+  /**
+   * A channel's catalog as a DSH patch file (written fresh for each process), or null when it has none. The ACP agent
+   * starts on the session's `model` when the channel lists it, else on the channel's default: DSH tells at initialize
+   * whether that one takes images (2026-11-11: it always started on the default, so a session switched to a model that
+   * takes images was still refused them). One file per starting model: two sessions may start at once.
+   */
+  private catalogPatch(profile: ModelProfile, model?: string): string | null {
     const models = this.ownModels(profile);
     if (!models) return null;
+    const asked = model?.replace(/^deepseek-official\//, "");
     const own = profile.model?.replace(/^deepseek-official\//, "");
-    const first = own && models.includes(own) ? own : models[0]!;
+    const first = asked && models.includes(asked) ? asked : own && models.includes(own) ? own : models[0]!;
     const dir = join(this.options.dir, "patches");
     mkdirSync(dir, { recursive: true });
-    const file = join(dir, `${profile.provider}.yml`);
-    writeFileSync(file, catalogPatchYaml(profile.label, models, first));
+    const file = join(dir, `${profile.provider}-${first.replace(/[^A-Za-z0-9._-]+/g, "_")}.yml`);
+    writeFileSync(file, catalogPatchYaml(profile.label, models, first, this.ownImages(profile)));
     return file;
   }
 
@@ -1254,7 +1392,10 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
   /** A readable error: DSH's own message, or what went wrong talking to it. */
   private explain(err: unknown): Error {
     if (err instanceof Error && (err as { code?: unknown }).code === "bad_request") return err;
-    const message = err instanceof Error ? err.message : String(err);
+    // DSH's details go with its message (2026-11-09, ybf's report: only「Internal error」showed, and what failed —
+    // `mcp-client(figma): …` in data.details — was nowhere, not in the logs either).
+    const details = err instanceof AcpError ? acpDetails(err).slice(0, 300) : "";
+    const message = (err instanceof Error ? err.message : String(err)) + (details && !(err as Error).message?.includes(details) ? `（${details}）` : "");
     return Object.assign(new Error(message.startsWith("DSH") ? message : `DSH：${message}`), { code: "runtime_error" });
   }
 
@@ -1318,15 +1459,17 @@ export function modelPatchYaml(provider: string, model: string): string {
 
 /**
  * The DSH patch that makes a channel's model names DSH's catalog on its DeepSeek route (`llm-deepseek` has no config
- * of its own to lose) and `first` the ACP agent's default. Names are JSON-quoted, which YAML reads as strings.
+ * of its own to lose) and `first` the ACP agent's default. Names are JSON-quoted, which YAML reads as strings. The
+ * names in `images` (the channel's 能看图; by default the ones DSH's own catalog says take them) say so: in DSH an entry
+ * without `inputModalities` is text only.
  */
-export function catalogPatchYaml(label: string, models: readonly string[], first: string): string {
+export function catalogPatchYaml(label: string, models: readonly string[], first: string, images: ReadonlySet<string> = DSH_IMAGE_MODELS): string {
   return [
     `# Written by WorkStudio for the channel ${JSON.stringify(label)}: the site's own model names. Rewritten on every start.`,
     `- id: ${DSH_KEY_PLUGIN}`,
     "  config:",
     "    models:",
-    ...models.map((m) => `      - id: ${JSON.stringify(m)}`),
+    ...models.flatMap((m) => [`      - id: ${JSON.stringify(m)}`, ...(images.has(m) ? ['        inputModalities: ["text", "image"]'] : [])]),
     ...retryPolicyYaml(),
     "- id: acp",
     "  config:",
@@ -1334,6 +1477,28 @@ export function catalogPatchYaml(label: string, models: readonly string[], first
     `    model: ${JSON.stringify(first)}`,
     "",
   ].join("\n");
+}
+
+/**
+ * Why a picture was refused and what the person can do about it, where they do it. `models`: what the session's
+ * picker offers; `switched`: the session changed models during the turn going on (its process starts again after it).
+ * `takes`: whether a model id takes pictures (a channel's 能看图, else DSH's own catalog).
+ * 2026-11-11: the old「换成能看图的型号，例如 DeepSeek-V4.1-Flash」named a model the person's channel did not list, and
+ * not where to change it.
+ */
+export function noImagesMessage(profile: ModelProfile, models: readonly ModelOption[], model: string | undefined, switched: boolean, takes: (id: string) => boolean = (id) => DSH_IMAGE_MODELS.has(id.slice(id.indexOf("/") + 1))): string {
+  const shown = (m: ModelOption) => (m.label === "deepseek-flash" ? `deepseek-flash（${DSH_IMAGE_MODEL_LABEL}）` : m.label);
+  const current = model ? models.find((m) => m.id === model) : models.find((m) => m.isDefault);
+  const name = current ? shown(current) : (model?.slice(model.indexOf("/") + 1) ?? "这个型号");
+  const picker = "点输入框下面的型号（Alt M）";
+  if (switched) return `型号刚换过：这一轮做完才用上「${name}」，现在这个不收图片；等这一轮做完再发图片`;
+  // One DSH's catalog says it takes images, yet this DSH said no: nothing to pick, the DSH itself is the place to look.
+  if (current && takes(current.id)) return `DSH 说「${name}」不收图片，图片没有发出去；到 设置 → 模型 → DeepSeek 点「检查」，看 DSH 是不是要更新`;
+  const other = models.find((m) => takes(m.id));
+  if (other) return `「${name}」不收图片；${picker}换成「${shown(other)}」再发（上下文不变）`;
+  if (profile.custom)
+    return `「${profile.label}」的型号都没标「能看图」：到 设置 → 模型 →「${profile.label}」→ 编辑，在「能看图」那一行点亮能看图的型号（DeepSeek 能看图的是 ${DSH_IMAGE_MODEL_LABEL}，官方叫 deepseek-flash；列表里没有就加一行，可以点「从网址读取」看这个网址叫它什么），保存后${picker}换过去再发`;
+  return `「${name}」不收图片（DSH 说这个型号不支持图片输入）；${picker}换成 ${DSH_IMAGE_MODEL_LABEL} 再发`;
 }
 
 /** A channel's own model names as Studio's models (`deepseek-official/<name>`), with the efforts DSH offers. */
@@ -1362,12 +1527,51 @@ export function dshModels(config: readonly ConfigOption[]): ModelOption[] {
 }
 
 /** The servers DSH can take in ACP's shape, and the ones it cannot (it refuses the whole session for one, 2026-11-09). */
-export function fitMcp(specs: ReadonlyArray<[string, McpServerSpec]>, transports: McpTransports): { list: unknown[]; skipped: Array<{ name: string; type: string }> } {
-  const list: unknown[] = [];
-  const skipped: Array<{ name: string; type: string }> = [];
+export function fitMcp(specs: ReadonlyArray<[string, McpServerSpec]>, transports: McpTransports): { list: Array<Record<string, unknown>>; skipped: McpSkipped[] } {
+  const list: Array<Record<string, unknown>> = [];
+  const skipped: McpSkipped[] = [];
   for (const [name, spec] of specs) {
     if (mcpFits(spec, transports)) list.push(acpServer(name, spec));
     else skipped.push({ name, type: spec.type });
   }
   return { list, skipped };
+}
+
+/**
+ * The MCP server DSH names when it could not connect to one: it fails the whole session/new (or resume) with
+ * `{code: -32603, message: "Internal error", data: {details: "mcp-client(figma): initial connection or tool synchronization
+ * failed"}}` (DSH 0.2.1-rc.5, 2026-11-09, ybf's report). Only a name the session was given counts.
+ */
+export function failingMcpOf(err: unknown, names: readonly string[]): { name: string; why: string } | null {
+  if (!(err instanceof AcpError)) return null;
+  const details = acpDetails(err);
+  const hit = /mcp-client\(([^)]+)\):?\s*(.*)/.exec(details);
+  if (!hit || !names.includes(hit[1]!)) return null;
+  return { name: hit[1]!, why: hit[2]!.trim().slice(0, 200) };
+}
+
+/** `data.details` of a DSH error, the part that says what failed ("" when there is none). */
+function acpDetails(err: AcpError): string {
+  const data = err.data as { details?: unknown } | undefined;
+  return data && typeof data.details === "string" ? data.details : "";
+}
+
+/**
+ * Opens a DSH session with the servers that fit, leaving out each one DSH says it could not connect to and trying again
+ * (2026-11-09, the user: 不应当要人去关掉 project 里指定的 MCP，应该在会话里处理 — one server it cannot reach is no
+ * reason to have no session). What was left out goes into `skipped`, for the session to say.
+ */
+export async function withoutFailingMcp<T>(fit: { list: ReadonlyArray<Record<string, unknown>> }, skipped: McpSkipped[], open: (list: ReadonlyArray<Record<string, unknown>>) => Promise<T>): Promise<T> {
+  let list = [...fit.list];
+  for (;;) {
+    try {
+      return await open(list);
+    } catch (err) {
+      const bad = failingMcpOf(err, list.map((s) => String(s.name)));
+      if (!bad) throw err;
+      const server = list.find((s) => s.name === bad.name)!;
+      list = list.filter((s) => s !== server);
+      skipped.push({ name: bad.name, type: typeof server.type === "string" ? server.type : "stdio", failed: bad.why });
+    }
+  }
 }

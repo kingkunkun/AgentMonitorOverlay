@@ -6,7 +6,7 @@ import type { RemoteCopies } from "./copies.js";
 
 // 远程, step 2 (2026-10-29): "remote" as one more way a session runs, beside Codex, Claude and DSH. This runtime sends
 // the sessions of copies (runtime "remote") to the paired device they run on. What a copy cannot do here (Git Review, a
-// terminal, a branch, its model) is refused with a reason the person can read. Since 2026-11-05 (plans/host-structure.md
+// terminal, its model) is refused with a reason the person can read. Since 2026-11-05 (plans/host-structure.md
 // 8a) it is registered in the RuntimeRouter like the others — HostService does it — instead of wrapping the router and
 // asking of every call whether its session is a copy: only copies' sessions and models reach it.
 
@@ -35,15 +35,16 @@ export class RemoteRuntime extends EventEmitter<RuntimeEvents> implements Sessio
     return this.copies().send(sessionId, text, images, options);
   }
   /** 立即发送 and 重新发送 (2026-11-02): done on A (the copy's items carry A's ids). */
-  sendNow(sessionId: Id, itemId: Id): Promise<void> {
-    return this.copies().sendNow(sessionId, itemId);
+  sendNow(sessionId: Id, itemId: Id, options: SendOptions = {}): Promise<void> {
+    return this.copies().sendNow(sessionId, itemId, options);
   }
-  resend(sessionId: Id, itemId: Id): Promise<{ mode: SendMode }> {
-    return this.copies().resend(sessionId, itemId);
+  resend(sessionId: Id, itemId: Id, _images: readonly Attachment[] = [], options: SendOptions = {}): Promise<{ mode: SendMode }> {
+    return this.copies().resend(sessionId, itemId, options);
   }
   interrupt(sessionId: Id): Promise<void> {
     return this.copies().interrupt(sessionId);
   }
+  /** 分支 of a copy (2026-11-12) goes to A before a runtime is asked (SessionsFeature.fork → RemoteCopies.fork). */
   fork(): Promise<Session> {
     throw no("分支");
   }
@@ -53,6 +54,9 @@ export class RemoteRuntime extends EventEmitter<RuntimeEvents> implements Sessio
   unarchive(sessionId: Id): Promise<Session[]> {
     return this.copies().archive(sessionId, false);
   }
+  /** A copy is archived on A, one by one: never in a batch here. */
+  async putAway(): Promise<void> {}
+  async takeBack(): Promise<void> {}
   respondApproval(sessionId: Id, approvalId: string, decision: ApprovalDecision): Promise<void> {
     return this.copies().approve(sessionId, approvalId, decision);
   }

@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useState } from "react";
 import { MCP_SECRET_MASK, mcpSummary, type McpChoices, type McpState, type StudioMcpServer } from "@amo-studio/protocol";
 import { call, HostApiError, type HostLink } from "../host/client.js";
+import { FormError, formErr, type FormErr } from "./FormError.js";
 import { ChoiceChips, EntryLine, parsePasted, useMcpChanges } from "../mcp/shared.js";
 import { BuildJobCard } from "../shell/BuildMenu.js";
 
@@ -102,6 +103,8 @@ export function McpPage({ link }: { link: HostLink }) {
                 </span>
               </EntryLine>
               {(s.name === "BuildPackageMCP" || s.name === "jenkins-build") && <BuildJobCard link={link} />}
+              {/* R5-13: secrets an older Studio left in plain text, which would not go into the Credential Manager. */}
+              {s.plainSecrets && <FormError error={{ text: s.plainSecrets.message, ...(s.plainSecrets.detail ? { detail: s.plainSecrets.detail } : {}) }} testId={`mcp-plain-${s.name}`} />}
               </Fragment>
             );
           })}
@@ -139,7 +142,7 @@ function ServerForm({ link, server, onDone }: { link: HostLink; server?: StudioM
   const [json, setJson] = useState(server ? JSON.stringify(server.spec, null, 2) : "");
   const [note, setNote] = useState(server?.note ?? "");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<FormErr | null>(null);
 
   async function save() {
     setBusy(true);
@@ -160,7 +163,7 @@ function ServerForm({ link, server, onDone }: { link: HostLink; server?: StudioM
       }
       onDone();
     } catch (err) {
-      setError(err instanceof HostApiError ? err.message : err instanceof SyntaxError ? `JSON 格式不对：${err.message}` : err instanceof Error ? err.message : String(err));
+      setError(err instanceof SyntaxError ? { text: `JSON 格式不对：${err.message}` } : formErr(err));
     } finally {
       setBusy(false);
     }
@@ -181,11 +184,7 @@ function ServerForm({ link, server, onDone }: { link: HostLink; server?: StudioM
         备注（可以留空）
         <input className="field" value={note} onChange={(e) => setNote(e.target.value)} placeholder="例如：生图，用公司的账号" />
       </label>
-      {error && (
-        <span className="form-error" role="alert">
-          {error}
-        </span>
-      )}
+      {error && <FormError error={error} testId="mcp-form-error" />}
       <div className="settings-row end">
         <button type="button" className="btn-ghost small" onClick={onDone} disabled={busy}>
           取消

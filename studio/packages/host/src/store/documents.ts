@@ -1,6 +1,17 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { ViewPack, Annotation, CanvasCallout, CanvasDoc, ChatMark, ChecklistItem, DecisionRequest, FileMark, GitReviewComment, Id, MailMessage, ScheduleProposal, Relay, TaskNote, TaskPlan, TodoItem, TopicDoc } from "@amo-studio/protocol";
+import type { PermissionRule, PermissionRuleRef, ViewPack, Annotation, CanvasCallout, CanvasDoc, ChatMark, ChecklistItem, DecisionRequest, FileMark, GitReviewComment, Id, MailMessage, Matter, ScheduleProposal, Relay, TaskNote, TaskPlan, TodoItem, TopicDoc } from "@amo-studio/protocol";
 import { str, type Row } from "./rows.js";
+
+/** One answered request (R5-3): the whole command, who approved it and by which rules. */
+export interface PermissionLogEntry {
+  sessionId: Id;
+  at: string;
+  kind: "command" | "read" | "workflow";
+  text: string;
+  state: string;
+  by: "rule" | "person";
+  rules: PermissionRuleRef[];
+}
 
 /**
  * The features' document tables (stage 16 split out of store.ts): each row keeps the whole entity as JSON in `body`,
@@ -8,6 +19,30 @@ import { str, type Row } from "./rows.js";
  */
 export abstract class DocumentStore {
   abstract readonly db: DatabaseSync;
+
+  // 审批规则 (R5-3)
+
+  putPermissionRule(r: PermissionRule): void {
+    this.db.prepare("INSERT INTO permission_rules (id, body, created_at) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET body = excluded.body").run(r.id, JSON.stringify(r), r.createdAt);
+  }
+
+  listPermissionRules(): PermissionRule[] {
+    return (this.db.prepare("SELECT body FROM permission_rules ORDER BY created_at, rowid").all() as Row[]).map((r) => JSON.parse(str(r.body)) as PermissionRule);
+  }
+
+  deletePermissionRule(id: Id): void {
+    this.db.prepare("DELETE FROM permission_rules WHERE id = ?").run(id);
+  }
+
+  /** Adds an entry and drops those from before `keepFrom`. */
+  addPermissionLog(e: PermissionLogEntry, keepFrom: string): void {
+    this.db.prepare("DELETE FROM permission_log WHERE at < ?").run(keepFrom);
+    this.db.prepare("INSERT INTO permission_log (session_id, at, body) VALUES (?, ?, ?)").run(e.sessionId, e.at, JSON.stringify(e));
+  }
+
+  listPermissionLog(): PermissionLogEntry[] {
+    return (this.db.prepare("SELECT body FROM permission_log ORDER BY id").all() as Row[]).map((r) => JSON.parse(str(r.body)) as PermissionLogEntry);
+  }
 
   // 查看包 (2026-10-23)
 
@@ -256,11 +291,16 @@ export abstract class DocumentStore {
   // Collaboration (stage 5)
 
   addTaskNote(note: TaskNote): void {
-    this.db.prepare("INSERT INTO task_notes (id, task_id, body, created_at) VALUES (?, ?, ?, ?)").run(note.id, note.taskId, JSON.stringify(note), note.createdAt);
+    this.db.prepare("INSERT INTO task_notes (id, task_id, session_id, body, created_at) VALUES (?, ?, ?, ?, ?)").run(note.id, note.taskId, note.sessionId, JSON.stringify(note), note.createdAt);
   }
 
   listTaskNotes(taskId: Id): TaskNote[] {
     return (this.db.prepare("SELECT body FROM task_notes WHERE task_id = ? ORDER BY created_at, id").all(taskId) as Row[]).map((r) => JSON.parse(str(r.body)) as TaskNote);
+  }
+
+  /** What one session wrote, with or without a task (R3-25). */
+  listSessionNotes(sessionId: Id): TaskNote[] {
+    return (this.db.prepare("SELECT body FROM task_notes WHERE session_id = ? ORDER BY created_at, id").all(sessionId) as Row[]).map((r) => JSON.parse(str(r.body)) as TaskNote);
   }
 
   putProposal(p: ScheduleProposal): void {
@@ -303,7 +343,9 @@ export abstract class DocumentStore {
 
   putMail(m: MailMessage): void {
     this.db
-      .prepare("INSERT INTO mail (id, to_session, to_task, to_topic, state, body, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state, body = excluded.body")
+      .prepare(
+        "INSERT INTO mail (id, to_session, to_task, to_topic, state, body, created_at, seq, matter, from_session) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET to_session = excluded.to_session, to_task = excluded.to_task, to_topic = excluded.to_topic, state = excluded.state, body = excluded.body, seq = excluded.seq, matter = excluded.matter",
+      )
       .run(
         m.id,
         m.to.kind === "session" ? m.to.sessionId : null,
@@ -312,7 +354,72 @@ export abstract class DocumentStore {
         m.state,
         JSON.stringify(m),
         m.createdAt,
+        m.seq ?? null,
+        m.matter ?? null,
+        m.fromSessionId,
       );
+  }
+
+  // 本机的事项 (2026-11-25, protocol/src/localmail.ts)
+
+  /** The next 「#seq」 of a local message (one numbering for the Host). */
+  nextMailSeq(): number {
+    const r = this.db.prepare("SELECT MAX(seq) AS n FROM mail").get() as Row | undefined;
+    return Number(r?.n ?? 0) + 1;
+  }
+
+  getMailBySeq(seq: number): MailMessage | undefined {
+    const r = this.db.prepare("SELECT body FROM mail WHERE seq = ?").get(seq) as Row | undefined;
+    return r && (JSON.parse(str(r.body)) as MailMessage);
+  }
+
+  /** A 事项's messages, oldest first. */
+  listMailInMatter(matterId: Id): MailMessage[] {
+    return (this.db.prepare("SELECT body FROM mail WHERE matter = ? ORDER BY seq, created_at").all(matterId) as Row[]).map((r) => JSON.parse(str(r.body)) as MailMessage);
+  }
+
+  /** What a session sent (its 留言, session_send, 传话…), oldest first; `since`: created at or after. */
+  listMailFrom(sessionId: Id, since?: string): MailMessage[] {
+    const rows = since
+      ? this.db.prepare("SELECT body FROM mail WHERE from_session = ? AND created_at >= ? ORDER BY created_at, id").all(sessionId, since)
+      : this.db.prepare("SELECT body FROM mail WHERE from_session = ? ORDER BY created_at, id").all(sessionId);
+    return (rows as Row[]).map((r) => JSON.parse(str(r.body)) as MailMessage);
+  }
+
+  /** Mail without a 「#seq」 (from before 2026-11-25), oldest first. */
+  listMailWithoutSeq(): MailMessage[] {
+    return (this.db.prepare("SELECT body FROM mail WHERE seq IS NULL ORDER BY created_at, id").all() as Row[]).map((r) => JSON.parse(str(r.body)) as MailMessage);
+  }
+
+  putMatter(m: Matter): void {
+    this.db
+      .prepare("INSERT INTO matters (id, scope_id, no, status, updated_at, body) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at, body = excluded.body")
+      .run(m.id, m.scopeId, m.no, m.status, m.updatedAt, JSON.stringify(m));
+  }
+
+  getMatter(id: Id): Matter | undefined {
+    const r = this.db.prepare("SELECT body FROM matters WHERE id = ?").get(id) as Row | undefined;
+    return r && (JSON.parse(str(r.body)) as Matter);
+  }
+
+  getMatterByNo(scopeId: Id, no: number): Matter | undefined {
+    const r = this.db.prepare("SELECT body FROM matters WHERE scope_id = ? AND no = ?").get(scopeId, no) as Row | undefined;
+    return r && (JSON.parse(str(r.body)) as Matter);
+  }
+
+  nextMatterNo(scopeId: Id): number {
+    const r = this.db.prepare("SELECT MAX(no) AS n FROM matters WHERE scope_id = ?").get(scopeId) as Row | undefined;
+    return Number(r?.n ?? 0) + 1;
+  }
+
+  /** 事项, newest change first: of one scope (a task, or a topic's own sessions), or all; `open`: not closed. */
+  listMatters(filter: { scopeId?: Id; open?: boolean } = {}): Matter[] {
+    const where: string[] = [];
+    const args: string[] = [];
+    if (filter.scopeId) (where.push("scope_id = ?"), args.push(filter.scopeId));
+    if (filter.open) where.push("status <> 'closed'");
+    const sql = `SELECT body FROM matters${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY updated_at DESC, id`;
+    return (this.db.prepare(sql).all(...args) as Row[]).map((r) => JSON.parse(str(r.body)) as Matter);
   }
 
   getMail(id: Id): MailMessage | undefined {
@@ -345,10 +452,10 @@ export abstract class DocumentStore {
     return r && (JSON.parse(str(r.body)) as DecisionRequest);
   }
 
-  listDecisions(filter: { state?: DecisionRequest["state"] } = {}): DecisionRequest[] {
-    const rows = filter.state
-      ? this.db.prepare("SELECT body FROM decisions WHERE state = ? ORDER BY created_at, id").all(filter.state)
-      : this.db.prepare("SELECT body FROM decisions ORDER BY created_at, id").all();
+  /** `sessionId` (R5-8): one session's, as 小队动态 shows what a 队员 asked the person. */
+  listDecisions(filter: { state?: DecisionRequest["state"]; sessionId?: Id } = {}): DecisionRequest[] {
+    const where = [...(filter.state ? ["state = ?"] : []), ...(filter.sessionId ? ["session_id = ?"] : [])];
+    const rows = this.db.prepare(`SELECT body FROM decisions${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at, id`).all(...[filter.state, filter.sessionId].filter((v): v is string => !!v));
     return (rows as Row[]).map((r) => JSON.parse(str(r.body)) as DecisionRequest);
   }
 }

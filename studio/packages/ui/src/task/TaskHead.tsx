@@ -6,6 +6,7 @@ import { COLUMN_NAMES } from "../lib/status.js";
 import { CopyId } from "../lib/CopyId.js";
 import { ContextMenu } from "../lib/ContextMenu.js";
 import { dutyOfTask, openDuty, useDuty } from "../duty/duty.js";
+import { MarkTag } from "../lib/MarkTag.js";
 
 // The task page's head (2026-10-14, 方案 A): the title, and under it one quiet line of what the task is — status,
 // project, branch, topic — each a word that opens its own small picker. No boxes until hovered.
@@ -230,18 +231,19 @@ export function TaskMeta({
 }) {
   const duty = dutyOfTask(useDuty(), task.id);
   const topicsOn = useTopicsVisible();
-  const parts: ReactNode[] = [
+  const parts: ReactNode[] = [];
+  if (task.column !== "review") parts.push(
     <button key="status" type="button" className="meta-item status" disabled={disabled} title="改状态" aria-label={`状态：${COLUMN_NAMES[task.column]}`} onClick={(e) => onStatus(below(e.currentTarget))} data-testid="task-status">
       <span className="meta-dot" style={{ background: STATUS_DOT[task.column] }} />
       {COLUMN_NAMES[task.column]}
     </button>,
-  ];
+  );
   // 远程 (step 2): a copy runs in a project of another computer's; its name shows since 2026-11-09 (the user: 远程操控时要求
   // 能看到 task 属于哪个 project), when that computer says it (an older one does not).
   if (task.remote) {
     parts.push(
       <span key="where" className="meta-item static" title="模型调用和命令都在那台电脑上，用的是那边的项目文件夹" data-testid="task-remote-where">
-        <span className="remote-badge">远程</span>在 {task.remote.name} 上（{task.remote.account}）
+        在 {task.remote.name} 上（{task.remote.account}）
       </span>,
     );
     if (task.remote.project !== undefined)
@@ -280,7 +282,7 @@ export function TaskMeta({
   if (duty.length)
     parts.push(
       <button key="duty" type="button" className="meta-item" title={`值守开着：${duty.map((i) => i.title).join("、")}。到点（检查到有事）会在这个任务里开会话。点击看值守`} onClick={openDuty} data-testid="task-duty">
-        <span className="duty-chip">值守</span>
+        <MarkTag id="duty" label="值守" testId="task-duty-mark" />
         {duty.length > 1 ? `${duty.length} 项` : duty[0]!.title}
       </button>,
     );

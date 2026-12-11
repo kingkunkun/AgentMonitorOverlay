@@ -11,7 +11,7 @@ import { samePlace as sameReadPlace, type ReadPlace } from "../task/readPlace.js
 export interface Place {
   view: View;
   scope: Scope;
-  /** A task page's conversation: where it was read (task/readPlace), noted as it scrolls. */
+  /** A task's or 小队's page's conversation: where it was read (task/readPlace), noted as it scrolls. */
   scroll?: ReadPlace;
 }
 
@@ -23,6 +23,7 @@ const scopeKey = (s: Scope) => (s.kind === "all" ? "all" : `${s.kind}:${s.id}`);
 export function samePlace(a: Place, b: Place): boolean {
   if (a.view.kind !== b.view.kind || scopeKey(a.scope) !== scopeKey(b.scope)) return false;
   if (a.view.kind === "task" && b.view.kind === "task") return a.view.taskId === b.view.taskId && (a.view.sessionId ?? null) === (b.view.sessionId ?? null);
+  if (a.view.kind === "squad" && b.view.kind === "squad") return a.view.squadId === b.view.squadId && (a.view.sessionId ?? null) === (b.view.sessionId ?? null);
   return true;
 }
 
@@ -66,7 +67,9 @@ export function pickSession(s: NavState, taskId: string, sessionId: string): Nav
 /** How far the current place's conversation is read (only while it is that session's). */
 export function noteScroll(s: NavState, sessionId: string, scroll: ReadPlace): NavState {
   const cur = s.current;
-  if (!cur || cur.view.kind !== "task" || cur.view.sessionId !== sessionId || sameReadPlace(cur.scroll, scroll)) return s;
+  // A 小队's page opened without one shows its 领队's (R4-32).
+  const here = cur?.view.kind === "task" ? cur.view.sessionId === sessionId : cur?.view.kind === "squad" && (cur.view.sessionId ?? sessionId) === sessionId;
+  if (!cur || !here || sameReadPlace(cur.scroll, scroll)) return s;
   return { ...s, current: { ...cur, scroll } };
 }
 

@@ -3,6 +3,7 @@ import { BACKGROUND_OUTPUT_LIMIT, DEFAULT_TRANSLATION_MODEL, TRANSLATION_PROFILE
 import { HostError } from "../../core/shared.js";
 import { Feature } from "../../core/feature.js";
 import { readChatSettings, writeChatSettings } from "../../runtime/chat-settings.js";
+import { PERSON } from "../../runtime/runtime.js";
 
 const TRANSLATION_MODEL_KEY = "translation.model";
 
@@ -62,6 +63,12 @@ export class CliFeature extends Feature<"gitReview"> {
     return { ...runtime, commands: [...studio, ...runtime.commands.filter((c) => !taken.has(c.name))] };
   }
 
+  async codexMode(sessionId: Id) {
+    const session = this.requireSession(sessionId);
+    if (session.runtime !== "codex" || !session.runtimeRef || !this.runtime.codexMode) throw new HostError("bad_request", "此会话不支持 Codex 模式");
+    return this.wrap(() => this.runtime.codexMode!(sessionId));
+  }
+
   async runCommand(sessionId: Id, body: unknown): Promise<SlashCommandResult> {
     const session = this.requireSession(sessionId);
     if (session.archivedAt) throw new HostError("read_only", "archived sessions cannot run commands");
@@ -73,7 +80,7 @@ export class CliFeature extends Feature<"gitReview"> {
     if (args.length > 20_000) throw new HostError("bad_request", "args are too long");
     if (name === REVIEW_COMMAND.name) throw new HostError("bad_request", "/review opens the Git Review window in the UI");
     if (!this.runtime.runCommand) throw new HostError("bad_request", "this Host cannot run commands");
-    return this.wrap(() => this.runtime.runCommand!(sessionId, name, args), "conflict");
+    return this.wrap(() => this.runtime.runCommand!(sessionId, name, args, { startOver: b.startOver === true, by: PERSON }), "conflict");
   }
 
   async stopBackground(sessionId: Id, taskId: string): Promise<void> {

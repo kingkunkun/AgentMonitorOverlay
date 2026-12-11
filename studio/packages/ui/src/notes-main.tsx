@@ -1,6 +1,6 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { ScratchpadApp } from "./scratchpad/ScratchpadApp.js";
+import { RecordsApp } from "./notes/RecordsApp.js";
 import { NotesSettingsApp } from "./notes/NotesSettingsApp.js";
 import { TrayMenu } from "./notes/TrayMenu.js";
 import { TodoApp } from "./todo/TodoApp.js";
@@ -9,6 +9,7 @@ import "@fontsource-variable/noto-serif-sc";
 import "@fontsource-variable/jetbrains-mono";
 // The controls the 便签 windows use (buttons, fields), then their own styles.
 import "./styles/base.css";
+import "./styles/codex-theme.css";
 import "./styles/controls.css";
 import "./shell/shell.css";
 import "./task/task.css";
@@ -34,6 +35,6 @@ const root = document.getElementById("root");
 if (!root) throw new Error("missing #root");
 createRoot(root).render(
   <StrictMode>
-    <WindowBoundary>{view === "settings" ? <NotesSettingsApp /> : view === "tray" ? <TrayMenu /> : view === "todo" ? <TodoApp /> : <ScratchpadApp />}</WindowBoundary>
+    <WindowBoundary>{view === "settings" ? <NotesSettingsApp /> : view === "tray" ? <TrayMenu /> : view === "todo" ? <TodoApp /> : <RecordsApp />}</WindowBoundary>
   </StrictMode>,
 );

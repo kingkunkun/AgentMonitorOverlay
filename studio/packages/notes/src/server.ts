@@ -1,11 +1,12 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { extname, join, normalize, resolve } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { Scratchpad, TodoLink, TodoOp, TodoView } from "@amo-studio/protocol";
 import { NotesError, type NotesStore } from "./store.js";
+import type { WorkbenchTheme } from "./workbench-theme.js";
 
 // The 便签 program's own small server (2026-10-23), on 127.0.0.1 with a token. It answers the few Host routes the
 // scratchpad window uses (so that window works unchanged against it), serves the UI build, and adds its own routes
@@ -21,6 +22,7 @@ export interface NotesShell {
   setOpenAtLogin(on: boolean): void;
   /** The windows take the zoom in the settings. */
   applyLook(): void;
+  recordTheme?(): WorkbenchTheme;
   openPath(path: string): Promise<void>;
   /** 待办 (2026-11-01): its copy and sync (todo.ts), its window, and 使用待办 turned on or off. */
   todo: { view(): TodoView; change(ops: TodoOp[]): TodoView; sync(): Promise<void>; link(id: string, link: TodoLink | null): TodoView; notify(): void };
@@ -107,7 +109,30 @@ async function json(req: IncomingMessage): Promise<Record<string, unknown>> {
   }
 }
 
-export function startNotesServer(o: { store: NotesStore; shell: NotesShell; uiDir: string; port?: number }): Promise<NotesServer> {
+/** The ports above 1023 Chromium will not open (the Fetch standard's 「bad port」 list): the relay's FETCH_BAD_PORTS, which a test compares. */
+export const BAD_PORTS: ReadonlySet<number> = new Set([1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080]);
+
+/**
+ * Listens on this computer only, on `port` or one the system picks — another one when that is a port Chromium refuses to
+ * open: this machine hands out 1024–15000, and at 1719 neither 便签 nor 待办 showed anything (R4-36, 2026-12-09: 1 of 200
+ * starts). The relay does the same.
+ */
+export async function listenLocal(server: Pick<Server, "listen" | "close" | "address" | "once" | "off">, port = 0): Promise<number> {
+  for (let tries = 0; ; tries++) {
+    await new Promise<void>((ok, fail) => {
+      server.once("error", fail);
+      server.listen(port, "127.0.0.1", () => {
+        server.off("error", fail);
+        ok();
+      });
+    });
+    const got = (server.address() as AddressInfo).port;
+    if (port || !BAD_PORTS.has(got) || tries >= 10) return got;
+    await new Promise<void>((done) => server.close(() => done()));
+  }
+}
+
+export async function startNotesServer(o: { store: NotesStore; shell: NotesShell; uiDir: string; port?: number }): Promise<NotesServer> {
   const { store, shell } = o;
   const token = randomBytes(24).toString("hex");
   const tokenBuf = Buffer.from(token);
@@ -115,6 +140,8 @@ export function startNotesServer(o: { store: NotesStore; shell: NotesShell; uiDi
   /** Studio's own (问题 #10): it is told to open a task, and gets none of the windows' events. */
   const studios = new Set<WebSocket>();
   let seq = 0;
+  /** When each was last told (its seq): a window whose socket opens later than what it read gets it then. */
+  const told = { scratchpad: 0, todo: 0 };
 
   const authorised = (req: IncomingMessage, url: URL): boolean => {
     const header = req.headers.authorization?.replace(/^Bearer\s+/i, "") ?? url.searchParams.get("token") ?? "";
@@ -123,7 +150,11 @@ export function startNotesServer(o: { store: NotesStore; shell: NotesShell; uiDi
   };
 
   const announce = (scratchpad: Scratchpad = store.scratchpad()) => {
-    const msg = JSON.stringify({ type: "scratchpad.updated", scratchpad, seq: ++seq });
+    const msg = JSON.stringify({ type: "scratchpad.updated", scratchpad, seq: (told.scratchpad = ++seq) });
+    for (const ws of sockets) ws.send(msg);
+  };
+  const announceTodo = (todo: TodoView) => {
+    const msg = JSON.stringify({ type: "todo.updated", todo, seq: (told.todo = ++seq) });
     for (const ws of sockets) ws.send(msg);
   };
   const changed = (s: Scratchpad) => {
@@ -170,6 +201,30 @@ export function startNotesServer(o: { store: NotesStore; shell: NotesShell; uiDi
     }
 
     // The program's own.
+    if (m === "GET" && p === "/api/notes/appearance") return send(res, 200, { theme: shell.recordTheme?.() ?? store.settings().theme });
+    if (m === "POST" && p === "/api/notes/files") {
+      const data = await readBody(req);
+      return send(res, 201, store.saveFile(data, url.searchParams.get("folder"), url.searchParams.get("name") ?? ""));
+    }
+    const file = /^\/api\/notes\/files\/(file-[a-f0-9-]+)$/.exec(p);
+    if (m === "GET" && file) {
+      const a = store.file(file[1]!, url.searchParams.get("folder"));
+      const data = readFileSync(a.path);
+      const filename = encodeURIComponent(a.name).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+      res.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "content-disposition": `attachment; filename*=UTF-8''${filename}`,
+        "x-content-type-options": "nosniff",
+        "cache-control": "no-store",
+      });
+      res.end(data);
+      return;
+    }
+    if (m === "GET" && p === "/api/notes/records") return send(res, 200, store.records());
+    if (m === "POST" && p === "/api/notes/records") return send(res, 201, store.saveRecord(await json(req)));
+    if (m === "POST" && p === "/api/notes/records/remove") return send(res, 200, store.removeRecords(await json(req)));
+    const record = /^\/api\/notes\/records\/([a-z0-9-]+)$/.exec(p);
+    if (m === "PATCH" && record) return send(res, 200, store.saveRecord(await json(req), record[1]!));
     if (m === "GET" && p === "/api/notes") return send(res, 200, notesInfo());
     if (m === "PATCH" && p === "/api/notes/settings") {
       const body = await json(req);
@@ -275,7 +330,7 @@ export function startNotesServer(o: { store: NotesStore; shell: NotesShell; uiDi
       res.end("not found");
       return;
     }
-    res.writeHead(200, { "content-type": MIME[extname(file).toLowerCase()] ?? "application/octet-stream", "cache-control": rel === "index.html" ? "no-store" : "public, max-age=3600" });
+    res.writeHead(200, { "content-type": MIME[extname(file).toLowerCase()] ?? "application/octet-stream", "cache-control": extname(file) === ".html" ? "no-store" : "public, max-age=3600" });
     res.end(readFileSync(file));
   }
 
@@ -308,29 +363,26 @@ export function startNotesServer(o: { store: NotesStore; shell: NotesShell; uiDi
       }
       sockets.add(ws);
       ws.on("close", () => sockets.delete(ws));
+      // A window reads the state, then opens its socket with the seq it read (`since`, as with the Host). What was told in
+      // between went to nobody: 待办 stayed at 同步中 until the next sync, 10 s later (R4-36, 2026-12-09).
+      const since = Number(url.searchParams.get("since") ?? seq);
+      if (told.scratchpad > since) ws.send(JSON.stringify({ type: "scratchpad.updated", scratchpad: store.scratchpad(), seq: told.scratchpad }));
+      if (told.todo > since) ws.send(JSON.stringify({ type: "todo.updated", todo: shell.todo.view(), seq: told.todo }));
     });
   });
 
-  return new Promise((ok, fail) => {
-    server.once("error", fail);
-    server.listen(o.port ?? 0, "127.0.0.1", () => {
-      const { port } = server.address() as AddressInfo;
-      ok({
-        url: `http://127.0.0.1:${port}`,
-        token,
-        announce: () => announce(),
-        announceTodo: (view) => {
-          const msg = JSON.stringify({ type: "todo.updated", todo: view, seq: ++seq });
-          for (const ws of sockets) ws.send(msg);
-        },
-        studioLinked: () => studios.size > 0,
-        close: () =>
-          new Promise<void>((done) => {
-            for (const ws of [...sockets, ...studios]) ws.terminate();
-            wss.close();
-            server.close(() => done());
-          }),
-      });
-    });
-  });
+  const port = await listenLocal(server, o.port);
+  return {
+    url: `http://127.0.0.1:${port}`,
+    token,
+    announce: () => announce(),
+    announceTodo,
+    studioLinked: () => studios.size > 0,
+    close: () =>
+      new Promise<void>((done) => {
+        for (const ws of [...sockets, ...studios]) ws.terminate();
+        wss.close();
+        server.close(() => done());
+      }),
+  };
 }

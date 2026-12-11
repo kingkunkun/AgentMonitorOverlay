@@ -272,9 +272,9 @@ function build(id) {
     if (byPath && byName) forwardPackage(name, from, app);
   }
 
-  if (bundledRelay && spec.packages.includes("relay-app")) {
-    const client = join(studio, "release", "relay-local", "client");
-    if (!existsSync(join(client, "manifest.json"))) throw new Error("先执行 node scripts/relay-release.mjs --out release/relay-local，编译 Work中转界面");
+  if (spec.programs.includes("studio") || (bundledRelay && spec.packages.includes("relay-app"))) {
+    const client = bundledRelay ? join(studio, "release", "relay-local", "client") : join(studio, "packages", "relay-app", "client");
+    if (!existsSync(join(client, "index.html"))) throw new Error(bundledRelay ? "先执行 node scripts/relay-release.mjs --out release/relay-local，编译 Work中转界面" : "先执行 npm run build，编译 Work中转界面");
     cpSync(client, join(app, "packages", "relay-app", "client"), { recursive: true });
   }
   // 3. The launcher: this exe's own program, or the one --amo-app= names (only programs that are in this download).
@@ -285,6 +285,16 @@ function build(id) {
       "// Written by scripts/package-portable.mjs: which program this exe runs — its own, or the one --amo-app=<id> names.",
       `const MAINS = ${JSON.stringify(mains)};`,
       'const asked = process.argv.find((a) => a.startsWith("--amo-app="))?.slice("--amo-app=".length);',
+      ...((mains.studio && mains.relay) ? [
+        '// The bundled relay can also be launched without a running Studio; use the same local settings directory.',
+        'if (asked === "relay" && !process.env.AMO_STUDIO_DATA_DIR) {',
+        '  const { app } = await import("electron");',
+        '  const { dirname } = await import("node:path");',
+        '  const { platformDataDir, resolveDataDir } = await import("./packages/app/dist/paths.js");',
+        '  const studioRoot = app.getAppPath();',
+        '  process.env.AMO_STUDIO_DATA_DIR = resolveDataDir({ env: process.env, portableDir: dirname(process.execPath), studioRoot, platformDataDir: platformDataDir(studioRoot, process.env) }).dataDir;',
+        '}',
+      ] : []),
       `await import(\`./\${MAINS[asked] ?? MAINS[${JSON.stringify(id)}]}\`);`,
       "",
     ].join("\n"),

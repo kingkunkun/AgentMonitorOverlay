@@ -2,15 +2,17 @@ import { EventEmitter } from "node:events";
 import { Cooperation } from "./core/cooperation.js";
 import { BuildJob } from "./core/build-job.js";
 import { ChatPresets } from "./core/chat-presets.js";
-import type { HostErrorCode, HostEvent, Id, ModelProfile, Session, StateSnapshot, Task, Topic, Workspace } from "@amo-studio/protocol";
+import type { HostErrorCode, HostEvent, Id, ModelProfile, Session, SessionItem, StateSnapshot, Task, Topic, Workspace } from "@amo-studio/protocol";
 import { isCommon } from "@amo-studio/protocol";
-import { type HostEventInput, type Store } from "./store/store.js";
+import { type HostEventInput, type SessionItemInput, type Store } from "./store/store.js";
 import type { SessionRuntimeApi } from "./runtime/runtime.js";
 import type { CredentialReader, CredentialStore } from "./runtime/credentials.js";
 import type { TerminalLauncher } from "./terminal/launcher.js";
 import type { ChannelRegistry } from "./runtime/channels.js";
 import type { DshRuntime } from "./runtime/dsh/dsh-runtime.js";
 import { DshFeature } from "./features/dsh/service.js";
+import type { AgyRuntime } from "./runtime/agy/agy-runtime.js";
+import { AgyFeature } from "./features/agy/service.js";
 import { ProjectsFeature } from "./features/projects/service.js";
 import { CompanyFeature } from "./features/company/service.js";
 import { DownloadsFeature } from "./features/downloads/service.js";
@@ -41,10 +43,19 @@ import { TeamRelayFeature } from "./features/teamrelay/service.js";
 import { IssuesFeature } from "./features/issues/service.js";
 import { DutyFeature } from "./features/duty/service.js";
 import { DeliveryFeature } from "./features/delivery/service.js";
+import { TracksFeature } from "./features/tracks/service.js";
+import { ReviewProgressFeature } from "./features/reviewprogress/service.js";
+import { WhiteboardFeature } from "./features/whiteboard/service.js";
+import { DeskFeature } from "./features/desk/service.js";
+import { PendingFeature } from "./features/pending/service.js";
+import { TitlesFeature } from "./features/titles/service.js";
+import { PermissionsFeature } from "./features/permissions/service.js";
 import { ChatFilesFeature } from "./features/chatfiles/service.js";
 import { CliFeature } from "./features/cli/service.js";
 import { DataFeature } from "./features/datamgmt/service.js";
+import { RetentionFeature } from "./features/retention/service.js";
 import { StatsFeature } from "./features/stats/service.js";
+import { AccountsFeature } from "./features/accounts/service.js";
 import { ChannelsFeature } from "./features/channels/service.js";
 import { MaintenanceFeature } from "./features/maintenance/service.js";
 import { RemoteFeature } from "./features/remote/service.js";
@@ -53,6 +64,7 @@ import { RuntimeRouter } from "./runtime/runtime.js";
 import { TeamLink } from "./core/teamlink.js";
 import type { Feature, FeatureName } from "./core/feature.js";
 import { HostError, type HostServiceEvents } from "./core/shared.js";
+import { step } from "./core/stalls.js";
 
 // The composition root behind the Host API: the store, the runtimes and the event stream, the helpers every feature
 // shares, and one object per feature (features/<name>/). HTTP routes and MCP tools call into the features.
@@ -68,6 +80,8 @@ export class HostService extends EventEmitter<HostServiceEvents> {
   readonly config: ConfigFeature = new ConfigFeature(this);
   /** Claude 多账号 (2026-11-03): the Claude subscription's accounts, signing in and switching. */
   readonly claudeAccounts: ClaudeAccountsFeature = new ClaudeAccountsFeature(this);
+  /** 多账号 (R4-9): which account of the Claude and Gemini subscriptions is in use, told to every window. */
+  readonly accounts: AccountsFeature = new AccountsFeature(this);
   readonly tasks: TasksFeature = new TasksFeature(this);
   readonly topics: TopicsFeature = new TopicsFeature(this);
   readonly sessions: SessionsFeature = new SessionsFeature(this);
@@ -92,9 +106,12 @@ export class HostService extends EventEmitter<HostServiceEvents> {
   readonly chatFiles: ChatFilesFeature = new ChatFilesFeature(this);
   readonly cli: CliFeature = new CliFeature(this);
   readonly data: DataFeature = new DataFeature(this);
+  /** 保留时间 (R4-19): 自动归档, 自动删除, Claude's own days. */
+  readonly retention: RetentionFeature = new RetentionFeature(this);
   readonly stats: StatsFeature = new StatsFeature(this);
   readonly channels: ChannelsFeature = new ChannelsFeature(this);
   readonly dsh: DshFeature = new DshFeature(this);
+  readonly agy: AgyFeature = new AgyFeature(this);
   readonly maintenance: MaintenanceFeature = new MaintenanceFeature(this);
   /**
    * The AMO platform's login and this computer's device (2026-11-05, plans/host-structure.md 8a): 远程, 会话里用中转 and
@@ -112,6 +129,18 @@ export class HostService extends EventEmitter<HostServiceEvents> {
   readonly duty: DutyFeature = new DutyFeature(this);
   /** 交付值守 (2026-11-13): commit, APK and iOS delivery on a timer, registered below as duty jobs. */
   readonly delivery: DeliveryFeature = new DeliveryFeature(this);
+  readonly tracks: TracksFeature = new TracksFeature(this);
+  /** 审阅进度 (2026-11-16): which of a session's replies the person has looked at, and which they marked 审过. */
+  readonly reviewProgress: ReviewProgressFeature = new ReviewProgressFeature(this);
+  /** 白板 (2026-11-16): a session's working board, written by its AI, annotated by the person. */
+  readonly whiteboard: WhiteboardFeature = new WhiteboardFeature(this);
+  readonly desk: DeskFeature = new DeskFeature(this);
+  /** 待我处理 (2026-11-24): 协作's and this computer's own, gathered; the patrol that wakes 主控 for what is new. */
+  readonly pending: PendingFeature = new PendingFeature(this);
+  /** 自动命名 (2026-12-01): a weak model names sessions and tasks after their first turn, or from a session's ⋯. */
+  readonly titles: TitlesFeature = new TitlesFeature(this);
+  /** 审批规则 (R5-3, 2026-12-09): commands the person lets models run without asking. */
+  readonly permissions: PermissionsFeature = new PermissionsFeature(this);
   /** The runtimes of this computer, plus "remote" for copies of tasks paired devices granted it (远程 step 2). */
   readonly runtime: SessionRuntimeApi;
 
@@ -126,24 +155,35 @@ export class HostService extends EventEmitter<HostServiceEvents> {
       commonDir?: string;
       /** The person's Claude Code config dir (设置 → 模型 shows whether it holds a login); default theirs, ~/.claude. */
       localClaudeHome?: string;
+      /** Studio's own Claude config dir (third-party channels run on it). */
+      claudeHome?: string;
       /** The person's Claude Code config file (~/.claude.json, or in their CLAUDE_CONFIG_DIR): MCP 设置 reads their servers there. */
       claudeConfigFile?: string;
       /** The Codex home its app-servers run with (tests: a stand-in); default CODEX_HOME or ~/.codex. 设置 → 模型 reads GPT's address there. */
       codexHome?: string;
+      /** Explicit native meter locations in production; test Hosts never fall back to the developer's personal data. */
+      meterPaths?: import("./features/stats/meters.js").MeterPaths;
       /** Claude 多账号: the Claude runtime's accounts (one for the person's own dir when absent). */
       claudeAccounts?: ClaudeAccounts;
       /** The person's own model channels (设置 → 模型); `profiles` is its list. */
       channels?: ChannelRegistry;
+      recheckGemini?: (profileId: string) => Promise<import("@amo-studio/protocol").ProfileChoices>;
+      neonWelcomeTip?: () => Promise<string | null>;
       translateText?: (profile: ModelProfile, model: string, input: import("@amo-studio/protocol").TranslationRequest) => Promise<string>;
       /** DeepSeek on a DSH clone (stage 17): 设置 → 模型 →「检查」 runs through it. */
       dsh?: DshRuntime;
       /** Refreshes Cage-wide anonymized Claude Code token usage when 设置 → 统计 opens (never touches Cage credentials). */
       syncCageStats?: () => Promise<unknown>;
+      /** Gemini on Antigravity (2026-11-24): 设置 → 模型 →「检查」「登录 Google 账号」 run through it. */
+      agy?: AgyRuntime;
       /** Restarts a Codex profile's app-server so it picks up a channel's new address or key; false while it is busy. */
       restartProfileServer?: (profileId: Id) => Promise<boolean>;
     } = {},
   ) {
     super();
+    // Each feature that follows the Host's events listens once, for as long as the Host runs: their number grows with the
+    // features, not with use. 审批规则 (R5-3, 2026-12-09) made it 11 and Node warned of a leak in the Host's log.
+    this.setMaxListeners(30);
     // "remote" (copies of tasks paired devices granted this computer) is one more runtime of the router; a single runtime
     // (tests) gets a router around it first.
     const router = runtime instanceof RuntimeRouter ? runtime : RuntimeRouter.around(store, runtime);
@@ -152,11 +192,18 @@ export class HostService extends EventEmitter<HostServiceEvents> {
     router.on("event", (e) => this.emit("event", e));
     router.on("log", (line) => this.log(line));
     this.config.watchClaudeAccounts();
+    this.agy.watch();
+    this.accounts.watch();
     this.tasks.ensureStructure();
     this.company.watch();
+    // 本机的事项 (2026-11-25): before the inbox starts sending what the last Host left, so their receipts follow.
+    this.collab.matters.watch();
+    this.collab.watchPending();
     this.sessions.watchReports();
     this.collab.watchAnswers();
     this.tasks.watchColumns();
+    this.titles.watchFirstTurns();
+    this.permissions.watch();
     this.duty.registerCheck(this.issues.dutyCheck());
     for (const job of this.delivery.jobs()) this.duty.register(job);
     // 交付值守默认打开（2026-11-13，the user: 不用每次提醒我打包）：只在第一次出现时打开，之后沿用设置页里的开关。
@@ -164,6 +211,8 @@ export class HostService extends EventEmitter<HostServiceEvents> {
       const item = this.duty.items().find((i) => i.id === id);
       if (item && item.createdAt === item.updatedAt) this.duty.update(id, { enabled: true });
     }
+    this.desk.watch();
+    this.data.resume();
   }
 
   /** The common space: where tasks without a project, the scheduler and topic sessions without a project run. */
@@ -180,6 +229,7 @@ export class HostService extends EventEmitter<HostServiceEvents> {
       tasks: this.store.listTasks(),
       sessions: this.store.listSessions(),
       profiles: this.allProfiles(),
+      ...(this.desk.enabled() ? { squads: this.desk.squads.views() } : {}),
       eventSeq: this.store.lastEventSeq(),
     };
   }
@@ -258,15 +308,32 @@ export class HostService extends EventEmitter<HostServiceEvents> {
       if (err instanceof HostError) throw err;
       const e = err as { code?: string; message?: string };
       // Runtimes mark the errors that are the caller's (a command Studio refuses, a background command not found).
-      const code: HostErrorCode = e.code === "read_only" || e.code === "bad_request" || e.code === "not_found" ? e.code : fallback;
+      const code: HostErrorCode = e.code === "read_only" || e.code === "bad_request" || e.code === "not_found" || e.code === "memory_gone" ? e.code : fallback;
       throw new HostError(code, e.message ?? String(err));
     }
   }
 
   publish(event: HostEventInput): HostEvent {
     const persisted = this.store.appendEvent(event);
-    this.emit("event", persisted);
+    this.store.afterCommit(() => step(`event ${event.type}`, () => this.emit("event", persisted)));
     return persisted;
+  }
+
+  /** Studio's own row in a session, and its event, in one commit (R4-18). */
+  appendItem(input: SessionItemInput): SessionItem {
+    return this.store.transaction(() => {
+      const item = this.store.appendItem(input);
+      this.publish({ type: "item.appended", item });
+      return item;
+    });
+  }
+
+  replaceItem(next: SessionItem): SessionItem {
+    return this.store.transaction(() => {
+      const item = this.store.replaceItem(next);
+      this.publish({ type: "item.updated", item });
+      return item;
+    });
   }
 
   /** A failure outside any request (bin.ts catches it and keeps running): the windows show it once. */

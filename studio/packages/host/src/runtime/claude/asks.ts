@@ -15,7 +15,7 @@ const QUESTIONS_DISMISSED =
 const PLAN_DISMISSED = "The user closed the plan review in WorkStudio without approving the plan. Stay in plan mode: do not edit files or run commands; wait for the user's next message.";
 // 2026-11-09 (the user: a read-only review session another session opened 「先让我审了一遍计划，然后又在会话里重复了一遍」):
 // session_start's read-only is Claude's plan mode, whose prompt ends the work with ExitPlanMode. Nobody reviews a plan
-// there — the last reply goes back to the session that opened it — and approving would leave plan mode for 每次询问.
+// there — the last reply goes back to the session that opened it — and approving would leave plan mode for the default permission.
 export const PEER_PLAN_DECLINED =
   "No plan review here: another AMO session opened this session read-only (Claude's plan mode), and your last reply goes back to it. Do not call ExitPlanMode again and do not ask to leave plan mode. Stay read-only and write your result as your final reply now.";
 const planRevision = (feedback: string) =>
@@ -30,11 +30,13 @@ export class ClaudeAsks {
     live: Live,
     toolName: string,
     toolInput: Record<string, unknown>,
-    ctx: { signal: AbortSignal; toolUseID?: string; title?: string; description?: string },
+    ctx: { signal: AbortSignal; toolUseID?: string; title?: string; description?: string; blockedPath?: string; suppressAlwaysAllowRule?: boolean; defaultToNo?: boolean; matchedAskRule?: unknown },
   ): Promise<PermissionResult> {
     const input = toolInput;
     if (toolName === "AskUserQuestion") {
       const questions = askedQuestions(input);
+      const gate = questions.length ? this.core.askGate?.(sessionId) : null;
+      if (gate) return Promise.resolve({ behavior: "deny", message: gate });
       if (questions.length) return this.askQuestion(sessionId, live, { kind: "ask", input, questions }, { source: "claude-ask", questions }, ctx);
     }
     if (toolName === "ExitPlanMode") {
@@ -46,12 +48,15 @@ export class ClaudeAsks {
     const approvalId = ctx.toolUseID ?? randomUUID();
     const kind: ApprovalKind = toolName === "Bash" || toolName === "PowerShell" ? "command" : /^(Edit|Write|MultiEdit|NotebookEdit)$/.test(toolName) ? "fileChange" : "permissions";
     const summary = String(input.command ?? input.file_path ?? input.notebook_path ?? ctx.title ?? toolName);
-    const detail = ctx.description ?? (typeof input.description === "string" ? input.description : undefined);
-    const item = this.core.appendItem(
-      sessionId,
-      { type: "approval", approvalId, kind, summary, ...(detail ? { detail } : {}), state: "pending" },
-      { method: "canUseTool", ...(ctx.toolUseID ? { itemId: ctx.toolUseID } : {}) },
-    );
+    // An AMO tool's own words on what the call changes come first (project_remove: the tasks that go with it).
+    const detail = this.core.approvalNote?.(sessionId, toolName, input) ?? ctx.description ?? (typeof input.description === "string" ? input.description : undefined);
+    const raw = { method: "canUseTool", ...(ctx.toolUseID ? { itemId: ctx.toolUseID } : {}) };
+    const rules = kind === "command" && this.rulesMayAnswer(sessionId, live, input, ctx) ? this.core.approvalRules?.({ sessionId, approvalId, kind, text: String(input.command), shell: toolName === "Bash" ? "bash" : "powershell" }) : null;
+    if (rules) {
+      this.core.appendItem(sessionId, { type: "approval", approvalId, kind, summary, ...(detail ? { detail } : {}), state: "accepted", rules }, raw);
+      return Promise.resolve({ behavior: "allow", updatedInput: input });
+    }
+    const item = this.core.appendItem(sessionId, { type: "approval", approvalId, kind, summary, ...(detail ? { detail } : {}), state: "pending" }, raw);
     this.core.setStatus(sessionId, "awaiting-approval");
     return new Promise<PermissionResult>((resolve) => {
       live.approvals.set(approvalId, { itemId: item.id, input, toolUseId: ctx.toolUseID ?? null, resolve });
@@ -62,6 +67,17 @@ export class ClaudeAsks {
         this.afterWait(sessionId, live);
       });
     });
+  }
+
+  /**
+   * 审批规则 (R5-3) answer the plain asks only. Not in plan mode; not in auto, where what comes here is what the classifier
+   * stopped, and the SDK says no stored grant may answer that; not what the CLI marks as needing the person (a path
+   * outside the project, the person's own ask rule, a grant wider than the command).
+   */
+  private rulesMayAnswer(sessionId: Id, live: Live, input: Record<string, unknown>, ctx: { blockedPath?: string; suppressAlwaysAllowRule?: boolean; defaultToNo?: boolean; matchedAskRule?: unknown }): boolean {
+    const modes = [live.permissionMode, claudePermissionMode(this.core.requireSession(sessionId).options.permission)];
+    if (modes.includes("plan") || modes.includes("auto") || typeof input.command !== "string") return false;
+    return !ctx.blockedPath && !ctx.suppressAlwaysAllowRule && !ctx.defaultToNo && !ctx.matchedAskRule && !input.dangerouslyDisableSandbox;
   }
 
   /** A question item in place of the approval card; the canUseTool call resolves when the person answers. */
@@ -118,8 +134,9 @@ export class ClaudeAsks {
         settle({ state: "answered", answers: storedAnswers(pending.questions, reply.answers) });
       } else if (reply.action === "dismiss") {
         live.questions.delete(itemId);
-        pending.resolve({ behavior: "deny", message: QUESTIONS_DISMISSED });
-        settle({ state: "dismissed" });
+        // 不答了 with a reason (2026-11-27, the user: 「点击拒绝并且说出缘由」): the model reads why.
+        pending.resolve({ behavior: "deny", message: reply.reason ? `${QUESTIONS_DISMISSED} Their reason: ${reply.reason}` : QUESTIONS_DISMISSED });
+        settle({ state: "dismissed", ...(reply.reason ? { reason: reply.reason } : {}) });
       } else throw new Error(`questions take an answer, not ${reply.action}`);
     } else if (reply.action === "approve") {
       live.questions.delete(itemId);

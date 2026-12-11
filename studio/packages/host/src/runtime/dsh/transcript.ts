@@ -1,4 +1,5 @@
-import type { ApprovalKind, FileDiff, Id, SessionItem, ToolFields, ToolKind, ToolStatus } from "@amo-studio/protocol";
+import { resolve } from "node:path";
+import type { ApprovalKind, FileDiff, Id, PermissionShell, SessionItem, ToolFields, ToolKind, ToolStatus } from "@amo-studio/protocol";
 import type { DshTurnStats } from "./session-log.js";
 import { newId } from "../../store/store.js";
 import type { RuntimeCore } from "../runtime.js";
@@ -185,6 +186,17 @@ export class DshTranscript {
         // config_option_update, available_commands_update, plan…: nothing to show.
         return;
     }
+  }
+
+  /** The whole command of a shell call, for 审批规则 (R5-3); null for another tool. */
+  commandOf(toolCallId: string | undefined, toolCall?: { rawInput?: unknown }): { text: string; shell: PermissionShell | null; cwd?: string } | null {
+    const known = toolCallId ? this.tools.get(toolCallId) : undefined;
+    const input = (toolCall?.rawInput ?? known?.rawInput) as Record<string, unknown> | undefined;
+    // DSH's plain `shell` tool: which shell runs it on Windows was not found out (its terminal defaults to cmd.exe, whose
+    // reading rules do not follow): not by rules (the review of 2026-12-09).
+    if (!known || !DSH_SHELL_TOOLS.has(known.name) || known.name === "shell" || typeof input?.command !== "string") return null;
+    const cwd = str(input.workdir) || str(input.cwd);
+    return { text: input.command, shell: known.name === "bash" ? "bash" : "powershell", ...(cwd ? { cwd: resolve(this.cwd ?? "", cwd) } : {}) };
   }
 
   /** What an approval card shows for a tool call DSH wants to run with wider permissions. */

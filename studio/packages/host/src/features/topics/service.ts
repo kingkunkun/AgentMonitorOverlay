@@ -1,6 +1,7 @@
-import type { Id, NewSessionInput, Session, Task, Topic } from "@amo-studio/protocol";
+import type { Id, NewSessionInput, Session, Task, Topic, MessageSender } from "@amo-studio/protocol";
 import { isCommon, topicWorkspaceIds } from "@amo-studio/protocol";
 import { HostError, boundedText } from "../../core/shared.js";
+import { notPurging, purging } from "../../core/purging.js";
 import { Feature } from "../../core/feature.js";
 
 /** Topics (专题): their own sessions, archiving with their tasks. */
@@ -44,17 +45,18 @@ export class TopicsFeature extends Feature<"tasks"> {
   async unarchiveTopic(id: Id): Promise<{ topic: Topic; tasks: Task[] }> {
     const current = this.requireTopic(id);
     if (!current.archivedAt) return { topic: current, tasks: [] };
+    notPurging(this.store, id);
     const since = current.archivedAt;
     const topic = this.store.updateTopic(id, { archivedAt: null });
     this.publish({ type: "topic.upserted", topic });
     await this.f.tasks.unarchiveSessions(this.store.listSessions({ topicId: id }), since);
     const tasks: Task[] = [];
-    for (const t of this.store.listTasks().filter((x) => x.topicId === id && x.archivedAt && x.archivedAt >= since)) tasks.push(await this.f.tasks.unarchiveTask(t.id));
+    for (const t of this.store.listTasks().filter((x) => x.topicId === id && x.archivedAt && x.archivedAt >= since && !purging(this.store).has(x.id))) tasks.push(await this.f.tasks.unarchiveTask(t.id));
     return { topic: this.store.getTopic(id)!, tasks };
   }
 
   /** A topic session: runs in one of the topic's projects, or in the common space when none is named. */
-  async addTopicSession(topicId: Id, input: NewSessionInput): Promise<Session> {
+  async addTopicSession(topicId: Id, input: NewSessionInput, by?: MessageSender): Promise<Session> {
     const topic = this.requireLiveTopic(topicId);
     this.requireProfile(input.profileId);
     let workspace = this.commonWorkspace();
@@ -64,7 +66,7 @@ export class TopicsFeature extends Feature<"tasks"> {
       }
       workspace = this.requireLiveWorkspace(input.workspaceId);
     }
-    return this.f.tasks.startSession({ taskId: null, topicId: topic.id }, workspace, input);
+    return this.f.tasks.startSession({ taskId: null, topicId: topic.id }, workspace, input, by);
   }
 
   /** The topic a session works for: its own (topic session), or its task's. */

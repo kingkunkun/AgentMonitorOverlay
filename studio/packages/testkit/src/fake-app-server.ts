@@ -263,6 +263,7 @@ export async function startFakeAppServer(options: FakeAppServerOptions = {}): Pr
   const speedTiers = options.speedTiers ?? defaultProvider === "openai";
   const script = options.script ?? defaultTurnScript;
   const threads = new Map<string, FakeThread>();
+  const goals = new Map<string, { objective: string; status: string; tokenBudget: number | null; tokensUsed: number }>();
   const clients = new Set<Client>();
   const pending = new Map<number, PendingApproval>();
   const calls: FakeAppServer["calls"] = [];
@@ -514,6 +515,16 @@ export async function startFakeAppServer(options: FakeAppServerOptions = {}): Pr
       notify(t.id, "thread/started", { thread: threadView(t) });
       return threadResponse(t);
     },
+    "thread/goal/get": (_client, params) => ({ goal: goals.get(requireThread(params).id) ?? null }),
+    "thread/goal/set": (_client, params) => {
+      const id = requireThread(params).id, old = goals.get(id);
+      if (params.origin !== "user" || (!old && !params.objective)) throw rpcError(-32602, "missing objective or origin");
+      const goal = { objective: String(params.objective ?? old!.objective), status: String(params.status ?? "active"), tokenBudget: typeof params.tokenBudget === "number" ? params.tokenBudget : old?.tokenBudget ?? null, tokensUsed: 0 };
+      goals.set(id, goal);
+      notify(id, "thread/goal/updated", { threadId: id, turnId: null, goal });
+      return { goal };
+    },
+    "thread/goal/clear": (_client, params) => { const id = requireThread(params).id; goals.delete(id); notify(id, "thread/goal/cleared", { threadId: id }); return {}; },
     "thread/resume": (client, params) => {
       const t = requireThread(params);
       if (!t.turns.length) throw rpcError(-32600, `no rollout found for thread id ${t.id}`);
@@ -522,10 +533,22 @@ export async function startFakeAppServer(options: FakeAppServerOptions = {}): Pr
       for (const p of pending.values()) if (p.threadId === t.id) send(client, { id: p.requestId, method: p.method, params: p.params });
       return threadResponse(t);
     },
+    // codex-cli 0.172 (AMO MCP 瘦身, 2026-11-26): the last subscriber gone, the thread is unloaded (thread/closed to it).
+    "thread/unsubscribe": (client, params) => {
+      const t = threads.get(String(params.threadId));
+      if (!t) return { status: "notLoaded" };
+      if (!client.subscriptions.has(t.id)) return { status: "notSubscribed" };
+      client.subscriptions.delete(t.id);
+      if (!subscribers(t.id).length) setTimeout(() => send(client, { method: "thread/closed", params: { threadId: t.id } }), 5);
+      return { status: "unsubscribed" };
+    },
     "thread/fork": (client, params) => {
       const parent = requireThread(params);
       const t = newThread({ ...params, cwd: parent.cwd }, { forkedFromId: parent.id });
-      t.turns = parent.turns.map((turn) => ({ ...turn, items: [...turn.items] }));
+      // lastTurnId (codex-cli 0.162): through that turn, inclusive; the turns after it are left out.
+      const last = typeof params.lastTurnId === "string" ? parent.turns.findIndex((turn) => turn.id === params.lastTurnId) : -1;
+      if (typeof params.lastTurnId === "string" && last < 0) throw rpcError(-32602, `no turn ${params.lastTurnId}`);
+      t.turns = (last >= 0 ? parent.turns.slice(0, last + 1) : parent.turns).map((turn) => ({ ...turn, items: [...turn.items] }));
       client.subscriptions.add(t.id);
       notify(parent.id, "thread/started", { thread: threadView(t) }, [client]);
       return threadResponse(t);

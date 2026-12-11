@@ -4,9 +4,13 @@
 //   资料 (the platform's 账号 page): fetchProfile(), updateProfile() (+ profileProblem()), with the account's key
 export * from "./paths.js";
 export * from "./json.js";
+// A file or folder another program has open for a moment: renamePatiently(), whileHeld() (sync, short)
+export * from "./rename.js";
 export * from "./dpapi.js";
 export * from "./account.js";
 // This computer (device.json): readDevice(), ensureDevice(), setDeviceName(), for pairing devices (remote sessions)
 export * from "./device.js";
 export * from "./cooperation.js";
 export * from "./privacy.js";
+// 崩溃转储 (2026-11-10): every program's Crashpad, by the platform's channel: startCrashDumps(), crashDumpsChoice()
+export * from "./crash-dumps.js";

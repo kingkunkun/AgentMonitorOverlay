@@ -1,7 +1,7 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
-import type { ClaudeAccountsState, Session, Task, Workspace, Topic, StateSnapshot, StudioSettings } from "@amo-studio/protocol";
+import type { AccountUsage, AgyStatus, ClaudeAccountsState, Session, Task, Workspace, Topic, StateSnapshot, StudioSettings } from "@amo-studio/protocol";
 import { launchStudio, screenshot, type Studio } from "../support/studio.js";
 
 // 设置: the theme (dark, light, or following the system; remembered, shared with Focus), the common space, and how the
@@ -12,6 +12,35 @@ let studio: Studio | undefined;
 test.afterEach(async () => {
   await studio?.close();
   studio = undefined;
+});
+
+test("local account quota shows Codex and Gemini without an unsigned Claude entry", async ({}, info) => {
+  studio = await launchStudio({ env: { CLAUDE_CONFIG_DIR: join(info.outputDir, "unsigned-claude") } });
+  const { page, app } = studio;
+  const local = await studio.api<AccountUsage[]>("GET", "/api/usage");
+  expect(local.some((u) => u.profileId === "claude-subscription")).toBe(false);
+  const updatedAt = new Date().toISOString();
+  const resetsAt = new Date(Date.now() + 3 * 86400_000).toISOString();
+  const usage: AccountUsage = {
+    profileId: "gemini-antigravity", label: "Gemini", updatedAt,
+    windows: [{ label: "每周额度", usedPercent: 24, resetsAt }, { label: "5 小时额度", usedPercent: 60, resetsAt: null }],
+    note: "Google 未提供每日额度。",
+  };
+  await page.route(/\/api\/usage(?:\?|$)/, async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    const codex: AccountUsage = { profileId: "codex-default", label: "GPT", updatedAt, windows: [{ label: "每周", usedPercent: 32, resetsAt }], note: null };
+    await route.fulfill({ json: [...local.filter((u) => u.profileId !== usage.profileId), usage, codex], headers: { "access-control-allow-origin": "*" } });
+  });
+  await page.getByTestId("host-status").click();
+  await expect(page.getByTestId("usage-account").filter({ hasText: "Codex 个人" })).toContainText("剩 68%");
+  await expect(page.getByTestId("usage-account").filter({ hasText: "Claude" })).toHaveCount(0);
+  const card = page.getByTestId("usage-account").filter({ hasText: "Gemini" });
+  await expect(card.getByTestId("usage-window").filter({ hasText: "每周额度" })).toContainText("剩 76%");
+  await expect(card.getByTestId("usage-window").filter({ hasText: "5 小时额度" })).toContainText("剩 40%");
+  await expect(card.getByTestId("usage-reset")).toBeVisible();
+  await expect(card).toContainText("Google 未提供每日额度");
+  await expect(card.getByTestId("gemini-token-usage")).toContainText("本机 Gemini Token");
+  await screenshot(app, "settings", "gemini-quota", page);
 });
 
 const bg = (page: import("@playwright/test").Page) => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
@@ -153,8 +182,9 @@ test("the Claude subscription on the local Claude Code login: found in 设置, t
   // The local login is found (the stand-in here); there is nothing to choose and no token row.
   const own = dialog.locator('[data-testid="claude-account"][data-id="default"]');
   await expect(own).toContainText("已登录");
-  await expect(own).toContainText("✓ 正在使用");
-  await expect(own).toContainText(mine);
+  await expect(own).toHaveAttribute("data-current", "1");
+  await expect(own).toContainText("和终端共用");
+  await expect(own.getByTitle(mine, { exact: true })).toBeVisible();
   await expect(dialog.locator('[data-testid="credential"][data-id="claude-subscription"]')).toHaveCount(0);
   await screenshot(app, "stage-12", "S12-I-models-page", page);
   await page.keyboard.press("Escape");
@@ -179,7 +209,7 @@ test("the Claude subscription on the local Claude Code login: found in 设置, t
   await page.getByTestId("host-status").click();
 });
 
-test("Claude 多账号: a second account in 设置, the quota per account at the bottom left, and switching only when no session is at work (2026-11-03)", async ({}, info) => {
+test("Claude 多账号: a second account in 设置, the accounts at the bottom left (额度栏 A), and switching while a session runs (R4-9)", async ({}, info) => {
   const mine = join(info.outputDir, "my-claude");
   mkdirSync(mine, { recursive: true });
   const expiresAt = Date.now() + 365 * 24 * 3600_000;
@@ -193,6 +223,8 @@ test("Claude 多账号: a second account in 设置, the quota per account at the
   const added = await studio.api<ClaudeAccountsState>("POST", "/api/claude-accounts", { label: "工作号", signIn: false });
   const work = added.accounts.find((a) => a.label === "工作号")!;
   writeFileSync(join(work.dir, ".credentials.json"), login("sk-ant-oat01-e2e-local-work", "pro"));
+  // Its name at Claude, as `claude auth login` leaves it in the dir's .claude.json (2026-11-13: shown under 工作号).
+  writeFileSync(join(work.dir, ".claude.json"), JSON.stringify({ oauthAccount: { displayName: "Sam", emailAddress: "sam@example.com", planDisplayName: "Pro" } }));
   // Its records are the default account's.
   expect(lstatSync(join(work.dir, "projects")).isSymbolicLink()).toBe(true);
 
@@ -207,26 +239,240 @@ test("Claude 多账号: a second account in 设置, the quota per account at the
   await screenshot(app, "settings", "claude-accounts", page);
   await page.keyboard.press("Escape");
 
-  // A session on the default account; while it works, no switching.
+  // A session on the default account, at work. Folded, the subscription shows as one account does, plus 「2 个账号」.
   await studio.api("POST", "/api/tasks", { title: "多账号", workspaceId: ws.id, firstSession: { profileId: "claude-subscription", text: "[[slow]] hello mine" } });
   await page.getByTestId("host-status").click();
   const current = page.locator('[data-testid="usage-account"][data-current="1"]');
-  await expect(current).toContainText("正在使用");
+  const sub = page.locator('[data-testid="usage-sub"][data-profile="claude-subscription"]');
   await expect(current).toContainText("剩 63%");
-  await page.getByTestId("usage-others-toggle").click();
-  const other = page.locator(`[data-testid="usage-account"][data-account="${work.id}"]`);
+  await expect(page.getByTestId("usage-peak")).toHaveText("Claude 剩 63%");
+  await expect(sub.getByTestId("usage-sub-toggle")).toHaveText("2 个账号 ▸");
+  await expect(page.getByTestId("usage-opt")).toHaveCount(0);
+  await expect(sub.getByTestId("usage-sub-who")).toHaveCount(0);
+  await screenshot(app, "settings", "claude-accounts-usage-folded", page);
+  // Open: the one in use named on top, a row for each account, the one in use marked.
+  await sub.getByTestId("usage-sub-toggle").click();
+  await expect(sub.getByTestId("usage-sub-who")).toContainText("当前");
+  const other = page.locator(`[data-testid="usage-opt"][data-account="${work.id}"]`);
+  await expect(page.getByTestId("usage-opt")).toHaveCount(2);
+  await expect(page.locator('[data-testid="usage-opt"][data-current="1"]')).toContainText("当前");
   await expect(other).toContainText("工作号");
-  await expect(other.getByTestId("usage-switch")).toBeDisabled();
-  await expect(studio.api("PUT", "/api/claude-accounts/current", { id: work.id })).rejects.toThrow(/正在进行/);
-  await screenshot(app, "settings", "claude-accounts-usage-busy", page);
+  await expect(other).toContainText("切换");
+  await expect(other).toHaveAttribute("title", /工作号 · Sam · sam@example\.com · Pro/);
+  // A model's own weekly limit (the mock's Fable 每周) only once 设置 → 额度 turns it on.
+  await expect(current.getByTestId("usage-window")).toHaveCount(2);
+  await page.getByRole("button", { name: "设置" }).click();
+  await dialog.getByRole("tab", { name: "额度" }).click();
+  const fable = dialog.locator('[data-testid="quota-row"][data-id="claude-subscription"]').getByTestId("quota-model-weekly");
+  await expect(fable).not.toBeChecked();
+  await expect(dialog.locator('[data-testid="quota-row"][data-id="claude-subscription"]')).toContainText("Fable 每周");
+  await screenshot(app, "settings", "quota-fable-switch", page);
+  await fable.click();
+  await expect(fable).toBeChecked();
+  await page.keyboard.press("Escape");
+  await expect(current.getByTestId("usage-window")).toHaveCount(3);
+  await expect(current.getByTestId("usage-window").nth(2)).toContainText("Fable 每周");
+  await expect(current.getByTestId("usage-window").nth(2)).toContainText("剩 52%");
+  await expect(page.getByTestId("usage-peak")).toHaveText("Claude 剩 52%");
+  await screenshot(app, "settings", "claude-accounts-usage-fable", page);
 
-  // Once it is over, 切换 from the quota list; the session goes on under the work account.
+  // 切换 while the session works: at once; the session finishes its turn on the old account, said so, then nothing is.
+  await other.click();
+  await expect(current).toHaveAttribute("data-account", work.id, { timeout: 5_000 });
+  await expect(sub.getByTestId("usage-staying")).toHaveText("◐ 1 个会话还在「本机账号」上，这一轮做完就换过来");
+  await screenshot(app, "settings", "claude-accounts-usage-busy", page);
   await page.getByTestId("task-card").first().click();
   await expect(page.getByTestId("msg-agent").last()).toContainText("slow slow", { timeout: 60_000 });
-  await expect(other.getByTestId("usage-switch")).toBeEnabled({ timeout: 30_000 });
-  await other.getByTestId("usage-switch").click();
-  await expect(page.locator(`[data-testid="usage-account"][data-current="1"][data-account="${work.id}"]`)).toBeVisible();
+  await expect(sub.getByTestId("usage-staying")).toHaveCount(0, { timeout: 60_000 });
   await expect.poll(async () => (await studio!.api<StudioSettings>("GET", "/api/settings")).claudeAccounts.current).toBe(work.id);
   await screenshot(app, "settings", "claude-accounts-usage", page);
+  // R4-9: switched somewhere else (设置, another window), 左下角 follows at once, and a window starting again never names
+  // the account in use when its numbers were kept.
+  const inUse = page.locator('[data-testid="usage-account"][data-current="1"]');
+  await studio.api("PUT", "/api/claude-accounts/current", { id: "default" });
+  await expect(inUse).toHaveAttribute("data-account", "default", { timeout: 2_000 });
+  await expect(inUse).toHaveCount(1);
+  await page.evaluate((id) => {
+    const kept = JSON.parse(localStorage.getItem("amo.usage") ?? "[]") as AccountUsage[];
+    localStorage.setItem("amo.usage", JSON.stringify(kept.map((u) => (u.account ? { ...u, account: { ...u.account, current: u.account.id === id } } : u))));
+  }, work.id);
+  await page.addInitScript(() => {
+    const seen = new Set<string>();
+    (window as unknown as { seenInUse: Set<string> }).seenInUse = seen;
+    new MutationObserver(() => document.querySelectorAll('[data-testid="usage-account"][data-current="1"]').forEach((e) => seen.add(e.getAttribute("data-account") ?? ""))).observe(document, { subtree: true, childList: true, attributes: true });
+  });
+  await page.reload();
+  await expect(inUse).toHaveAttribute("data-account", "default");
+  expect(await page.evaluate(() => [...(window as unknown as { seenInUse: Set<string> }).seenInUse])).toEqual(["default"]);
+  await studio.api("PUT", "/api/claude-accounts/current", { id: work.id });
+  await expect(inUse).toHaveAttribute("data-account", work.id, { timeout: 2_000 });
+  // Folded again: kept over a reload.
+  await sub.getByTestId("usage-sub-toggle").click();
+  await expect(page.getByTestId("usage-opt")).toHaveCount(0);
+  await page.reload();
+  await expect(sub).toHaveAttribute("data-open", "0");
+  await expect(current).toHaveAttribute("data-account", work.id);
+
+  // Signed out (its login gone): not switched to, the row leads to 设置 → 模型 → Claude.
+  await studio.api("PUT", "/api/claude-accounts/current", { id: "default" });
+  rmSync(join(work.dir, ".credentials.json"));
+  await sub.getByTestId("usage-sub-toggle").click();
+  await page.getByTestId("usage-list").getByRole("button", { name: "刷新" }).click();
+  await expect(other).toContainText("! 没登录");
+  await other.click();
+  await expect(dialog.locator(`[data-testid="claude-account"][data-id="${work.id}"]`).getByTestId("claude-account-login")).toHaveText("登录");
+  await expect(dialog.locator('[data-testid="claude-account"][data-id="default"]')).toHaveAttribute("data-current", "1");
+  await page.keyboard.press("Escape");
+
+  // Signed in as the same account as the terminal's: one account, so 左下角 shows as with a single one; 设置 lists both sign-ins.
+  const same = JSON.stringify({ oauthAccount: { accountUuid: "u-1", displayName: "Mei", emailAddress: "mei@example.com", planDisplayName: "Max" } });
+  writeFileSync(join(work.dir, ".credentials.json"), login("sk-ant-oat01-e2e-local-work", "max"));
+  writeFileSync(join(work.dir, ".claude.json"), same);
+  const own = JSON.parse(readFileSync(join(mine, ".claude.json"), "utf8")) as Record<string, unknown>;
+  writeFileSync(join(mine, ".claude.json"), JSON.stringify({ ...own, ...(JSON.parse(same) as object) }));
+  await page.getByTestId("usage-list").getByRole("button", { name: "刷新" }).click();
+  await expect(page.getByTestId("usage-sub")).toHaveCount(0);
+  await expect(page.getByTestId("usage-account").first()).toContainText("剩 63%");
+  await page.getByRole("button", { name: "设置" }).click();
+  await dialog.getByRole("tab", { name: "模型" }).click();
+  await expect(dialog.getByTestId("claude-account")).toHaveCount(1);
+  await expect(dialog.getByTestId("account-signin")).toHaveCount(2);
+  await expect(dialog.locator('[data-testid="account-signin"][data-id="default"]')).toContainText("正在用这一份");
+  await dialog.locator(`[data-testid="account-signin"][data-id="${work.id}"]`).getByTestId("account-more").click();
+  await expect(page.getByTestId("account-menu").getByRole("menuitem")).toHaveText(["改用这一份", "重新登录", "改名", "删除"]);
+  await screenshot(app, "settings", "claude-accounts-same", page);
+  await page.keyboard.press("Escape");
+});
+
+// R4-9, the user: 多账号可折叠，折叠后就和平时单账号的显示一样，但是可以展开. Claude and Gemini each by themselves.
+test("多账号: Claude and Gemini fold each by themselves, in a narrow column too (额度栏 A)", async ({}, info) => {
+  const mine = join(info.outputDir, "my-claude");
+  mkdirSync(mine, { recursive: true });
+  const login = (token: string) => JSON.stringify({ claudeAiOauth: { accessToken: token, refreshToken: `${token}-r`, expiresAt: Date.now() + 365 * 24 * 3600_000, scopes: ["user:inference", "user:profile"], subscriptionType: "max" } });
+  writeFileSync(join(mine, ".credentials.json"), login("sk-ant-oat01-e2e-local"));
+  studio = await launchStudio({ env: { CLAUDE_CONFIG_DIR: mine }, agy: true });
+  const { page, app } = studio;
   await page.getByTestId("host-status").click();
+  const claude = page.locator('[data-testid="usage-sub"][data-profile="claude-subscription"]');
+  const gemini = page.locator('[data-testid="usage-sub"][data-profile="agy-gemini"]');
+  await expect(page.getByTestId("usage-list")).toContainText("剩 91%", { timeout: 30_000 });
+  const windowsOf = (n: number) => page.getByTestId("usage-account").nth(n).locator(".usage-acct-body").evaluate((e) => e.getBoundingClientRect().height);
+  const before = await windowsOf(0);
+  await screenshot(app, "settings", "accounts-one", page);
+
+  for (const label of ["工作号", "上海工作室共用的备用订阅账号（二组）"]) {
+    const added = await studio.api<ClaudeAccountsState>("POST", "/api/claude-accounts", { label, signIn: false });
+    const dir = added.accounts.find((a) => a.label === label)!.dir;
+    writeFileSync(join(dir, ".credentials.json"), login(`sk-ant-oat01-e2e-${added.accounts.length}`));
+  }
+  const g = await studio.api<AgyStatus>("POST", "/api/agy/accounts", { label: "Gemini 工作号", signIn: false });
+  await studio.api("POST", `/api/agy/accounts/${g.accounts.find((a) => !a.isDefault)!.id}/login`, {});
+  await expect(claude.getByTestId("usage-sub-toggle")).toHaveText("3 个账号 ▸");
+  await expect(gemini.getByTestId("usage-sub-toggle")).toHaveText("2 个账号 ▸");
+  // Folded, no taller than with one account.
+  expect(await windowsOf(0)).toBe(before);
+  await expect.poll(async () => (await studio!.api<AgyStatus>("GET", "/api/agy")).accounts.every((a) => a.login?.state !== "running")).toBe(true);
+  await page.getByTestId("usage-list").getByRole("button", { name: "刷新" }).click();
+  await expect(page.getByTestId("usage-list").getByRole("button", { name: "刷新" })).toBeVisible({ timeout: 30_000 });
+  await screenshot(app, "settings", "accounts-folded", page);
+  await claude.getByTestId("usage-sub-toggle").click();
+  await expect(claude.getByTestId("usage-opt")).toHaveCount(3);
+  await expect(gemini.getByTestId("usage-opt")).toHaveCount(0);
+  await screenshot(app, "settings", "accounts-open", page);
+  await page.reload();
+  await expect(claude).toHaveAttribute("data-open", "1");
+  await expect(gemini).toHaveAttribute("data-open", "0");
+  await gemini.getByTestId("usage-sub-toggle").click();
+  await gemini.getByTestId("usage-opt").filter({ hasText: "Gemini 工作号" }).click();
+  await expect(gemini.getByTestId("usage-sub-who")).toContainText("Gemini 工作号");
+  await expect(claude.locator('[data-testid="usage-opt"][data-current="1"]')).toHaveAttribute("data-account", "default");
+  await expect(page.getByTestId("usage-list").getByRole("button", { name: "刷新" })).toBeVisible({ timeout: 30_000 });
+  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "dark"));
+  await screenshot(app, "settings", "accounts-open-dark", page);
+  // The narrowest left column: every row still on one line.
+  const nav = page.locator(".nav-footer");
+  await nav.evaluate((e) => ((e as HTMLElement).style.width = "180px"));
+  for (const h of await page.getByTestId("usage-opt").evaluateAll((l) => l.map((e) => e.scrollHeight))) expect(h).toBeLessThanOrEqual(27);
+  await screenshot(app, "settings", "accounts-narrow-dark", page);
+  await page.getByRole("button", { name: "设置" }).click();
+  const dialog = page.getByRole("dialog", { name: "设置" });
+  await dialog.getByRole("tab", { name: "模型" }).click();
+  await dialog.locator('[data-testid="channel-nav"][data-id="agy-gemini"]').click();
+  await expect(dialog.getByTestId("agy-account")).toHaveCount(2);
+  await screenshot(app, "settings", "accounts-settings-gemini-dark", page);
+});
+
+test("设置 in groups (R4-10): the arrows go through them all; 测试功能 lists the ones that are on, and one turned off on its own page stays in front", async () => {
+  studio = await launchStudio();
+  const { page, app } = studio;
+  await page.getByRole("button", { name: "设置" }).click();
+  const dialog = page.getByRole("dialog", { name: "设置" });
+  const tabs = (group: string) => dialog.getByRole("tablist", { name: group, exact: true }).getByRole("tab");
+  await expect(dialog.getByRole("tablist")).toHaveCount(4);
+  await expect(tabs("常用")).toHaveText(["界面", "任务", "项目与目录", "便签"]);
+  await expect(tabs("模型")).toHaveText(["模型", "子会话", "额度", "统计"]);
+  await expect(tabs("扩展与维护")).toHaveText(["功能", "MCP", "审批规则", "值守", "数据管理", "维护"]);
+  await expect(tabs("测试功能")).toHaveText(["总览"]);
+
+  // From one group into the next, and round from the first to the last.
+  await tabs("常用").filter({ hasText: "便签" }).click();
+  await page.keyboard.press("ArrowDown");
+  await expect(tabs("模型").first()).toBeFocused();
+  await expect(tabs("模型").first()).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("ArrowUp");
+  await expect(tabs("常用").last()).toBeFocused();
+  await tabs("常用").first().click();
+  await page.keyboard.press("ArrowUp");
+  await expect(tabs("测试功能").first()).toBeFocused();
+  await expect(dialog.getByRole("region", { name: "测试功能" })).toBeVisible();
+
+  // One that is off is read about from 总览, without a tab of its own; turned on there it gets one, turned off it stays in front.
+  const detail = dialog.getByTestId("experimental-detail");
+  const kept = async () => (await studio!.api<{ experimentalFeatures: string[] }>("GET", "/api/settings")).experimentalFeatures;
+  await dialog.getByTestId("experimental-whiteboard-open").click();
+  await expect(detail).toContainText("只在上面写批注");
+  await expect(tabs("测试功能")).toHaveText(["总览"]);
+  await expect(tabs("测试功能").first()).toHaveAttribute("aria-selected", "true");
+  await detail.getByTestId("experimental-whiteboard").check();
+  await expect(tabs("测试功能")).toHaveText(["总览", "白板"]);
+  await expect(tabs("测试功能").last()).toHaveAttribute("aria-selected", "true");
+  await expect.poll(kept).toEqual(["whiteboard"]);
+  await detail.getByTestId("experimental-whiteboard").uncheck();
+  await expect(tabs("测试功能")).toHaveText(["总览"]);
+  await expect.poll(kept).toEqual([]);
+  await expect(detail).toContainText("只在上面写批注");
+  await detail.getByTestId("experimental-back").click();
+  await expect(detail).toHaveCount(0);
+
+  // All on: the order agreed, whatever the order they were turned on in; light, dark, and the smallest window.
+  for (const id of ["panorama", "desk", "tracks", "review-progress", "whiteboard"]) {
+    await dialog.getByTestId(`experimental-${id}`).check();
+    await expect(dialog.getByTestId(`experimental-${id}`)).toBeEnabled();
+  }
+  await expect(tabs("测试功能")).toHaveText(["总览", "脉络", "白板", "审阅进度", "工作台", "全景"]);
+  const shot = async (name: string) => {
+    for (const theme of ["light", "dark"]) {
+      await page.evaluate((t) => document.documentElement.setAttribute("data-theme", t), theme);
+      await page.waitForTimeout(200);
+      await screenshot(app, "settings", `groups-${name}${theme === "dark" ? "-dark" : ""}`, page);
+    }
+  };
+  await shot("overview");
+  await tabs("测试功能").filter({ hasText: "工作台" }).click();
+  await expect(detail.getByTestId("desk-folder-path")).toBeVisible();
+  await shot("desk");
+  await tabs("测试功能").filter({ hasText: "脉络" }).click();
+  await shot("tracks");
+  await page.evaluate(() => localStorage.setItem("amo.settings.size", JSON.stringify({ w: 640, h: 420 })));
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "设置" }).click();
+  // Opened on the page it was on: its tab is scrolled to; the first one is reached with the arrows.
+  await expect(tabs("测试功能").filter({ hasText: "脉络" })).toBeInViewport({ ratio: 1 });
+  await expect(tabs("常用").first()).not.toBeInViewport();
+  await shot("small");
+  await tabs("测试功能").last().click();
+  await page.keyboard.press("ArrowDown");
+  await expect(tabs("常用").first()).toBeFocused();
+  await expect(tabs("常用").first()).toBeInViewport({ ratio: 1 });
+  await shot("small-top");
 });

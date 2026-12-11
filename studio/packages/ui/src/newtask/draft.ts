@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ModelProfile, Session, SessionOptions, SubsessionSetup, Task } from "@amo-studio/protocol";
+import type { ModelProfile, NewSessionInput, Session, SessionOptions, SquadStartInput, SquadView, SubsessionSetup, Task } from "@amo-studio/protocol";
 import { topicsVisible } from "../lib/topicsVisible.js";
 import { call, type HostLink } from "../host/client.js";
-import { defaultProfile, rememberProfile, rememberWorkspace, repick } from "../lib/profiles.js";
+import { rememberProfile, rememberWorkspace } from "../lib/profiles.js";
 import { rememberPick, type ModelPick } from "../lib/recents.js";
 import { subSessionSetups, withMentionRefs, type MentionPick, type SubSessionSpec } from "../attach/mentions.js";
 import { readStoredJson, writeStoredJson } from "../lib/stored.js";
+import { NEW_CHAT_DEFAULTS_CHANGED, newChatSetup } from "./defaults.js";
 
 // The task being written: one draft, shared by the draft task page and the quick bar (Ctrl N), kept across restarts
 // so leaving the page never loses it.
@@ -20,8 +21,14 @@ export interface TaskDraft {
   pick: ModelPick;
   /** Effort and permissions; the model comes from `pick`. */
   options: Omit<SessionOptions, "model">;
+  /** The choices made for this draft only. */
+  setupEdited?: boolean;
+  /** The person chose to use the first message as this new Codex thread's objective. */
+  asGoal?: boolean;
   /** 主控 (stage 16): the task coordinates its topic (or project). */
   lead?: boolean;
+  /** 先问 for the first session (2026-11-25): messages from other sessions wait for the person. */
+  askFirst?: boolean;
   /**
    * What the「@名字」in the text point at (2026-10-29: projects, tasks, sessions, as in a session's composer); the first
    * message says so (withMentionRefs). Never the task's own project or topic.
@@ -32,23 +39,29 @@ export interface TaskDraft {
 const KEY = "amo.taskDraft";
 
 export function emptyDraft(profiles: readonly ModelProfile[]): TaskDraft {
-  return { title: "", text: "", projectId: null, topicId: null, pick: { profileId: defaultProfile(profiles)?.id ?? "", model: null }, options: {} };
+  return { title: "", text: "", projectId: null, topicId: null, ...newChatSetup(profiles) };
 }
+
+const hasDraft = (d: Partial<TaskDraft>) => !!(d.text?.trim() || d.title?.trim() || d.setupEdited || d.asGoal || d.lead);
 
 function load(profiles: readonly ModelProfile[]): TaskDraft {
   const fresh = emptyDraft(profiles);
   try {
     const d = readStoredJson(KEY) as Partial<TaskDraft> | null | undefined;
     if (!d || typeof d !== "object") return fresh;
-    const pick = d.pick && profiles.some((p) => p.id === d.pick!.profileId && !p.hidden && !p.unavailable) ? d.pick : fresh.pick;
+    const useSavedPick = hasDraft(d) && d.pick && profiles.some((p) => p.id === d.pick!.profileId && !p.hidden && !p.unavailable);
+    const pick = useSavedPick ? d.pick! : fresh.pick;
     return {
       title: typeof d.title === "string" ? d.title : "",
       text: typeof d.text === "string" ? d.text : "",
       projectId: typeof d.projectId === "string" ? d.projectId : null,
       topicId: topicsVisible() && typeof d.topicId === "string" ? d.topicId : null,
       pick,
-      options: d.options && typeof d.options === "object" ? d.options : {},
+      options: useSavedPick && d.options && typeof d.options === "object" ? d.options : fresh.options,
+      ...(useSavedPick && d.setupEdited === true ? { setupEdited: true } : {}),
+      ...(d.asGoal && profiles.find(p => p.id === pick.profileId)?.runtime === "codex" ? { asGoal: true } : {}),
       ...(d.lead === true ? { lead: true } : {}),
+      ...(d.askFirst === true ? { askFirst: true } : {}),
       ...(d.refs && typeof d.refs === "object" ? { refs: cleanRefs(d.refs) } : {}),
     };
   } catch {
@@ -85,33 +98,36 @@ export function draftText(draft: Pick<TaskDraft, "text" | "refs">): string {
 }
 
 const save = (d: TaskDraft): void => writeStoredJson(KEY, d);
-/** Explicit New chat starts a blank conversation in the selected project, keeping the last model choices. */
+/** Explicit New chat starts with the configured choices in the selected project. */
 export function beginNewChatDraft(profiles: readonly ModelProfile[], projectId: string | null): void {
   const previous = load(profiles);
   if (previous.text.trim()) writeStoredJson("amo.previousTaskDraft", previous);
-  save({ ...emptyDraft(profiles), projectId, pick: previous.pick, options: previous.options });
+  save({ ...emptyDraft(profiles), projectId });
   window.dispatchEvent(new StorageEvent("storage", { key: KEY }));
 }
 
 /** The shared draft. `update` merges; switching the model drops an effort or permission the new one may not take. */
 export function useTaskDraft(profiles: readonly ModelProfile[]) {
   const [draft, setDraft] = useState<TaskDraft>(() => load(profiles));
-  const latest = useRef(draft);
-  latest.current = draft;
+  const latestProfiles = useRef(profiles);
+  latestProfiles.current = profiles;
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
       if (e.key === KEY) setDraft(load(profiles));
     };
+    const defaultsChanged = () => setDraft((cur) => hasDraft(cur) ? cur : { ...cur, ...newChatSetup(profiles) });
     window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
+    window.addEventListener(NEW_CHAT_DEFAULTS_CHANGED, defaultsChanged);
+    return () => { window.removeEventListener("storage", onStorage); window.removeEventListener(NEW_CHAT_DEFAULTS_CHANGED, defaultsChanged); };
   }, [profiles]);
   // A model hidden in 设置 → 模型 after the draft took it gives way to the default (问题 #14); so does an empty pick
   // once the profiles have loaded.
   useEffect(() => {
-    const next = repick(profiles, draft.pick.profileId);
-    if (next === null) return;
+    if (profiles.some((p) => p.id === draft.pick.profileId && !p.hidden && !p.unavailable)) return;
+    const next = newChatSetup(profiles);
+    if (next.pick.profileId === draft.pick.profileId) return;
     setDraft((cur) => {
-      const fixed = { ...cur, pick: { profileId: next, model: null }, options: {} };
+      const fixed = { ...cur, ...next, asGoal: false, setupEdited: false };
       save(fixed);
       return fixed;
     });
@@ -119,14 +135,22 @@ export function useTaskDraft(profiles: readonly ModelProfile[]) {
   const update = useCallback((patch: Partial<TaskDraft>) => {
     setDraft((cur) => {
       const next = { ...cur, ...patch, ...(!topicsVisible() ? { topicId: null } : {}) };
-      if (patch.pick && patch.pick.profileId !== cur.pick.profileId) next.options = {};
+      if (patch.pick || patch.options || patch.asGoal !== undefined) next.setupEdited = true;
+      if (patch.pick && patch.pick.profileId !== cur.pick.profileId) {
+        const defaults = newChatSetup(latestProfiles.current, patch.pick);
+        if (!patch.options) Object.assign(next, defaults);
+        next.asGoal = false;
+      } else if (patch.pick && patch.pick.model !== cur.pick.model && !patch.options) {
+        const { orchestrator } = newChatSetup(latestProfiles.current, patch.pick).options;
+        next.options = { ...cur.options, orchestrator };
+      }
       save(next);
       return next;
     });
   }, []);
   const reset = useCallback(
     (keep: Partial<TaskDraft> = {}) => {
-      const next = { ...emptyDraft(profiles), pick: latest.current.pick, ...keep, ...(!topicsVisible() ? { topicId: null } : {}) };
+      const next = { ...emptyDraft(profiles), ...keep, ...(!topicsVisible() ? { topicId: null } : {}) };
       save(next);
       setDraft(next);
     },
@@ -135,17 +159,39 @@ export function useTaskDraft(profiles: readonly ModelProfile[]) {
   return { draft, update, reset };
 }
 
+/** The first sentence, and the session it starts. */
+function firstOf(draft: TaskDraft, attachments: readonly string[], resumeFrom?: string, subsessions?: readonly SubsessionSetup[]): { text: string; firstSession: NewSessionInput } {
+  const text = draftText(draft);
+  // 子会话设定 named in the first message (2026-11-05): kept by the Host for the task's first session.
+  const setups = subsessions ?? (draft.refs ? subSessionSetups(draft.text, new Map(Object.entries(draft.refs))) : []);
+  const options: SessionOptions = { ...draft.options, ...(draft.pick.model ? { model: draft.pick.model } : {}) };
+  const firstSession = { profileId: draft.pick.profileId, ...(text ? { text } : {}), ...(Object.keys(options).length ? { options } : {}), ...(attachments.length ? { attachments: [...attachments] } : {}), ...(resumeFrom ? { resumeFrom } : {}), ...(setups.length ? { subsessions: [...setups] } : {}), ...(draft.askFirst ? { askFirst: true } : {}) };
+  return { text, firstSession };
+}
+
+/**
+ * 「小队」 row (R3-4 第二批; R3-25, 2026-12-07: a 小队 instead of a task): the session started is its 领队, working in the
+ * draft's project, its role card ahead of the first sentence. The draft's title names it.
+ */
+export async function startSquadDraft(link: HostLink, draft: TaskDraft, squad: Pick<SquadStartInput, "template" | "grants" | "name">, attachments: readonly string[] = [], subsessions?: readonly SubsessionSetup[]): Promise<{ squad: SquadView; session: Session }> {
+  const { firstSession } = firstOf(draft, attachments, undefined, subsessions);
+  const made = await call(link, "POST /api/desk/squads", {}, { ...squad, ...(draft.projectId ? { workspaceId: draft.projectId } : {}), session: { ...firstSession, ...(draft.title.trim() ? { title: draft.title.trim() } : {}) } });
+  rememberProfile(draft.pick.profileId);
+  rememberPick(draft.pick);
+  if (draft.projectId) rememberWorkspace(draft.projectId);
+  return made;
+}
+
 /**
  * Creates the task: `file` only files it in 待办 (no session, no model call); otherwise its first session starts.
  * `onCanvas`: a task in a topic also goes on that topic's canvas ("显示在画布上"). `attachments`: uploaded images that go
  * with the first message (not when only filing).
  */
 /** `resumeFrom` (接续已有会话, 2026-11-05): the outside Claude session the first session goes on from; the text may be empty then. */
-export async function submitDraft(link: HostLink, draft: TaskDraft, file: boolean, onCanvas = false, attachments: readonly string[] = [], resumeFrom?: string, subsessions?: readonly SubsessionSetup[]): Promise<{ task: Task; session: Session | null }> {
-  const text = draftText(draft);
-  // 子会话设定 named in the first message (2026-11-05): kept by the Host for the task's first session.
-  const setups = subsessions ?? (draft.refs ? subSessionSetups(draft.text, new Map(Object.entries(draft.refs))) : []);
-  const options: SessionOptions = { ...draft.options, ...(draft.pick.model ? { model: draft.pick.model } : {}) };
+export async function submitDraft(link: HostLink, draft: TaskDraft, file: boolean, onCanvas = false, attachments: readonly string[] = [], resumeFrom?: string, subsessions?: readonly SubsessionSetup[], objective = draft.text.trim()): Promise<{ task: Task; session: Session | null }> {
+  if (draft.asGoal && file) throw new Error("目标需要在会话中运行，请直接发送，或切换成执行模式再放入待办。");
+  if (draft.asGoal && (!objective || objective.length > 4000)) throw new Error("请输入 1–4000 字的目标。");
+  const { text, firstSession } = firstOf(draft, attachments, resumeFrom, subsessions);
   const created = await call(link, "POST /api/tasks", {}, {
     ...(draft.title.trim() ? { title: draft.title.trim() } : file ? { title: text.split("\n")[0]!.slice(0, 60) } : {}),
     workspaceId: draft.projectId,
@@ -154,7 +200,7 @@ export async function submitDraft(link: HostLink, draft: TaskDraft, file: boolea
     // 放进待办 (2026-11-05): the sentence is kept on the task for its first session; it used to be cut to the title.
     ...(file
       ? { firstMessage: text }
-      : { firstSession: { profileId: draft.pick.profileId, ...(text ? { text } : {}), ...(Object.keys(options).length ? { options } : {}), ...(attachments.length ? { attachments: [...attachments] } : {}), ...(resumeFrom ? { resumeFrom } : {}), ...(setups.length ? { subsessions: [...setups] } : {}) } }),
+      : { firstSession: { ...firstSession, ...(draft.asGoal ? { initialGoal: objective } : {}) } }),
   });
   if (!file) {
     rememberProfile(draft.pick.profileId);

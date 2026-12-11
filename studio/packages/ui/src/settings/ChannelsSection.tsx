@@ -19,6 +19,9 @@ const BUILTIN_SUB: Record<string, string> = {
   "claude-glm": "Claude Code · 智谱 GLM Coding Plan",
   "claude-subscription": "Claude Code · Claude 订阅",
   "dsh-deepseek": "DSH · DeepSeek 官方（桌面版登录的账号或 API Key）",
+  "gemini-antigravity": "Antigravity CLI · 支持个人 Google 账号",
+  "gemini-default": "Gemini CLI · 企业账号或付费 API",
+  "agy-gemini": "Antigravity · Gemini（agy 登录的 Google 账号）",
 };
 
 /** A third-party channel's scheme, as the list and the page call it. */
@@ -247,12 +250,12 @@ export function ChannelPage({
             现在不能用：{profile.unavailable}
           </span>
         )}
-        {!channel && <EndpointRow link={link} profileId={profile.id} />}
+        {!channel && profile.runtime !== "gemini" && <EndpointRow link={link} profileId={profile.id} />}
         <CredentialMessage message={message} />
         {extra && <div className="channel-extra">{extra}</div>}
       </section>
       <ModelDefaultsSection key={`defaults-${profile.id}`} link={link} settings={settings} profileId={profile.id} />
-      <AutoCompactSection key={`compact-${profile.id}`} link={link} settings={settings} profile={profile} />
+      {profile.runtime !== "gemini" && <AutoCompactSection key={`compact-${profile.id}`} link={link} settings={settings} profile={profile} />}
     </div>
   );
 }

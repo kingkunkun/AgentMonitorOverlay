@@ -32,6 +32,13 @@
 .qc-head-actions { flex: none; display: flex; gap: 2px; }
 
 .qc-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.qc-detail { margin: 6px 18px 0; font-size: 13.5px; line-height: 21px; color: var(--chat-label); white-space: pre-line; overflow-wrap: anywhere; }
+/* A 协作 question card's parts (2026-11-26): 不答会怎样, the folded background, the asker's pick. */
+.qc-ifnot { margin: 6px 18px 0; font-size: 13px; line-height: 20px; color: var(--chat-dim); overflow-wrap: anywhere; }
+.qc-ifnot-k { margin-right: 4px; color: var(--chat-caption); font-weight: 600; }
+.qc-bg { margin: 4px 0 0; }
+.qc-bg-toggle { margin: 0 12px; }
+.qc-recommend { display: inline-block; margin-left: 6px; padding: 0 6px; border: 1px solid var(--chat-hairline); border-radius: var(--r-s); color: var(--primary); font-size: 11px; line-height: 16px; font-weight: 600; vertical-align: 1px; }
 .qc-options { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px 2px; }
 .qc-option, .qc-other {
   flex-shrink: 0; display: flex; align-items: flex-start; gap: 10px; width: 100%; min-height: 40px; padding: 8px 12px 8px 8px;
@@ -70,6 +77,11 @@
 .qc-progress { padding: 0 2px; font-size: 13px; color: var(--chat-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .qc-error { flex: 1; min-width: 0; text-align: right; font-size: 12px; color: var(--error-text); }
 .qc-foot .btn-ghost, .qc-foot .btn-primary { flex: none; }
+/* 不答了 (2026-11-27): the footer becomes one line for why. 改过: the AI changed the card. */
+.qc-decline .qc-decline-reason { flex: 1; min-width: 0; padding: 5px 8px; border: 1px solid var(--chat-input-border); border-radius: var(--r-s); background: var(--chat-input-bg); color: inherit; font: inherit; font-size: 13px; }
+.qc-decline .qc-decline-reason::placeholder { color: var(--chat-caption); }
+.qc-decline .qc-error { flex: none; max-width: 40%; }
+.qc-kind.qc-edited { color: var(--attention); border-color: var(--attention-border); }
 
 /* MCP forms */
 .qc-form { padding: 10px 18px 2px; display: flex; flex-direction: column; gap: 14px; }

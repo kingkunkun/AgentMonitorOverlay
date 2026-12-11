@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { holdFile } from "@amo-studio/testkit";
 import { NotesStore } from "./store.js";
 
 const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
@@ -81,7 +82,7 @@ describe("NotesStore (the 便签 program's own files, 2026-10-23)", () => {
     expect(JSON.parse(readFileSync(join(home, "settings.json"), "utf8")).workFolder).toBe(target);
 
     // Into a folder that already has notes: refused when moving, used as it is otherwise.
-    expect(() => store.changeFolder(join(home, "data"), true)).toThrow(/已经有便签/);
+    expect(() => store.changeFolder(join(home, "data"), true)).toThrow(/已经有记录或便签/);
     store.changeFolder(join(home, "data"), false);
     expect(store.settings().workFolder).toBeNull();
     expect(store.scratchpad().pages[1]!.text).toBe("第二页");
@@ -89,6 +90,44 @@ describe("NotesStore (the 便签 program's own files, 2026-10-23)", () => {
     store.changeFolder(empty, false);
     expect(store.isEmpty()).toBe(true);
     expect(() => store.changeFolder(join(empty, "inside"), true)).toThrow(/不能放在/);
+  });
+
+  it("converts hidden legacy pages and preserves record images across cache cleanup and folder changes", () => {
+    const home = temp();
+    const store = new NotesStore(home);
+    store.savePage("6", { text: "隐藏的旧页" });
+    const image = store.saveImage(PNG, { mime: "image/png" });
+    const folder = store.folder;
+    const document = store.saveRecord({ folder, text: "新记录", attachments: [image.id] });
+    expect(document.records.map((entry) => entry.text)).toEqual(["新记录", "隐藏的旧页"]);
+    store.clearCache();
+    expect(existsSync(store.image(image.id).path)).toBe(true);
+    const to = join(temp(), "records");
+    store.changeFolder(to, true);
+    expect(() => store.removeRecords({ folder, ids: ["legacy-6"] })).toThrow(/工作文件夹已切换/);
+    expect(store.removeRecords({ folder: to, ids: ["legacy-6"] }).records.map((entry) => entry.text)).toEqual(["新记录"]);
+    expect(new NotesStore(home).records().records[0]?.attachments).toEqual([image.id]);
+  });
+
+  it("keeps attached files across a folder move and clears the copy after the last record removes it", () => {
+    const home = temp();
+    const store = new NotesStore(home);
+    const oldFolder = store.folder;
+    const content = Buffer.from("hello");
+    const file = store.saveFile(content, oldFolder, "计划.txt");
+    const record = store.saveRecord({ folder: oldFolder, text: "", attachments: [], fileIds: [file.id] }).records[0]!;
+    store.clearCache();
+    const to = join(temp(), "records");
+    store.changeFolder(to, true);
+    expect(new NotesStore(home).records().records[0]?.files).toEqual([file]);
+    expect(readFileSync(store.file(file.id, to).path)).toEqual(content);
+    expect(() => store.saveFile(content, oldFolder, "wrong folder")).toThrow(/工作文件夹已切换/);
+    store.saveRecord({ folder: to, text: "仍在编辑", attachments: [] }, record.id);
+    expect(store.records().records[0]?.files).toEqual([file]);
+    const removed = store.saveRecord({ folder: to, text: "", attachments: [], fileIds: [] }, record.id);
+    expect(removed.records[0]?.files).toBeUndefined();
+    expect(store.clearCache()).toBeGreaterThan(0);
+    expect(() => store.file(file.id, to)).toThrow(/找不到这个附件/);
   });
 
   it("takes Studio's pages once, into an empty folder, images by file", () => {
@@ -107,5 +146,27 @@ describe("NotesStore (the 便签 program's own files, 2026-10-23)", () => {
     expect(readdirSync(store.imagesDir)).toHaveLength(2);
     expect(store.settings().importedAt).not.toBeNull();
     expect(() => store.importFromStudio(input)).toThrow(/already imported/);
+  });
+
+  // Windows refuses to rename over a file any program has open (R5-5): an antivirus, the indexer.
+  it.runIf(process.platform === "win32")("pages and settings another program has open: saved once let go; held on, the error as it is and no temp file", async () => {
+    const home = temp();
+    const store = new NotesStore(home);
+    const pages = join(home, "data", "pages.json");
+    store.savePage("1", { text: "一" });
+    store.updateSettings({ safeNewlines: false });
+    for (const [file, save] of [[pages, () => store.savePage("1", { text: "二" })], [store.settingsFile, () => store.updateSettings({ safeNewlines: true })]] as const) {
+      const hold = await holdFile(file, 250);
+      save();
+      await hold.release();
+    }
+    expect(new NotesStore(home).scratchpad().pages[0]!.text).toBe("二");
+    expect(new NotesStore(home).settings().safeNewlines).toBe(true);
+
+    const hold = await holdFile(pages);
+    expect(() => store.savePage("1", { text: "三" })).toThrow(expect.objectContaining({ code: "EPERM", syscall: "rename" }));
+    await hold.release();
+    expect(store.scratchpad().pages[0]!.text).toBe("二");
+    expect(readdirSync(join(home, "data"))).toEqual(["pages.json"]);
   });
 });

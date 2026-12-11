@@ -27,7 +27,7 @@ function PendingRow({ item }: { item: QuestionItem }) {
   const open = seat?.isOpen(item.id) ?? false;
   const count = item.source === "mcp-form" ? 0 : (item.questions?.length ?? 0);
   return (
-    <div className="q-pending" data-testid="question-record" data-state="pending">
+    <div className="q-pending" data-testid="question-record" data-state="pending" data-row-id={item.id}>
       <IconSparkle />
       <span className="q-pending-text">
         {item.source === "mcp-form" ? `等你填写：${item.message || "表单"}` : `等你回答${count > 1 ? ` ${count} 个问题` : ""}：${item.questions?.[0]?.question ?? ""}`}
@@ -50,7 +50,7 @@ function SettledRecord({ item }: { item: QuestionItem }) {
   const elsewhere = item.state === "answered" && !item.answers && !item.values;
   // Codex's async questions are also answered by whatever the person writes next.
   const label = elsewhere ? (item.source === "codex-async" ? "已用你的下一条消息回答" : "已在别处回答") : SETTLED_LABEL[item.state as Exclude<QuestionItem["state"], "pending">];
-  const summary = item.state === "answered" ? answersSummary(item) : item.state === "dismissed" ? "你关闭了提问，agent 已接着做" : "这一轮结束时还没有回答";
+  const summary = item.state === "answered" ? answersSummary(item) : item.state === "dismissed" ? (item.reason ? `你没答：${item.reason}` : "你关闭了提问，agent 已接着做") : "这一轮结束时还没有回答";
   return (
     <div className="q-reply-row" data-testid="question-record" data-state={item.state}>
       <div className={`q-reply${item.state === "answered" ? "" : " muted"}`}>

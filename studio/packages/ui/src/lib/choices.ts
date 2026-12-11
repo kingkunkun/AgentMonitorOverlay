@@ -115,7 +115,13 @@ export function optionsSummary(choices: ProfileChoices | null, options: SessionO
   const model = activeModel(choices, options);
   const effort = options.effort ?? model?.defaultEffort;
   const permission = choices.permissions.find((p) => p.id === (options.permission ?? choices.defaultPermission));
-  return [model?.label ?? options.model ?? "默认模型", effort ? effortLabel(effort) : null, permission?.label].filter(Boolean).join(" · ");
+  const access = choices.geminiPlanning && (options.plan ?? options.permission === "plan")
+    ? options.permission === "plan" ? "Planning · 只读" : "Planning · 自动批准"
+    : permission?.label;
+  const pair = options.orchestrator;
+  const roleLabel = (role: NonNullable<SessionOptions["orchestrator"]>["planner"]) => `${choices.models.find((m) => m.id === role.model)?.label ?? role.model} ${effortLabel(role.effort)}`;
+  return [model?.label ?? options.model ?? "默认模型", effort ? effortLabel(effort) : null,
+    pair ? `规划 ${roleLabel(pair.planner)} / 执行 ${roleLabel(pair.executor)}` : null, access].filter(Boolean).join(" · ");
 }
 
 export const sameOptions = (a: SessionOptions, b: SessionOptions) => (a.model ?? "") === (b.model ?? "") && (a.effort ?? "") === (b.effort ?? "") && (a.permission ?? "") === (b.permission ?? "");

@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ModelProfile, OpenInResult, TextFile, Workspace } from "@amo-studio/protocol";
+import { MAX_TEXT_FILE_BYTES, type ModelProfile, type OpenInResult, type TextFile, type Workspace } from "@amo-studio/protocol";
 import { removeTempDir } from "@amo-studio/testkit";
 import { CodexRuntime } from "../../runtime/codex/codex-runtime.js";
 import { FakeServers } from "../../runtime/codex/fake-servers.test-support.js";
@@ -77,10 +77,30 @@ describe("open in", () => {
     expect(service.openIn.launches).toEqual([]);
   });
 
-  it("tells whether VS Code is there", async () => {
-    const r = await api<{ vscode: boolean }>("GET", "/api/open-in/apps");
+  it("tells which editors are installed", async () => {
+    const r = await api<{ vscode: boolean; antigravity: boolean }>("GET", "/api/open-in/apps");
     expect(r.status).toBe(200);
     expect(typeof r.data.vscode).toBe("boolean");
+    expect(typeof r.data.antigravity).toBe("boolean");
+  });
+
+  it.skipIf(process.platform !== "win32")("opens a project file in Antigravity IDE at its line and column", async () => {
+    vi.stubEnv("LOCALAPPDATA", root);
+    const install = join(root, "Programs", "Antigravity IDE");
+    const exe = join(install, "Antigravity IDE.exe");
+    const cli = join(install, "resources", "app", "out", "cli.js");
+    mkdirSync(join(install, "resources", "app", "out"), { recursive: true });
+    writeFileSync(exe, "");
+    writeFileSync(cli, "");
+    const ws = (await api<Workspace>("POST", "/api/workspaces", { path: makeProject() })).data;
+    const path = join(ws.path, "Assets", "Player.cs");
+    expect((await api("GET", "/api/open-in/apps")).data).toMatchObject({ antigravity: true });
+    const opened = await api<OpenInResult>("POST", "/api/open-in", {
+      app: "antigravity", workspaceId: ws.id, path: "Assets/Player.cs", line: 7, column: 3,
+    });
+    expect(opened.status).toBe(200);
+    expect(opened.data).toEqual({ app: "antigravity", path, dryRun: true });
+    expect(service.openIn.launches.at(-1)).toEqual({ command: exe, args: [cli, "--goto", `${path}:7:3`], env: { ELECTRON_RUN_AS_NODE: "1" } });
   });
 
   it("finds VS Code's CLI script through bin/code.cmd", () => {
@@ -104,6 +124,18 @@ describe("quick look", () => {
     expect(bin.data.binary).toBe(true);
     expect(bin.data.text).toBeUndefined();
     expect((await api("GET", `/api/fs/text?path=${encodeURIComponent(join(ws.path, "Assets"))}`)).status).toBe(400);
+  });
+
+  it("reads files up to 16 MB, beyond that tells it is too large (2026-11-18)", async () => {
+    const ws = (await api<Workspace>("POST", "/api/workspaces", { path: makeProject() })).data;
+    const three = "x".repeat(3 * 1024 * 1024);
+    for (const name of ["report.html", "big.log"]) writeFileSync(join(ws.path, name), three);
+    writeFileSync(join(ws.path, "huge.html"), "x".repeat(MAX_TEXT_FILE_BYTES + 1));
+    const read = async (name: string) => (await api<TextFile>("GET", `/api/fs/text?workspaceId=${ws.id}&path=${name}`)).data;
+    expect(MAX_TEXT_FILE_BYTES).toBe(16 * 1024 * 1024);
+    expect((await read("report.html")).text?.length).toBe(three.length);
+    expect((await read("big.log")).text?.length).toBe(three.length);
+    expect(await read("huge.html")).toMatchObject({ tooLarge: true, size: MAX_TEXT_FILE_BYTES + 1 });
   });
 
   it("serves images with the token in the query, nothing else", async () => {

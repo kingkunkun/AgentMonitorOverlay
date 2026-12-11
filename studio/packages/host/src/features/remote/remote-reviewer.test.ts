@@ -124,7 +124,7 @@ describe("远程 Reviewer through two Hosts", () => {
     expect(pic).toBeInstanceOf(FileReply);
     expect((pic as FileReply).mime).toBe("image/png");
     // Nothing of B's own (VS Code) is offered; writes are not reads.
-    expect(await b.remote.view(task.id, "GET", "/api/open-in/apps", none, undefined)).toEqual({ vscode: false });
+    expect(await b.remote.view(task.id, "GET", "/api/open-in/apps", none, undefined)).toEqual({ vscode: false, antigravity: false });
     await expect(b.remote.view(task.id, "DELETE", "/api/viewpacks/x", none, undefined)).rejects.toThrow("不能在这台电脑上做");
     // Only a remote copy goes there.
     const own = b.store.createTask({ title: "B 自己的", workspaceId: b.service.tasks.commonWorkspace().id });

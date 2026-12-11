@@ -1,11 +1,11 @@
 // The icons the programs ship. Uses the installed Edge through Playwright; run after changing a source:
 //   node scripts/make-icons.mjs          every program's icon, and 「AMO 娘」's
 //   node scripts/make-icons.mjs --relay  only AMO 中转's (its shell is released on its own)
+//   node scripts/make-icons.mjs --studio only WorkStudio's icons
 // - Each tool's own icon (2026-10-28, the user's pick 方向一「取景框」): design/icon/tools/<tool>.svg is the full drawing,
 //   used from 32 px up; <tool>-small.svg is the 16–24 px cut (heavier corners at the edge, a bigger tile). Per tool:
-//   - Studio: the UI's icon.svg (ui/public: favicon, Focus, the running mark in the conversation), the window icon
-//     (app/assets/icon.png), the tray icon-16…32.png (2026-10-29) and the exe icon (app/assets/icon.ico);
-//     design/icon/viewfinder-512.png (an e2e test picture).
+//   - Studio: the viewfinder for the UI's icon.svg and the e2e picture; the Shin-chan avatar for the window,
+//     tray, and exe icons in app/assets.
 //   - Reviewer: reviewer/assets/icon.png (its windows when it runs on its own) and icon.ico (its exe).
 //   - 便签: notes/assets/icon.png and icon-16…64.png (window, tray, and package-portable.mjs builds its exe icon from them).
 //   - 平台: platform/assets/icon.png, icon-16…32.png (tray) and icon.ico.
@@ -22,6 +22,7 @@ import { chromium } from "playwright";
 
 const studio = join(dirname(fileURLToPath(import.meta.url)), "..");
 const relayOnly = process.argv.includes("--relay");
+const studioOnly = process.argv.includes("--studio");
 const ICO_SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256];
 const SMALL_UP_TO = 24;
 const TRAY_SIZES = [16, 20, 24, 32];
@@ -76,6 +77,27 @@ async function trayPngs(t, dir) {
   for (const size of TRAY_SIZES) writeFileSync(join(dir, `icon-${size}.png`), await t.png(size));
 }
 
+if (!relayOnly) {
+  if (!studioOnly) {
+    const viewfinder = tool("studio");
+    writeFileSync(join(studio, "design", "icon", "viewfinder-512.png"), await viewfinder.png(512));
+    copyFileSync(viewfinder.svgPath, join(studio, "packages", "ui", "public", "icon.svg"));
+  }
+  // Match the rounded avatar in WorkStudio's title bar at launch.
+  const art = readFileSync(join(studio, "packages", "ui", "public", "shin-chan", "03-kindergarten.jpeg")).toString("base64");
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><defs><clipPath id="avatar"><rect x="0" y="0" width="512" height="512" rx="120"/></clipPath></defs><image href="data:image/jpeg;base64,${art}" width="512" height="512" clip-path="url(#avatar)"/></svg>`;
+  const icon = { png: (size) => render(size, svg) };
+  const dir = assets("app");
+  writeFileSync(join(dir, "icon.png"), await icon.png(256));
+  writeFileSync(join(dir, "icon.ico"), await ico(icon));
+  await trayPngs(icon, dir);
+}
+if (studioOnly) {
+  await browser.close();
+  console.log(`WorkStudio icons written: ${ICO_SIZES.join(", ")} px`);
+  process.exit(0);
+}
+
 // AMO 中转.
 const relay = tool("relay");
 const relayAssets = assets("relay-app");
@@ -91,14 +113,6 @@ if (relayOnly) {
   console.log(`AMO 中转 icons written: ${ICO_SIZES.join(", ")} px`);
   process.exit(0);
 }
-
-// WorkStudio.
-const studioIcon = tool("studio");
-writeFileSync(join(studio, "design", "icon", "viewfinder-512.png"), await studioIcon.png(512));
-writeFileSync(join(assets("app"), "icon.png"), await studioIcon.png(256));
-writeFileSync(join(assets("app"), "icon.ico"), await ico(studioIcon));
-await trayPngs(studioIcon, assets("app"));
-copyFileSync(studioIcon.svgPath, join(studio, "packages", "ui", "public", "icon.svg"));
 
 // AMO Reviewer.
 const reviewer = tool("reviewer");

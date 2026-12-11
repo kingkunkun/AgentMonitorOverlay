@@ -1,13 +1,14 @@
 import { spawn } from "node:child_process";
-import { app, BrowserWindow, clipboard, ClipboardItem, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, screen, shell, Tray } from "electron";
+import { app, BrowserWindow, clipboard, ClipboardItem, crashReporter, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, screen, shell, Tray } from "electron";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { accountFile, ensureDevice, programsFile, readAccount, readAccountInfo, readDevice, readJsonFile } from "@amo-studio/account";
+import { accountFile, crashDumpsChoice, ensureDevice, startCrashDumps, programsFile, readAccount, readAccountInfo, readDevice, readJsonFile } from "@amo-studio/account";
 import { centreAt, PAD_MIN, placePad, TODO_SIZE, type Rect } from "./placement.js";
 import { startNotesServer, type NotesServer, type NotesShell } from "./server.js";
 import { NotesStore } from "./store.js";
 import { TodoSync, type TodoAccount } from "./todo.js";
+import { workbenchTheme, type WorkbenchTheme } from "./workbench-theme.js";
 
 // AMO 便签 (2026-10-23): the scratchpad as a program of its own, so restarting Studio never closes it. One instance
 // (a second start shows the running one), a tray icon (显示便签 / 设置… / 退出便签), the global shortcut, and a small
@@ -31,6 +32,8 @@ const startHidden = process.argv.includes("--hidden");
 
 // Chromium's profile and the single-instance lock live with its home, never in the shared %APPDATA%\Electron.
 app.setPath("userData", join(home, "electron"));
+// 崩溃转储 (2026-11-10): Crashpad minidumps in electron\Crashpad, on the platform's test channel (@amo-studio/account).
+startCrashDumps({ app, crashReporter }, "AMO 便签", crashDumpsChoice(null), testMode);
 // Its own taskbar group and login entry, also when it runs from WorkStudio.exe.
 if (process.platform === "win32") app.setAppUserModelId("AMO.Notes");
 
@@ -60,6 +63,7 @@ const shortcuts = testMode
 let store: NotesStore;
 let server: NotesServer | null = null;
 let pad: BrowserWindow | null = null;
+let attachmentReview: BrowserWindow | null = null;
 let settingsWin: BrowserWindow | null = null;
 /** The 便签 window has drawn its page: showing it is instant from then on. */
 let padReady = false;
@@ -108,9 +112,14 @@ function rememberBounds(w: BrowserWindow, file: string): void {
 }
 
 /** The zoom in the settings (Studio's 界面大小), on every window of the program. */
+function recordTheme(): WorkbenchTheme {
+  const theme = workbenchTheme() ?? store.settings().theme;
+  nativeTheme.themeSource = theme === "codex" ? "light" : theme;
+  return theme;
+}
+
 function applyLook(): void {
-  // 主题 (2026-10-29): the pages leave it to the system's colours (base.css), which this sets for every window here.
-  nativeTheme.themeSource = store.settings().theme;
+  recordTheme();
   for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.webContents.setZoomFactor(store.settings().uiScale);
 }
 
@@ -130,16 +139,50 @@ function guard(w: BrowserWindow): void {
   });
 }
 
+async function openAttachment(id: string, folder: string): Promise<void> {
+  const file = store.file(id, folder);
+  const search = new URLSearchParams({ id: file.id, folder, name: file.name, size: String(file.size) });
+  const url = `${server!.url}/notes-reviewer.html#record-attachment?${search}`;
+  let win = attachmentReview;
+  if (!win || win.isDestroyed()) {
+    const created = new BrowserWindow({
+      width: 1060, height: 820, minWidth: 460, minHeight: 340,
+      title: `${file.name} — Review`, show: false,
+      ...(pad ? { parent: pad } : {}),
+      ...(testMode ? { x: -32000, y: -32000, focusable: false, skipTaskbar: true } : {}),
+      webPreferences: { preload, contextIsolation: true, nodeIntegration: false, sandbox: true },
+    });
+    win = attachmentReview = created;
+    created.on("closed", () => { attachmentReview = null; });
+    guard(created);
+    created.webContents.on("before-input-event", (event, input) => {
+      if (input.type === "keyDown" && input.key === "Escape") {
+        event.preventDefault();
+        created.close();
+      }
+    });
+  }
+  await win.loadURL(url);
+  if (win.isDestroyed()) return;
+  if (testMode) win.showInactive();
+  else {
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  }
+}
+
 function createPad(): BrowserWindow {
   const bounds = testMode ? { x: -32000, y: -32000, width: 480, height: 320 } : placePad(savedBounds(), screen.getCursorScreenPoint(), displays());
+  const theme = recordTheme();
   const w = new BrowserWindow({
     ...bounds,
     minWidth: PAD_MIN.width,
     minHeight: PAD_MIN.height,
-    title: "AMO 便签",
+    title: "AMO 记录",
     ...(ICON ? { icon: ICON } : {}),
     frame: false,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? "#181b1f" : "#fbfaf7",
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#111316" : theme === "codex" ? "#faf9f7" : "#efede8",
     alwaysOnTop: true,
     skipTaskbar: true,
     minimizable: false,
@@ -166,7 +209,7 @@ function createPad(): BrowserWindow {
   // frameless window's drag region, where Windows shows its own window menu: that one is replaced.
   w.on("system-context-menu", (event) => {
     event.preventDefault();
-    Menu.buildFromTemplate([{ label: "关于便签", click: () => w.webContents.send("amo:notes-about") }]).popup({ window: w });
+    Menu.buildFromTemplate([{ label: "关于记录", click: () => w.webContents.send("amo:notes-about") }]).popup({ window: w });
   });
   if (testMode) (globalThis as { __notesAbout?: () => void }).__notesAbout = () => w.webContents.send("amo:notes-about");
   w.once("ready-to-show", () => (padReady = true));
@@ -186,7 +229,7 @@ body{box-sizing:border-box;border:1px solid #2a2723;background:#fbfaf7;color:#22
 .track{height:3px;border-radius:2px;background:#e7e3db;overflow:hidden}
 .bar{height:100%;width:40%;border-radius:2px;background:#93570a;animation:m 1.1s ease-in-out infinite}
 @keyframes m{from{transform:translateX(-100%)}to{transform:translateX(260%)}}
-</style></head><body><div class="t"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="#23436f" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"><path d="M3 2.5h10a.5.5 0 0 1 .5.5v6.3L9.3 13.5H3a.5.5 0 0 1-.5-.5V3a.5.5 0 0 1 .5-.5Z"/><path d="M13.5 9.3H10a.7.7 0 0 0-.7.7v3.5M5 5.5h6M5 8h3.5"/></svg>便签启动中…</div><div class="track"><div class="bar"></div></div></body></html>`;
+</style></head><body><div class="t"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="#23436f" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"><path d="M3 2.5h10a.5.5 0 0 1 .5.5v6.3L9.3 13.5H3a.5.5 0 0 1-.5-.5V3a.5.5 0 0 1 .5-.5Z"/><path d="M13.5 9.3H10a.7.7 0 0 0-.7.7v3.5M5 5.5h6M5 8h3.5"/></svg>记录启动中…</div><div class="track"><div class="bar"></div></div></body></html>`;
 
 /** The bar in the middle of where the 便签 window will appear; never takes focus. */
 function openSplash(): void {
@@ -195,7 +238,7 @@ function openSplash(): void {
   const bounds = testMode ? { x: -32000, y: -32000, ...SPLASH } : { x: Math.round(at.x + (at.width - SPLASH.width) / 2), y: Math.round(at.y + (at.height - SPLASH.height) / 2), ...SPLASH };
   const w = new BrowserWindow({
     ...bounds,
-    title: "便签启动中",
+    title: "记录启动中",
     frame: false,
     resizable: false,
     movable: false,
@@ -390,7 +433,7 @@ function openSettings(): void {
     ...bounds,
     minWidth: 480,
     minHeight: 420,
-    title: "便签设置",
+    title: "记录设置",
     ...(ICON ? { icon: ICON } : {}),
     frame: false,
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#181b1f" : "#fbfaf7",
@@ -474,7 +517,7 @@ function createTrayMenu(): BrowserWindow {
     ...TRAY_MENU,
     x: -32000,
     y: -32000,
-    title: "便签菜单",
+    title: "记录菜单",
     frame: false,
     resizable: false,
     movable: false,
@@ -520,7 +563,7 @@ function openTrayMenu(): void {
 
 function createTray(): void {
   tray = new Tray(trayImage());
-  tray.setToolTip("AMO 便签");
+  tray.setToolTip("AMO 记录");
   tray.on("click", () => togglePad(true));
   tray.on("right-click", openTrayMenu);
 }
@@ -532,8 +575,9 @@ async function start(): Promise<void> {
   // Started to be shown (not in the tray only): the bar right away, before anything else loads.
   if (!startHidden) openSplash();
   store = new NotesStore(home);
-  nativeTheme.themeSource = store.settings().theme;
+  recordTheme();
   const notesShell: NotesShell = {
+    recordTheme,
     show: showPad,
     openSettings,
     applyShortcut,
@@ -568,6 +612,10 @@ async function start(): Promise<void> {
   writeFileSync(runningFile(), JSON.stringify({ url: server.url, token: server.token, pid: process.pid, exe: process.execPath, startedAt: new Date().toISOString() }, null, 2));
 
   ipcMain.handle("amo:host", () => ({ url: server!.url, token: server!.token }));
+  ipcMain.handle("amo:notes-open-attachment", async (event, id: unknown, folder: unknown) => {
+    if (event.sender !== pad?.webContents || typeof id !== "string" || typeof folder !== "string") throw new Error("无法打开此附件。");
+    await openAttachment(id, folder);
+  });
   ipcMain.handle("amo:copy", (_event, text: string) => {
     // Tests run side by side: they record what would be copied instead of taking the person's clipboard.
     if (testMode) (globalThis as { __notesCopied?: string[] }).__notesCopied = [...((globalThis as { __notesCopied?: string[] }).__notesCopied ?? []), String(text)];

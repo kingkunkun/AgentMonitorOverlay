@@ -186,6 +186,7 @@ class PhoneConnection {
   constructor(private readonly phone: PhoneRemote, private readonly server: RelayServer, private readonly self: NamedDevice, private readonly key: string) {
     this.link = new DeviceLink({ server: server.url, key, device: { id: self.device, name: self.name } });
     this.ctx = {
+      sessionKinds: new Map(), // Team-only extensions do not run through the isolated phone gateway.
       host: phone.host, store: phone.scopedStore(self.account), link: () => this.stopped ? null : this.link,
       ownAccount: () => self.account, deviceName: () => self.name, inbox: () => this.inbox,
       trustedOwnDevice: (p) => p.account === self.account && phone.active(p.account), activeSessionsOnly: true,

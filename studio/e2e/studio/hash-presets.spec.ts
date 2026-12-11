@@ -11,7 +11,6 @@ test("hash presets complete into task/session composers, persist editable defaul
     await studio.api("POST", "/api/tasks", { title: "旧专题里的任务仍在看板", topicId: topic.id });
     await expect(page.getByRole("navigation", { name: "范围" }).getByRole("region", { name: "专题" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "画布", exact: true })).toHaveCount(0);
-    await expect(page.getByTestId("board-group-topics")).toHaveCount(0);
     await expect(page.getByTestId("task-card").filter({ hasText: "旧专题里的任务仍在看板" })).toBeVisible();
     const initial = await studio.api<ChatPresetsState>("GET", "/api/chat-presets");
     expect(initial.presets.map((p) => p.job)).toEqual(["ios", "android"]);

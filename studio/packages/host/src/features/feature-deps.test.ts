@@ -18,9 +18,11 @@ const HOW = "（依赖图：src/features/feature-deps.test.ts；为什么、怎�
 
 /** features/<folder> → the folders it uses. Sorted; GRAPH lists every folder that uses another. */
 const GRAPH: Record<string, string[]> = {
+  accounts: ["claudeaccounts"],
   canvasreview: ["canvas", "sessions", "tasks"],
+  channels: ["stats"],
   cli: ["gitreview"],
-  collab: ["sessions"],
+  collab: ["pending", "sessions"],
   company: ["sessions", "tasks"],
   config: ["claudeaccounts", "scratchpad"],
   datamgmt: ["attachments", "projects"],
@@ -31,15 +33,27 @@ const GRAPH: Record<string, string[]> = {
   planning: ["canvas", "tasks"],
   projects: ["tasks"],
   relays: ["collab", "sessions", "tasks"],
-  remote: ["attachments", "channels", "chatfiles", "gitreview", "openin", "prompttemplates", "sessions", "tasks", "viewpacks"],
+  remote: ["attachments", "channels", "chatfiles", "gitreview", "mcp", "openin", "prompttemplates", "sessions", "tasks", "viewpacks"],
+  // 保留时间 (R4-19, 2026-12-08): asks each what it still uses before a task is archived or deleted.
+  retention: ["config", "datamgmt", "desk", "duty", "sessions", "tasks", "teamrelay"],
   review: ["sessions"],
   scratchpad: ["attachments"],
-  sessions: ["attachments", "collab", "config", "remote", "review", "tasks"],
+  sessions: ["attachments", "collab", "config", "guide", "mcp", "remote", "review", "tasks"],
   taskplans: ["canvas", "collab", "sessions", "tasks"],
   tasks: ["canvas", "config", "mcp", "remote", "sessions"],
-  teamrelay: ["sessions"],
+  // 协作 (2026-11-23): 转到我的会话 may start a new task's session.
+  // 待我处理 (2026-11-24): its 协作 part is a source of features/pending.
+  // 2026-11-26: a 主控 asks its own person at a 闸门 with the session's question card (collab's decisions).
+  teamrelay: ["attachments", "collab", "pending", "sessions", "tasks"],
   topics: ["tasks"],
+  // 自动命名 (2026-12-01): its setting is config's; it renames sessions and tasks.
+  titles: ["config", "sessions", "tasks"],
+  reviewprogress: ["config"],
+  tracks: ["remote", "teamrelay"],
   viewpacks: ["remote"],
+  whiteboard: [],
+  // 工作台 (2026-12-02): its folder is a project; its 主控 makes tasks and starts sessions in them; it pins its task.
+  desk: ["canvas", "config", "projects", "sessions", "tasks"],
 };
 
 /**

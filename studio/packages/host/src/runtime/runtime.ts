@@ -1,9 +1,26 @@
 import { EventEmitter } from "node:events";
-import type { ApprovalDecision, Attachment, ChatSettings, HostEvent, Id, ModelProfile, ProfileChoices, QuestionReply, Session, SessionItem, SessionOptions, SessionRuntime, SessionStatus, SlashCommandList, SlashCommandResult, Workspace, AccountUsage, McpApply, OutsideSessionList, OutsideSessionPreview } from "@amo-studio/protocol";
-import { parseRemoteProfileId } from "@amo-studio/protocol";
+import type { ApprovalDecision, Attachment, ChatSettings, CodexModeState, HostEvent, Id, ModelProfile, ProfileChoices, QuestionReply, Session, SessionItem, SessionOptions, SessionRuntime, SessionStatus, SlashCommandList, SlashCommandResult, Workspace, AccountUsage, McpApply, OutsideSessionList, OutsideSessionPreview, MessageSender } from "@amo-studio/protocol";
+import { notCommand, parseRemoteProfileId } from "@amo-studio/protocol";
 import { newId, type HostEventInput, type SessionItemInput, type Store } from "../store/store.js";
+import type { CliRecord } from "../core/purging.js";
 import { withDelivery } from "./items.js";
 import { profileGone } from "./profiles.js";
+
+/** 分支 (2026-11-10, 精确到每轮 and the dialog): what the new session is; everything left out is as before. */
+export interface ForkSpec {
+  /** Another profile of the same runtime. */
+  profileId?: Id;
+  /**
+   * The turn to fork through: Codex its turnId (thread/fork's lastTurnId); Claude its forkPoint (forkSession's
+   * upToMessageId), none to copy the whole transcript. Absent: everything.
+   */
+  through?: { turnId: string; forkPoint?: string };
+  title?: string;
+  /** A main session beside the parent (no parentId) instead of a fork under it. */
+  peer?: boolean;
+  /** The new session's options (default: the parent's). */
+  options?: SessionOptions;
+}
 
 // What HostService needs from a runtime, and a router that sends each call to the runtime a session (or profile)
 // belongs to. Codex and Claude implement the same operations; a few are runtime-specific (see the comments).
@@ -13,7 +30,24 @@ export type SendMode = "start" | "steer" | "queue";
 /** `now` (立即发送, 2026-11-02): while a turn runs, the model reads the message at once (the turn's step gives way). */
 export interface SendOptions {
   now?: boolean;
+  /** The person was told the model remembers nothing of the conversation, and sends anyway (lostMemory). */
+  startOver?: boolean;
+  /** Whose word it is, kept on its row (R4-27): whoever sends says so; left out, it is not taken for the person's consent. */
+  by?: MessageSender;
 }
+
+/** The person's own word: what their windows and devices send. */
+export const PERSON: MessageSender = { kind: "person" };
+export const STUDIO: MessageSender = { kind: "studio" };
+
+/**
+ * Another session's or a page's text never runs as a `/` command (R4-34). The person's does, and Studio's: a 值守 item's
+ * prompt, a loop's wakeup and a confirmed plan are words the person set.
+ */
+const asWords = (text: string, by: MessageSender | undefined) => (by && by.kind !== "person" && by.kind !== "studio" ? notCommand(text) : text);
+
+/** raw.method of the notice a Claude session starts over with: its record was gone (R4-16, ClaudeRuntime.startOver). */
+export const STARTED_OVER = "claude/started-over";
 
 export interface RuntimeEvents {
   /** Every change, already persisted (except `item.delta`, which carries the last persisted seq). */
@@ -21,15 +55,32 @@ export interface RuntimeEvents {
   log: [string];
 }
 
+export interface AttachSessionInput {
+  profileId: Id;
+  workspace: Workspace;
+  options?: SessionOptions;
+}
+
 export interface SessionRuntimeApi {
   /** `resumeFrom` (Claude only, 接续已有会话 2026-11-05): an outside Claude session the new one goes on from (a copy of it). */
-  startSession(input: { taskId: Id | null; topicId: Id | null; profileId: Id; workspace: Workspace; title?: string; text?: string; options?: SessionOptions; resumeFrom?: string }): Promise<Session>;
+  startSession(input: { taskId: Id | null; topicId: Id | null; squadId?: Id; profileId: Id; workspace: Workspace; title?: string; text?: string; /** Whose word `text` is. */ by?: MessageSender; options?: SessionOptions; resumeFrom?: string }): Promise<Session>;
+  /** Binds an existing session in-place to a fresh backend thread/process on `profileId`, preserving its id and history. */
+  attachSession?(sessionId: Id, input: AttachSessionInput): Promise<Session>;
+  /** Releases live runtime resources for an existing session after it switched to another runtime in-place. */
+  detachSession?(sessionId: Id): Promise<void>;
+  /** Switches an existing session in-place across profiles or runtimes (router coordinates attach + detach). */
+  switchSession?(sessionId: Id, input: AttachSessionInput): Promise<Session>;
   /** Claude only (接续已有会话, 2026-11-05): sessions started outside Studio that a new task can go on from. */
   outsideSessions?(): Promise<OutsideSessionList>;
   /** Claude only: the end of one of those, to recognise it; null when it has no conversation. */
   outsidePreview?(ref: string): Promise<OutsideSessionPreview | null>;
   /** Claude only: throws why a new session of the profile cannot go on from that outside session. */
   checkResume?(profileId: Id, ref: string): Promise<void>;
+  /**
+   * 自动命名 on this computer's login (2026-12-01): one question with no tools and nothing kept, the answer's text.
+   * Claude: the subscription's Claude Code login; Codex: `codex exec --ephemeral`. `runtime` picks one on the router.
+   */
+  askOnce?(runtime: "claude" | "codex", req: AskOnceRequest): Promise<string>;
   /** Models (with efforts) and permission settings the profile's CLI offers. */
   choices(profileId: Id): Promise<ProfileChoices>;
   /** Switches the session's model, effort or permissions (Claude: at once; Codex: from the next turn). */
@@ -49,15 +100,36 @@ export interface SessionRuntimeApi {
    * 立即发送 (2026-11-02, Claude and Codex): a message still waiting (`delivery: "waiting"`) is read by the model now —
    * the running turn gives way, as the CLIs' Send now does. Nothing when it is not waiting any more.
    */
-  sendNow?(sessionId: Id, itemId: Id): Promise<void>;
+  sendNow?(sessionId: Id, itemId: Id, options?: SendOptions): Promise<void>;
+  /**
+   * 撤回 (R3-5, 2026-12-03): a message still waiting is taken back before the model reads it; its row becomes
+   * `withdrawn`. false: the model got it already (or it is not waiting). Absent: the runtime cannot (Codex: its waiting
+   * message went to app-server with turn/steer at once, the user 12-03 — leave Codex as it is).
+   */
+  withdraw?(sessionId: Id, itemId: Id): Promise<boolean>;
   /**
    * 重新发送 a message its process never read (`delivery: "unsent"`), or one of Studio's inbox (`held`, 2026-11-04): the same
    * item goes again, with its `images`; `now` as for sendMessage.
    */
   resend?(sessionId: Id, itemId: Id, images: readonly Attachment[], options?: SendOptions): Promise<{ mode: SendMode }>;
-  fork(sessionId: Id, profileId?: Id): Promise<Session>;
+  /**
+   * Claude only (R4-16, 2026-12-08): why the model would remember nothing of this session's conversation if it were
+   * written to now; null when it would. Sending then fails with `memory_gone` unless `startOver`.
+   */
+  lostMemory?(sessionId: Id): string | null;
+  /** A new session from this one's conversation (no model call): see ForkSpec. */
+  fork(sessionId: Id, spec?: ForkSpec): Promise<Session>;
   archive(sessionId: Id): Promise<Session[]>;
   unarchive(sessionId: Id): Promise<Session[]>;
+  /** After sessions of its were archived in the store: closes what they have open (archive, and a batch at once, R5-4). */
+  putAway(sessions: readonly Session[]): Promise<void>;
+  /** After they were restored there: what it takes to go on with them. */
+  takeBack(sessions: readonly Session[]): Promise<void>;
+  /**
+   * Deletes the CLI's own record of a session Studio has deleted (R4-19); fine when it is gone already. Throws
+   * RecordInUse when the CLI still needs it, anything else when it could not be asked.
+   */
+  forget?(record: CliRecord): Promise<void>;
   respondApproval(sessionId: Id, approvalId: string, decision: ApprovalDecision): Promise<void>;
   /** Answers a pending `question` item (stage 12): the reply must fit its source (see QuestionReply). */
   answerQuestion(sessionId: Id, itemId: Id, reply: QuestionReply): Promise<void>;
@@ -77,8 +149,9 @@ export interface SessionRuntimeApi {
   reclaim?(sessionId: Id): Promise<Session>;
   /** The runtime's own `/` commands and skills for the session (stage 12, S12-E); Studio's are added by the Host. */
   listCommands?(sessionId: Id): Promise<SlashCommandList>;
+  codexMode?(sessionId: Id): Promise<CodexModeState>;
   /** Runs one (`compact` included); see `POST /api/sessions/:id/commands`. */
-  runCommand?(sessionId: Id, name: string, args: string): Promise<SlashCommandResult>;
+  runCommand?(sessionId: Id, name: string, args: string, options?: SendOptions): Promise<SlashCommandResult>;
   /** Stops a background command (Claude only). */
   stopBackground?(sessionId: Id, taskId: string): Promise<void>;
   /** Claude only (stage 15): stop the session's loop, or switch going on by itself after a usage limit. */
@@ -90,6 +163,12 @@ export interface SessionRuntimeApi {
    * server's): a running process takes it as the runtime can (see McpApply). Claude and DSH.
    */
   refreshMcp?(sessionId: Id): Promise<McpApply>;
+  /**
+   * AMO MCP 瘦身 (plans/mcp-size.md, 2026-11-26): the session loaded a group of AMO tools (amo_tools) — true when its
+   * running process lists them at once, in the turn going on. Claude only (its in-process server is changed in place);
+   * the others bring their list along before the next message (each runtime's send).
+   */
+  syncAmoTools?(sessionId: Id): Promise<boolean>;
   /** Claude: the MCP servers of the session's running process as it reports them now; null when none runs. */
   mcpStatus?(sessionId: Id): Promise<Array<{ name: string; status: string; error?: string; source?: string }> | null>;
   on(event: "event", listener: (e: HostEvent) => void): unknown;
@@ -97,7 +176,18 @@ export interface SessionRuntimeApi {
 }
 
 /** The optional operations: a router made `around` one runtime offers only those that runtime has. */
-const OPTIONAL = ["usage", "cachedUsage", "handoff", "reclaim", "listCommands", "runCommand", "stopBackground", "setWakeChoice", "applyChatSettings", "refreshMcp", "mcpStatus", "outsideSessions", "outsidePreview", "checkResume"] as const;
+/** One question asked outside any session (askOnce). `model` null: the runtime's light model. */
+export interface AskOnceRequest {
+  system: string;
+  input: string;
+  model: string | null;
+  timeoutMs: number;
+}
+
+const OPTIONAL = ["usage", "cachedUsage", "handoff", "reclaim", "lostMemory", "forget", "listCommands", "codexMode", "runCommand", "stopBackground", "setWakeChoice", "applyChatSettings", "refreshMcp", "syncAmoTools", "mcpStatus", "outsideSessions", "outsidePreview", "checkResume", "askOnce"] as const;
+
+/** A record its CLI still needs: a Codex thread another one was forked from. Tried again later. */
+export class RecordInUse extends Error {}
 
 /**
  * Routes calls to the runtime of the session, or of the profile for new sessions. The Host's own (host-process.ts) has
@@ -180,10 +270,22 @@ export class RuntimeRouter extends EventEmitter<RuntimeEvents> implements Sessio
   }
 
   startSession(input: Parameters<SessionRuntimeApi["startSession"]>[0]) {
-    return this.requireProfileRuntime(input.profileId).startSession(input);
+    return this.requireProfileRuntime(input.profileId).startSession(input.text ? { ...input, text: asWords(input.text, input.by) } : input);
+  }
+  async switchSession(sessionId: Id, input: AttachSessionInput): Promise<Session> {
+    const current = this.store.getSession(sessionId);
+    if (!current) throw new Error(`session ${sessionId} not found`);
+    const oldRuntime = this.byRuntime(current.runtime);
+    const newRuntime = this.requireProfileRuntime(input.profileId);
+    if (!newRuntime.attachSession) throw Object.assign(new Error("目标渠道不支持在当前对话直接切换"), { code: "bad_request" });
+    const updated = await newRuntime.attachSession(sessionId, input);
+    if (oldRuntime !== newRuntime) {
+      await oldRuntime.detachSession?.(sessionId).catch((err: unknown) => this.emit("log", `detach ${current.runtime} for ${sessionId} failed: ${String(err)}`));
+    }
+    return updated;
   }
   sendMessage(sessionId: Id, text: string, images: readonly Attachment[] = [], options: SendOptions = {}) {
-    return this.forSession(sessionId).sendMessage(sessionId, text, images, options);
+    return this.forSession(sessionId).sendMessage(sessionId, asWords(text, options.by), images, options);
   }
   outsideSessions(): Promise<OutsideSessionList> {
     const r = this.claude;
@@ -194,20 +296,33 @@ export class RuntimeRouter extends EventEmitter<RuntimeEvents> implements Sessio
     const r = this.claude;
     return r?.outsidePreview ? r.outsidePreview(ref) : Promise.resolve(null);
   }
+  askOnce(runtime: "claude" | "codex", req: AskOnceRequest): Promise<string> {
+    const r = this.runtimes[runtime] ?? this.fallback;
+    if (!r?.askOnce) return Promise.reject(Object.assign(new Error(`这个 Studio 没有 ${runtime === "claude" ? "Claude" : "Codex"}`), { code: "conflict" }));
+    return r.askOnce(runtime, req);
+  }
   async checkResume(profileId: Id, ref: string): Promise<void> {
     const r = this.claude;
     if (!r?.checkResume) throw Object.assign(new Error("这个 Studio 没有 Claude"), { code: "bad_request" });
     return r.checkResume(profileId, ref);
   }
-  sendNow(sessionId: Id, itemId: Id): Promise<void> {
+  sendNow(sessionId: Id, itemId: Id, options: SendOptions = {}): Promise<void> {
     const r = this.forSession(sessionId);
     if (!r.sendNow) throw Object.assign(new Error("这种会话不能立即发送：消息会在这一轮结束后发出"), { code: "bad_request" });
-    return r.sendNow(sessionId, itemId);
+    return r.sendNow(sessionId, itemId, options);
+  }
+  withdraw(sessionId: Id, itemId: Id): Promise<boolean> {
+    const r = this.forSession(sessionId);
+    if (!r.withdraw) throw Object.assign(new Error("这种会话的消息一发出就交给模型了，撤不回"), { code: "bad_request" });
+    return r.withdraw(sessionId, itemId);
   }
   resend(sessionId: Id, itemId: Id, images: readonly Attachment[] = [], options: SendOptions = {}): Promise<{ mode: SendMode }> {
     const r = this.forSession(sessionId);
     if (!r.resend) throw Object.assign(new Error("这种会话不能重新发送消息"), { code: "bad_request" });
     return r.resend(sessionId, itemId, images, options);
+  }
+  lostMemory(sessionId: Id): string | null {
+    return this.forSession(sessionId).lostMemory?.(sessionId) ?? null;
   }
   choices(profileId: Id) {
     return this.requireProfileRuntime(profileId).choices(profileId);
@@ -229,14 +344,31 @@ export class RuntimeRouter extends EventEmitter<RuntimeEvents> implements Sessio
   interrupt(sessionId: Id) {
     return this.forSession(sessionId).interrupt(sessionId);
   }
-  fork(sessionId: Id, profileId?: Id) {
-    return this.forSession(sessionId).fork(sessionId, profileId);
+  fork(sessionId: Id, spec?: ForkSpec) {
+    return this.forSession(sessionId).fork(sessionId, spec);
   }
   archive(sessionId: Id) {
     return this.forSession(sessionId).archive(sessionId);
   }
   unarchive(sessionId: Id) {
     return this.forSession(sessionId).unarchive(sessionId);
+  }
+  async putAway(sessions: readonly Session[]): Promise<void> {
+    for (const [r, own] of this.byOwner(sessions)) await r.putAway(own);
+  }
+  async takeBack(sessions: readonly Session[]): Promise<void> {
+    for (const [r, own] of this.byOwner(sessions)) await r.takeBack(own);
+  }
+  private byOwner(sessions: readonly Session[]): Map<SessionRuntimeApi, Session[]> {
+    const out = new Map<SessionRuntimeApi, Session[]>();
+    for (const s of sessions) {
+      const r = this.forSession(s.id);
+      out.set(r, [...(out.get(r) ?? []), s]);
+    }
+    return out;
+  }
+  async forget(record: CliRecord): Promise<void> {
+    await this.byRuntime(record.runtime).forget?.(record);
   }
   respondApproval(sessionId: Id, approvalId: string, decision: ApprovalDecision) {
     return this.forSession(sessionId).respondApproval(sessionId, approvalId, decision);
@@ -263,10 +395,15 @@ export class RuntimeRouter extends EventEmitter<RuntimeEvents> implements Sessio
     const r = this.forSession(sessionId);
     return r.listCommands ? r.listCommands(sessionId) : { commands: [] };
   }
-  runCommand(sessionId: Id, name: string, args: string): Promise<SlashCommandResult> {
+  runCommand(sessionId: Id, name: string, args: string, options: SendOptions = {}): Promise<SlashCommandResult> {
     const r = this.forSession(sessionId);
     if (!r.runCommand) throw new Error("this runtime has no commands");
-    return r.runCommand(sessionId, name, args);
+    return r.runCommand(sessionId, name, args, options);
+  }
+  codexMode(sessionId: Id): Promise<CodexModeState> {
+    const r = this.forSession(sessionId);
+    if (!r.codexMode) throw new Error("这个会话不支持 Codex 模式");
+    return r.codexMode(sessionId);
   }
   stopBackground(sessionId: Id, taskId: string): Promise<void> {
     const r = this.forSession(sessionId);
@@ -286,6 +423,10 @@ export class RuntimeRouter extends EventEmitter<RuntimeEvents> implements Sessio
     const r = this.forSession(sessionId);
     return r.refreshMcp ? r.refreshMcp(sessionId) : "codex-restart";
   }
+  async syncAmoTools(sessionId: Id): Promise<boolean> {
+    const r = this.forSession(sessionId);
+    return r.syncAmoTools ? r.syncAmoTools(sessionId) : false;
+  }
   async mcpStatus(sessionId: Id): Promise<Array<{ name: string; status: string; error?: string; source?: string }> | null> {
     const r = this.forSession(sessionId);
     return r.mcpStatus ? r.mcpStatus(sessionId) : null;
@@ -298,6 +439,8 @@ export type NewItemBody = DistributiveOmit<SessionItemInput, "id" | "sessionId" 
 export interface NewSessionInput {
   taskId: Id | null;
   topicId: Id | null;
+  /** A 小队's (R3-25); a fork or sub-agent takes its parent's without saying so (Store.createSession). */
+  squadId?: Id;
   parentId: Id | null;
   kind: Session["kind"];
   profileId: Id;
@@ -429,15 +572,19 @@ export abstract class RuntimeBase extends EventEmitter<RuntimeEvents> {
   }
 
   protected createSession(input: NewSessionInput): Session {
-    const s = this.store.createSession({ ...input, runtime: this.runtimeName, status: "idle", writer: "workbench" });
-    this.publish({ type: "session.upserted", session: s });
-    return s;
+    return this.store.transaction(() => {
+      const s = this.store.createSession({ ...input, runtime: this.runtimeName, status: "idle", writer: "workbench" });
+      this.publish({ type: "session.upserted", session: s });
+      return s;
+    });
   }
 
   protected updateSession(id: Id, patch: Parameters<Store["updateSession"]>[1]): Session {
-    const s = this.store.updateSession(id, patch);
-    this.publish({ type: "session.upserted", session: s });
-    return s;
+    return this.store.transaction(() => {
+      const s = this.store.updateSession(id, patch);
+      this.publish({ type: "session.upserted", session: s });
+      return s;
+    });
   }
 
   protected setStatus(id: Id, status: SessionStatus): void {
@@ -446,15 +593,18 @@ export abstract class RuntimeBase extends EventEmitter<RuntimeEvents> {
   }
 
   protected appendItem(sessionId: Id, body: NewItemBody, raw?: { method: string; itemId?: string; turnId?: string }): SessionItem {
-    const item = this.store.appendItem({
-      ...body,
-      id: newId("i"),
-      sessionId,
-      createdAt: this.now().toISOString(),
-      ...(raw ? { raw: { runtime: this.runtimeName, ...raw } } : {}),
-    } as SessionItemInput);
-    this.publish({ type: "item.appended", item });
-    return item;
+    // The item and its event in one commit (R4-18).
+    return this.store.transaction(() => {
+      const item = this.store.appendItem({
+        ...body,
+        id: newId("i"),
+        sessionId,
+        createdAt: this.now().toISOString(),
+        ...(raw ? { raw: { runtime: this.runtimeName, ...raw } } : {}),
+      } as SessionItemInput);
+      this.publish({ type: "item.appended", item });
+      return item;
+    });
   }
 
   protected updateItem(itemId: Id, fn: (item: SessionItem) => SessionItem): void {
@@ -462,16 +612,16 @@ export abstract class RuntimeBase extends EventEmitter<RuntimeEvents> {
     if (!current) return;
     const next = fn(current);
     if (next === current) return;
-    this.publish({ type: "item.updated", item: this.store.replaceItem(next) });
+    this.store.transaction(() => this.publish({ type: "item.updated", item: this.store.replaceItem(next) }));
   }
 
   protected publish(event: HostEventInput): HostEvent {
     const persisted = this.store.appendEvent(event);
-    this.emit("event", persisted);
+    this.store.afterCommit(() => this.emit("event", persisted));
     return persisted;
   }
 
   protected emitTransient(event: HostEventInput): void {
-    this.emit("event", { ...event, seq: this.store.lastEventSeq() } as HostEvent);
+    this.store.afterCommit(() => this.emit("event", { ...event, seq: this.store.lastEventSeq() } as HostEvent));
   }
 }

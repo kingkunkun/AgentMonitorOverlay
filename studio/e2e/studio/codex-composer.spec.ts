@@ -1,9 +1,21 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator } from "@playwright/test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ProfileChoices, Session, Workspace } from "@amo-studio/protocol";
 import { launchStudio, screenshot } from "../support/studio.js";
 import { closeTaskMenu, openTaskMenu } from "../support/task-menu.js";
+
+async function expectModelNameReadable(model: Locator): Promise<void> {
+  const name = model.locator(".composer-model-name");
+  await expect(name).toBeVisible();
+  await expect.poll(() => name.evaluate((el) => {
+    const renderedText = document.createRange();
+    renderedText.selectNodeContents(el);
+    const text = renderedText.getBoundingClientRect();
+    const button = el.closest("button")!.getBoundingClientRect();
+    return text.width > 0 && text.left >= button.left && text.right <= button.right && text.bottom <= button.bottom;
+  })).toBe(true);
+}
 
 test("Codex composer keeps prompts/files, changes actual model/effort/permissions, and stops generation", async () => {
   const studio = await launchStudio();
@@ -15,7 +27,7 @@ test("Codex composer keeps prompts/files, changes actual model/effort/permission
     const agent = page.getByTestId("msg-agent").last();
     await expect(agent.locator(".md-table")).toBeVisible({ timeout: 30_000 });
     const composer = page.getByRole("textbox", { name: "输入消息", exact: true });
-    await expect(composer).toHaveAttribute("placeholder", "和 AgentGlass 一起工作");
+    await expect(composer).toHaveAttribute("placeholder", "和合流工作台一起工作");
     await expect(page.locator(".chat-bar").getByTestId("hash-presets-open")).toBeVisible();
     await expect(page.getByRole("button", { name: "添加图片或文件", exact: true })).toBeVisible();
     await expect(page.getByTestId("switch-mcp")).toHaveCount(0);
@@ -98,7 +110,9 @@ test("Codex composer keeps prompts/files, changes actual model/effort/permission
 
     await page.getByTestId("nav-new-chat").click();
     await expect(page.getByRole("region", { name: "新聊天", exact: true })).toBeVisible();
+    await page.locator(".draft-composer").evaluate((el) => el.style.maxWidth = "340px");
     await expect(page.getByTestId("switch-model")).toBeVisible();
+    await expectModelNameReadable(page.getByTestId("switch-model"));
     await page.getByTestId("switch-model").click();
     await expect(page.getByRole("slider", { name: "思考强度" })).toBeVisible();
     await page.keyboard.press("Escape");
@@ -106,6 +120,35 @@ test("Codex composer keeps prompts/files, changes actual model/effort/permission
     await page.getByRole("dialog", { name: "权限", exact: true }).getByRole("button", { name: /完全访问权限/ }).click();
     await expect(page.getByTestId("switch-permission")).toContainText("完全访问");
     await screenshot(app, "studio", "codex-new-composer", page);
+  } finally { await studio.close(); }
+});
+
+test("a running Claude keeps its model chooser visible below the send hint in a narrow composer", async () => {
+  const studio = await launchStudio();
+  try {
+    const { page, app } = studio;
+    const ws = await studio.api<Workspace>("POST", "/api/workspaces", { path: studio.workspace("composer") });
+    await studio.api("POST", "/api/tasks", { title: "运行中的模型选择", workspaceId: ws.id, firstSession: { profileId: "claude-mock", text: "开始" } });
+    await page.getByTestId("task-card").filter({ hasText: "运行中的模型选择" }).click();
+    await expect(page.getByTestId("msg-agent").last()).toContainText("MOCK: 开始", { timeout: 30_000 });
+    await page.setViewportSize({ width: 960, height: 760 });
+    await expect(page.getByTestId("topbar-relay")).toBeInViewport({ ratio: 1 });
+    await expect(page.getByTestId("win-controls")).toBeInViewport({ ratio: 1 });
+    await page.locator(".composer-card").evaluate((el) => el.style.maxWidth = "340px");
+    const composer = page.getByRole("textbox", { name: "输入消息" });
+    await composer.fill("[[slow]]");
+    await composer.press("Enter");
+    await expect(page.getByRole("button", { name: "打断", exact: true })).toBeVisible();
+    const hint = page.locator(".composer-hint");
+    await expect(hint).toHaveText("工具调用后或本轮结束后读到 · Ctrl+Enter 立即发送");
+    await expect(page.locator(".chat-bar .composer-hint")).toHaveCount(0);
+    const model = page.getByTestId("switch-model");
+    await expectModelNameReadable(model);
+    await expect(model).toBeInViewport({ ratio: 1 });
+    await model.click();
+    await expect(page.getByTestId("model-effort-popover").getByRole("button", { name: "选择模型", exact: true })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await screenshot(app, "studio", "running-model-picker", page);
   } finally { await studio.close(); }
 });
 
