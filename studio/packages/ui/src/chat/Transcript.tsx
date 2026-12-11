@@ -1,12 +1,13 @@
-import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { Annotation, ApprovalDecision, Session, SessionItem, TurnUsage } from "@amo-studio/protocol";
-import { inTurn, messageOrigin, splitChatContext, splitAnnotationRefs, splitRoleUpdate } from "@amo-studio/protocol";
+import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { Annotation, ApprovalDecision, Session, SessionItem, TurnDecode, TurnUsage } from "@amo-studio/protocol";
+import { capabilitiesOf, inTurn, messageOrigin, splitAnnotationRefs, splitChatContext, splitRoleUpdate, whoSaid, withoutFrames } from "@amo-studio/protocol";
 import { OriginMessage } from "./OriginMessage.js";
+import { RuleOffer } from "./ApprovalRules.js";
 import { Markdown } from "../lib/markdown.js";
 import { copyText } from "../host/client.js";
 import { IconCheck, IconChevronDown, IconChevronRight, IconCopy, IconEdit, IconFork, IconTerminal, IconSparkle } from "./icons.js";
 import { ProcessGroup, Shimmer, MemberRow } from "./ProcessRows.js";
-import { buildTranscript, clock, foldable, formatDuration, formatTokens, outputSpeed, segmentMembers, turnLabel, windowStart, type AgentItem, type ApprovalItem, type Row, type Segment, type TurnItem } from "./turns.js";
+import { buildTranscript, clock, foldable, formatDuration, formatTokens, keepUnchanged, outputSpeed, segmentMembers, shownUsage, turnLabel, waitsForBackground, windowStart, type AgentItem, type ApprovalItem, type Row, type Segment, type TurnItem } from "./turns.js";
 import type { TranscriptView } from "./prefs.js";
 import { MessageFiles, MessageImages } from "../attach/MessageAttachments.js";
 import { splitFileRefItems } from "../attach/refs.js";
@@ -44,8 +45,15 @@ interface TranscriptProps {
   onJump(sessionId: string): void;
   /** A turn the drawn window must include (the place 后退 goes back to). */
   keepTurn?: string;
-  /** 立即发送 a message still waiting, or 重新发送 one never read (2026-11-02); absent: no buttons (read only). */
-  onDelivery?(itemId: string, action: DeliveryAction): void;
+  /**
+   * 立即发送 a message still waiting, or 重新发送 one never read (2026-11-02), or 撤回 a waiting one of the person's
+   * (R3-5, 2026-12-03); absent: no buttons (read only).
+   */
+  onDelivery?(itemId: string, action: DeliveryAction): Promise<boolean> | void;
+  /** 撤回 is offered under the person's waiting messages (R3-5): not in a Codex session (turn/steer, cannot be recalled). */
+  canWithdraw?: boolean;
+  /** 撤回 greyed, and why: a remote task whose computer's Studio is too old to take it from this one. */
+  withdrawOff?: string;
   /**
    * 立即发送 was asked and the turn has not given way yet (2026-11-03, 问题 #16: the turn can take a while to stop, and
    * the row still read 「等待送达 · 立即发送」 as if the send had not gone): waiting messages say it is being interrupted.
@@ -68,24 +76,32 @@ interface TranscriptProps {
   sendNowOff?: string;
   /** 审阅进度 (测试功能; 第二版 2026-11-16): each reply's line at its right. Absent: nothing of it is drawn. */
   review?: ReviewView;
+  /** The turn that runs is not among `items` (a 领队 dealing with its 队员, R4-14): what the running line says instead. */
+  elsewhere?: string;
 }
 
-export type DeliveryAction = "now" | "resend";
+export type DeliveryAction = "now" | "resend" | "withdraw";
+
+/** A message of the person's → how many of a 领队's 队员's the model read with it (R4-14, squads/leadTalk): shown as a number, whole in 小队动态. */
+export const AlsoReadContext = createContext<ReadonlyMap<string, number> | null>(null);
+
+/** Notices drawn as something else, by their id (a 领队's 领队告诉你 cards, R4-14). */
+export const DrawnAsContext = createContext<ReadonlyMap<string, ReactNode> | null>(null);
 
 /** onDelivery for the person's messages, however deep in the turns they are drawn. */
-const DeliveryContext = createContext<{ onDelivery: TranscriptProps["onDelivery"]; givingWay: boolean; waitsForSubagents: boolean; sendNowOff?: string; idle?: boolean }>({ onDelivery: undefined, givingWay: false, waitsForSubagents: false });
+const DeliveryContext = createContext<{ onDelivery: TranscriptProps["onDelivery"]; givingWay: boolean; waitsForSubagents: boolean; sendNowOff?: string; idle?: boolean; canWithdraw?: boolean; withdrawOff?: string }>({ onDelivery: undefined, givingWay: false, waitsForSubagents: false });
 /**
- * onFork for each turn's footer. `claude`: a Claude turn from before fork points (none recorded) can only be forked
+ * onFork for each turn's footer. `needsPoint`: a Claude turn from before fork points (none recorded) can only be forked
  * when it is the latest (plans/done/session-fork.md), so the older ones show no button.
  */
-const ForkContext = createContext<{ onFork: TranscriptProps["onFork"]; claude: boolean; off?: string }>({ onFork: undefined, claude: false });
+const ForkContext = createContext<{ onFork: TranscriptProps["onFork"]; needsPoint: boolean; off?: string }>({ onFork: undefined, needsPoint: false });
 
 /** Drawn again only when what it shows changes (2026-10-20: every key typed in the composer drew the whole conversation). */
 export const Transcript = memo(TranscriptBody);
 
 function TranscriptBody(props: TranscriptProps) {
-  const claude = (props.forkRuntime ?? props.session?.runtime) === "claude";
-  const fork = useMemo(() => ({ onFork: props.onFork, claude, ...(props.forkOff ? { off: props.forkOff } : {}) }), [props.onFork, claude, props.forkOff]);
+  const needsPoint = capabilitiesOf(props.forkRuntime ?? props.session?.runtime).forkNeedsPoint;
+  const fork = useMemo(() => ({ onFork: props.onFork, needsPoint, ...(props.forkOff ? { off: props.forkOff } : {}) }), [props.onFork, needsPoint, props.forkOff]);
   return (
     <ForkContext.Provider value={fork}>
       <TranscriptInner {...props} />
@@ -93,12 +109,13 @@ function TranscriptBody(props: TranscriptProps) {
   );
 }
 
-function TranscriptInner({ session, items, annotations, model, busy, view, onApprove, onJump, keepTurn, onDelivery, givingWay = false, waitsForSubagents = false, sendNowOff, review }: TranscriptProps) {
+function TranscriptInner({ session, items, annotations, model, busy, view, onApprove, onJump, keepTurn, onDelivery, givingWay = false, waitsForSubagents = false, sendNowOff, canWithdraw = false, withdrawOff, review, elsewhere }: TranscriptProps) {
   // No turn runs (2026-11-15): a held message then waits for the person — they stopped the session or are writing in it.
   const idle = !!session && !inTurn(session.status);
-  const delivery = useMemo(() => ({ onDelivery, givingWay, waitsForSubagents, idle, ...(sendNowOff ? { sendNowOff } : {}) }), [onDelivery, givingWay, waitsForSubagents, idle, sendNowOff]);
+  const delivery = useMemo(() => ({ onDelivery, givingWay, waitsForSubagents, idle, canWithdraw, ...(sendNowOff ? { sendNowOff } : {}), ...(withdrawOff ? { withdrawOff } : {}) }), [onDelivery, givingWay, waitsForSubagents, idle, canWithdraw, sendNowOff, withdrawOff]);
   const sessionRunning = session?.status === "running" || session?.status === "awaiting-approval" || session?.status === "awaiting-answer";
-  const segments = useMemo(() => buildTranscript(items, sessionRunning), [items, sessionRunning]);
+  const built = useRef<Segment[]>([]);
+  const segments = useMemo(() => (built.current = keepUnchanged(built.current, buildTranscript(items, sessionRunning))), [items, sessionRunning]);
   const reviewCtx = review ?? null;
   // Turns the person unfolded or folded, against how finished turns start: folded, except in 详细 (2026-11-04, the
   // user: the replies in between and the work's headings are what is read there) — 完全展开 does not fold at all.
@@ -111,14 +128,16 @@ function TranscriptInner({ session, items, annotations, model, busy, view, onApp
   // The drawn window: from the turn keyed `key` on (null: all of them), worked out once per session and view; new
   // turns come after it. 完全展开 draws every turn's work, so it holds fewer turns.
   const unfoldedWork = view === "verbose" || view === "detailed";
-  const [from, setFrom] = useState<{ session: string | undefined; view: TranscriptView; key: string | null } | null>(null);
-  const settled = !!from && from.session === session?.id && from.view === view;
+  // A 领队's chat and 全部按时间看 (R4-14) each have their own: one that begins at a turn the other does not have would draw all.
+  const chatOnly = elsewhere !== undefined;
+  const [from, setFrom] = useState<{ session: string | undefined; view: TranscriptView; chatOnly: boolean; key: string | null } | null>(null);
+  const settled = !!from && from.session === session?.id && from.view === view && from.chatOnly === chatOnly && (from.key === null || !chatOnly || segments.some((s) => s.key === from.key));
   const startAt = (index: number) => segments[index]?.key ?? null;
   const fromKey = settled ? from.key : startAt(windowStart(segments, unfoldedWork, segments.length, undefined, keepTurn));
   const start = fromKey === null ? 0 : Math.max(0, segments.findIndex((s) => s.key === fromKey));
   useEffect(() => {
-    if (!settled && segments.length) setFrom({ session: session?.id, view, key: fromKey });
-  }, [settled, segments.length, session?.id, view, fromKey]);
+    if (!settled && segments.length) setFrom({ session: session?.id, view, chatOnly, key: fromKey });
+  }, [settled, segments.length, session?.id, view, chatOnly, fromKey]);
 
   // 显示更早的: the turn that was first stays where it was on screen (the browser does not anchor at the very top).
   const earlierRef = useRef<HTMLButtonElement>(null);
@@ -132,7 +151,7 @@ function TranscriptInner({ session, items, annotations, model, busy, view, onApp
   const showEarlier = () => {
     const first = earlierRef.current?.nextElementSibling;
     if (first instanceof HTMLElement) keepInPlace.current = { el: first, top: first.getBoundingClientRect().top };
-    setFrom({ session: session?.id, view, key: startAt(windowStart(segments, unfoldedWork, start)) });
+    setFrom({ session: session?.id, view, chatOnly, key: startAt(windowStart(segments, unfoldedWork, start)) });
   };
 
   const segmentsRef = useRef(segments);
@@ -158,7 +177,23 @@ function TranscriptInner({ session, items, annotations, model, busy, view, onApp
     return () => window.removeEventListener(REVEAL_ITEM_EVENT, reveal);
   }, []);
 
-  const highlights = (id: string) => annotations.filter((a) => a.itemId === id && !a.sentAt);
+  // What every turn is given stays the same between two pieces of a streaming reply, so only the turn that changed is
+  // drawn again (R4-5: TurnView and RowView are memo; what else a turn shows comes through the contexts).
+  const highlights = useCallback((id: string) => annotations.filter((a) => a.itemId === id && !a.sentAt), [annotations]);
+  const calls = useRef({ onApprove, onJump });
+  calls.current = { onApprove, onJump };
+  const approve = useCallback<TranscriptProps["onApprove"]>((item, decision) => calls.current.onApprove(item, decision), []);
+  const jump = useCallback((id: string) => calls.current.onJump(id), []);
+  const toggle = useCallback(
+    (key: string) =>
+      setToggled((cur) => {
+        const next = new Set(cur);
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        return next;
+      }),
+    [],
+  );
   const last = segments.at(-1);
   const runningTurn = last?.running ? last.turn : null;
 
@@ -181,24 +216,19 @@ function TranscriptInner({ session, items, annotations, model, busy, view, onApp
           model={model}
           busy={busy}
           unfolded={toggled.has(seg.key) !== startsOpen}
-          onToggle={() =>
-            setToggled((cur) => {
-              const next = new Set(cur);
-              if (next.has(seg.key)) next.delete(seg.key);
-              else next.add(seg.key);
-              return next;
-            })
-          }
+          onToggle={toggle}
           highlights={highlights}
-          onApprove={onApprove}
-          onJump={onJump}
+          onApprove={approve}
+          onJump={jump}
         />
         </RowBoundary>
       ))}
       {sessionRunning && (
         <RunningStatus
           turn={runningTurn}
+          {...(elsewhere && !runningTurn ? { elsewhere } : {})}
           compacting={!!last?.running && [...segmentMembers(last), ...last.tail].some((i) => i.type === "compaction" && i.state === "running")}
+          background={!!last?.running && waitsForBackground([...segmentMembers(last), ...last.tail])}
           awaiting={session?.status === "awaiting-answer" ? "等你回答" : session?.status === "awaiting-approval" ? "等待你的确认" : null}
         />
       )}
@@ -221,7 +251,7 @@ function scrollerOf(el: HTMLElement): HTMLElement | null {
   return null;
 }
 
-function TurnView({
+const TurnView = memo(function TurnView({
   seg,
   latest,
   recent,
@@ -241,7 +271,7 @@ function TurnView({
   model: string;
   busy: boolean;
   unfolded: boolean;
-  onToggle(): void;
+  onToggle(key: string): void;
   highlights(id: string): Annotation[];
   onApprove: TranscriptProps["onApprove"];
   onJump(id: string): void;
@@ -261,7 +291,7 @@ function TurnView({
           className={`turn-fold${canFold ? "" : " static"}${seg.turn?.state === "failed" ? " failed" : seg.turn?.state === "interrupted" ? " stopped" : ""}`}
           data-testid="turn-fold"
           aria-expanded={canFold ? !folded : undefined}
-          onClick={() => canFold && onToggle()}
+          onClick={() => canFold && onToggle(seg.key)}
           tabIndex={canFold ? 0 : -1}
         >
           <span className="turn-fold-label">{turnLabel(seg.turn)}</span>
@@ -298,9 +328,9 @@ function TurnView({
           answer={seg.answer}
           turnId={seg.turn?.turnId}
           forkable={latest || !!seg.turn?.forkPoint}
-          usage={seg.turn?.usage}
+          usage={shownUsage(seg.turn)}
           speed={outputSpeed(seg.turn ?? undefined)}
-          approx={seg.turn?.decode?.basis === "request"}
+          basis={seg.turn?.decode?.basis}
           subs={subagentsUsage(segmentMembers(seg))}
           endedAt={seg.turn?.endedAt}
           model={model}
@@ -309,9 +339,9 @@ function TurnView({
       )}
     </section>
   );
-}
+});
 
-function RowView({
+const RowView = memo(function RowView({
   row,
   view,
   flat,
@@ -334,9 +364,10 @@ function RowView({
     return <ProcessGroup members={row.members} closed={row.closed} view={view} flat={flat || (view === "detailed" && !row.closed)} onJump={onJump} />;
   }
   return <StandaloneItem item={row.item} busy={busy} highlights={highlights} onApprove={onApprove} />;
-}
+});
 
 function StandaloneItem({ item, busy, highlights, onApprove }: { item: SessionItem; busy: boolean; highlights(id: string): Annotation[]; onApprove: TranscriptProps["onApprove"] }) {
+  const drawnAs = useContext(DrawnAsContext);
   switch (item.type) {
     case "user":
       return <UserBubble item={item} />;
@@ -355,7 +386,7 @@ function StandaloneItem({ item, busy, highlights, onApprove }: { item: SessionIt
         </div>
       );
     case "notice":
-      return <NoticeRow item={item} />;
+      return drawnAs?.get(item.id) ?? <NoticeRow item={item} />;
     case "compaction":
       return <CompactionRow item={item} />;
     case "command":
@@ -373,15 +404,17 @@ function StandaloneItem({ item, busy, highlights, onApprove }: { item: SessionIt
 function UserBubble({ item }: { item: Extract<SessionItem, { type: "user" }> }) {
   const { text: sent, update } = splitRoleUpdate(item.text);
   const carried = splitChatContext(sent);
+  const also = useContext(AlsoReadContext)?.get(item.id);
   // From an agent or from Studio, not the person (2026-11-15, 交流框架): a folded row instead of their bubble.
   const from = messageOrigin({ text: carried.text, origin: item.origin });
   if (from)
     return (
       <OriginMessage itemId={item.id} origin={from.origin} body={from.body}>
-        {item.delivery && <DeliveryLine itemId={item.id} delivery={item.delivery} withPerson={item.withPerson === true} />}
+        {item.delivery && <DeliveryLine itemId={item.id} delivery={item.delivery} withPerson={item.withPerson === true} own={false} />}
       </OriginMessage>
     );
-  const { text: own, refs: annotations } = splitAnnotationRefs(carried.text);
+  // A 值守 session's first message is drawn as a bubble too: without the frame around what its check found (R4-34).
+  const { text: own, refs: annotations } = splitAnnotationRefs(whoSaid(item) === "other" ? withoutFrames(carried.text) : carried.text);
   const { text: withRefs, refs } = splitFileRefItems(own);
   // Its @ names (快速提交 among them) coloured as in the composer; what the message told the model of them on hover.
   const { text, names, commit, blocks } = splitMentionRefs(withRefs);
@@ -427,7 +460,12 @@ function UserBubble({ item }: { item: Extract<SessionItem, { type: "user" }> }) 
           </span>
         )}
       </div>
-      {item.delivery && <DeliveryLine itemId={item.id} delivery={item.delivery} withPerson={item.withPerson === true} />}
+      {item.delivery && <DeliveryLine itemId={item.id} delivery={item.delivery} withPerson={item.withPerson === true} own />}
+      {also && (
+        <span className="msg-also" title="这一轮领队同时读了队员发来的这些，全文在上面的「小队动态」" data-testid="msg-also">
+          同时送进去 {also} 条队员的消息
+        </span>
+      )}
     </div>
   );
 }
@@ -436,10 +474,20 @@ function UserBubble({ item }: { item: Extract<SessionItem, { type: "user" }> }) 
  * 立即发送 (2026-11-02): a message sent while the model worked and not read yet (Claude: after its next tool call or at
  * the turn's end; Codex: at its next step), or one whose process went before reading it.
  */
-function DeliveryLine({ itemId, delivery, withPerson }: { itemId: string; delivery: NonNullable<Extract<SessionItem, { type: "user" }>["delivery"]>; withPerson: boolean }) {
-  const { onDelivery, givingWay, waitsForSubagents, sendNowOff, idle } = useContext(DeliveryContext);
-  const [asked, setAsked] = useState(false);
-  useEffect(() => setAsked(false), [delivery]);
+function DeliveryLine({ itemId, delivery, withPerson, own }: { itemId: string; delivery: NonNullable<Extract<SessionItem, { type: "user" }>["delivery"]>; withPerson: boolean; own: boolean }) {
+  const { onDelivery, givingWay, waitsForSubagents, sendNowOff, idle, canWithdraw, withdrawOff } = useContext(DeliveryContext);
+  const [asked, setAsked] = useState<DeliveryAction | null>(null);
+  useEffect(() => setAsked(null), [delivery]);
+  // 撤回 (2026-11-25, 本机的事项): the sender took it back while it was still queued; the model never read it. The
+  // person's own (R3-5, 2026-12-03): they took it back from under 等待送达.
+  if (delivery === "withdrawn")
+    return (
+      <div className="msg-delivery withdrawn" data-testid="msg-delivery" data-delivery="withdrawn">
+        <span className="msg-delivery-state" title={own ? "你在模型读到之前撤回了这条，模型不会读到它；文字已放回输入框" : "发它的会话在它送进去之前撤回了，模型没有读到这条"}>
+          {own ? "× 已撤回（模型没读到）" : "× 已撤回（发的一方收回了，没送进会话）"}
+        </span>
+      </div>
+    );
   // `held` (2026-11-04): from an agent or from Studio (中转回复, 值守, 传话…), in the session's inbox until its turn is over;
   // 立即发送 puts it in now, as a waiting message's does.
   const held = delivery === "held";
@@ -447,7 +495,7 @@ function DeliveryLine({ itemId, delivery, withPerson }: { itemId: string; delive
   const forPerson = held && !!idle;
   const waiting = delivery === "waiting" || held;
   // 问题 #16: once 立即发送 is under way (this button, or Ctrl+Enter in the composer) the row says so until it is read.
-  const interrupting = delivery === "waiting" && (asked || givingWay);
+  const interrupting = delivery === "waiting" && (asked === "now" || givingWay);
   const forSubagents = delivery === "waiting" && waitsForSubagents;
   // 2026-11-08: went in right behind the person's message after a pause; read next by itself, so no 立即发送 (it would
   // cut off the person's own turn). Ctrl+Enter in the composer still makes the turn give way.
@@ -475,14 +523,32 @@ function DeliveryLine({ itemId, delivery, withPerson }: { itemId: string; delive
           type="button"
           className="msg-delivery-btn"
           data-testid={waiting ? "send-now" : "resend"}
-          disabled={asked || (waiting && !!sendNowOff)}
+          disabled={!!asked || (waiting && !!sendNowOff)}
           title={waiting && sendNowOff ? sendNowOff : forPerson ? "不等了，现在就送进去：模型会马上开始读这条" : held ? "不等这一轮结束，现在就送进去：会打断当前这一步，让模型马上读到这条" : waiting ? "打断当前这一步，让模型马上读到这条（Ctrl+Enter 发送也是这样）" : "把这条消息再发一次"}
           onClick={() => {
-            setAsked(true);
-            onDelivery(itemId, waiting ? "now" : "resend");
+            const action = waiting ? "now" : "resend";
+            setAsked(action);
+            onDelivery(itemId, action);
           }}
         >
           {waiting ? "立即发送" : asked ? "正在发送…" : "重新发送"}
+        </button>
+      )}
+      {/* 撤回 (R3-5, 2026-12-03, the user: 敲错了能拿回来): the person's own, still waiting; the text goes back to the composer. */}
+      {onDelivery && own && canWithdraw && delivery === "waiting" && !interrupting && !behindPerson && (
+        <button
+          type="button"
+          className="msg-delivery-btn"
+          data-testid="withdraw-waiting"
+          disabled={!!asked || !!withdrawOff}
+          title={withdrawOff ?? "模型还没读到这条：撤回后它不会读到，文字放回输入框，改好再发"}
+          onClick={() => {
+            setAsked("withdraw");
+            // Not taken back (refused, or the Host could not be reached): the button is there again.
+            void onDelivery(itemId, "withdraw")?.then((ok) => !ok && setAsked(null));
+          }}
+        >
+          {asked === "withdraw" ? "正在撤回…" : "撤回"}
         </button>
       )}
       {onDelivery && waiting && sendNowOff && !interrupting && !behindPerson && (
@@ -526,6 +592,7 @@ function ApprovalCard({ item, busy, onApprove }: { item: ApprovalItem; busy: boo
           拒绝
         </button>
       </div>
+      <RuleOffer item={item} busy={busy} />
     </div>
   );
 }
@@ -544,11 +611,14 @@ type SubsUsage = { count: number; input: number; cachedInput: number; output: nu
 /** The speed's explanation: generation only, or (a Claude subagent's, 2026-10-27) from each request on. */
 const SPEED_TITLE = "输出 token ÷ 生成用时：每次模型调用从第一个输出 token 到结束（不含等首个 token、命令、工具和等你确认的时间，和 DSH 一样）";
 const APPROX_SPEED_TITLE = "子 agent 的速度是估算：输出 token ÷ 每次调用从发出请求到写完的时间（含等第一个 token 的时间，Studio 拿不到子 agent 的逐字输出），所以比主会话的生成速度偏低，不能直接比";
+const AGY_SPEED_TITLE = "Gemini 的速度：输出 token ÷ 这一轮每次模型调用从发出请求到最后一段输出的时间，取自 agy 自己记的会话记录（含等第一个 token 的时间，agy 不逐字推送），所以比 Claude / DSH 主会话的生成速度偏低，不能直接比";
+// Gemini's "chunks" estimate is not shown any more (turns.ts outputSpeed, 2026-12-01); "agy" from agy's own record (12-03).
+const speedTitle = (basis: TurnDecode["basis"]) => (basis === "request" ? APPROX_SPEED_TITLE : basis === "agy" ? AGY_SPEED_TITLE : SPEED_TITLE);
 
-function TurnFooter({ answer, turnId, forkable, usage, speed, approx, subs, endedAt, model, always }: { answer: AgentItem; turnId?: string; forkable: boolean; usage?: TurnUsage; speed: number | null; approx: boolean; subs: SubsUsage | null; endedAt?: string; model: string; always: boolean }) {
+function TurnFooter({ answer, turnId, forkable, usage, speed, basis, subs, endedAt, model, always }: { answer: AgentItem; turnId?: string; forkable: boolean; usage?: TurnUsage; speed: number | null; basis: TurnDecode["basis"]; subs: SubsUsage | null; endedAt?: string; model: string; always: boolean }) {
   const [copied, setCopied] = useState(false);
   const fork = useContext(ForkContext);
-  const onFork = fork.onFork && (forkable || !fork.claude) ? fork.onFork : undefined;
+  const onFork = fork.onFork && (forkable || !fork.needsPoint) ? fork.onFork : undefined;
   useEffect(() => {
     if (!copied) return;
     const t = setTimeout(() => setCopied(false), 1500);
@@ -571,10 +641,10 @@ function TurnFooter({ answer, turnId, forkable, usage, speed, approx, subs, ende
         </button>
       )}
       <span className="turn-foot-time">{clock(endedAt ?? answer.createdAt)}</span>
-      {usage && <UsageButton usage={usage} speed={speed} approx={approx} subs={subs} model={model} />}
+      {usage && <UsageButton usage={usage} speed={speed} basis={basis} subs={subs} model={model} />}
       {speed !== null && (
-        <span className="turn-foot-speed" title={approx ? APPROX_SPEED_TITLE : SPEED_TITLE} data-testid="turn-speed">
-          {approx ? "约 " : ""}
+        <span className="turn-foot-speed" title={speedTitle(basis)} data-testid="turn-speed">
+          {basis ? "约 " : ""}
           {speed} tok/s
         </span>
       )}
@@ -589,7 +659,7 @@ function TurnFooter({ answer, turnId, forkable, usage, speed, approx, subs, ende
 
 const n = (v: number) => v.toLocaleString("en-US");
 
-function UsageButton({ usage, speed, approx = false, subs = null, model }: { usage: TurnUsage; speed: number | null; approx?: boolean; subs?: SubsUsage | null; model: string }) {
+function UsageButton({ usage, speed, basis, subs = null, model }: { usage: TurnUsage; speed: number | null; basis?: TurnDecode["basis"]; subs?: SubsUsage | null; model: string }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLSpanElement>(null);
   useEffect(() => {
@@ -633,7 +703,7 @@ function UsageButton({ usage, speed, approx = false, subs = null, model }: { usa
             {speed !== null && (
               <>
                 <dt>输出速度</dt>
-                <dd title={approx ? APPROX_SPEED_TITLE : SPEED_TITLE}>{approx ? `约 ${speed} tok/s（含等待，估算）` : `${speed} tok/s`}</dd>
+                <dd title={speedTitle(basis)}>{basis === "request" || basis === "agy" ? `约 ${speed} tok/s（含等待，估算）` : `${speed} tok/s`}</dd>
               </>
             )}
             {subs && (
@@ -669,7 +739,7 @@ function UsageButton({ usage, speed, approx = false, subs = null, model }: { usa
  * `awaiting`: what the session waits for from the person ("等待你的确认", "等你回答"), or null while it works. While the
  * CLI retries a model request or compacts the context, the line says so instead (stage 12, S12-E).
  */
-function RunningStatus({ turn, awaiting, compacting }: { turn: TurnItem | null; awaiting: string | null; compacting: boolean }) {
+function RunningStatus({ turn, awaiting, compacting, background = false, elsewhere }: { turn: TurnItem | null; awaiting: string | null; compacting: boolean; background?: boolean; elsewhere?: string }) {
   const startedAt = turn?.startedAt;
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -681,10 +751,14 @@ function RunningStatus({ turn, awaiting, compacting }: { turn: TurnItem | null; 
   const retry = turn?.retry;
   const label = awaiting
     ? awaiting
+    : elsewhere
+    ? elsewhere
     : retry
       ? `正在重试 ${retry.attempt}${retry.max ? `/${retry.max}` : ""} · ${retry.reason}`
       : compacting
         ? "正在压缩上下文…"
+        : background && Number.isFinite(start)
+          ? `在等后台工作流，用时 ${formatDuration(Math.max(1000, now - start))} ···`
         : Number.isFinite(start)
       ? `正在工作，用时 ${formatDuration(Math.max(1000, now - start))}${speed !== null ? ` · ${speed} tok/s` : ""} ···`
       : "正在工作";

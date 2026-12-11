@@ -2,11 +2,12 @@
 // later the UI share. A small team on one LAN; people talk to each other directly, and an AI session can send a
 // person a 「请求」 (body + questions) that they answer one by one. Everything is kept on the service.
 
+import type { GateKind, MessageBasis, Receipt } from "@amo-studio/protocol/matters";
 import type { CoworkRelayEvent } from "./cowork-protocol.js";
 import type { Transfer } from "./transfer-protocol.js";
 
 export const RELAY_APP = "amo-relay";
-export const RELAY_VERSION = "0.7.18";
+export const RELAY_VERSION = "0.7.27";
 export const RELAY_DEFAULT_PORT = 47120;
 
 export interface Member {
@@ -88,10 +89,20 @@ export const VERDICT_LABEL: Record<Verdict, string> = { agree: "同意", change:
 
 export interface Question {
   id: string;
+  /** The question card's first line (2026-11-26, plans/cowork.md「给人的问题卡片」): what they are to decide, in one sentence. */
   text: string;
   /** Choices to pick from; the person can still write their own answer. */
   options?: string[];
+  /** The asker's recommendation: one of the options (a card shows it marked 「推荐」). */
+  recommend?: string;
+  /** 不答会怎样: what happens if they leave it (what the asker goes on with). */
+  ifNoAnswer?: string;
+  /** Background and evidence, folded away on the card until they open it. */
+  detail?: string;
 }
+
+/** A question as asked (its id given by the service when left out). */
+export type NewQuestion = Omit<Question, "id"> & { id?: string };
 
 export interface Answer {
   questionId: string;
@@ -136,6 +147,25 @@ export interface Message {
   /** 协作: an agent's draft its owner sent (`edited`: after changing it). */
   approvedBy?: string;
   edited?: boolean;
+  /** 协作的事项 (2026-11-24, protocol/matters.ts MatterMessageFields): the 事项 it is in, one receipt per recipient,
+   * 撤回 / 原地改 / 被 #x 取代. Missing on a service from before them and outside 协作. */
+  matter?: string | null;
+  receipts?: Receipt[];
+  withdrawnAt?: number;
+  editedAt?: number;
+  supersededBy?: number;
+  /** 2026-11-25: an answer's 来源, a 知会 (people to look), commits reported pushed, a verification reported. */
+  basis?: MessageBasis;
+  notice?: string[];
+  commits?: string[];
+  verify?: { passed: boolean; how?: string };
+  /** The 「事项 N 关了」 line (MatterMessageFields `closed`). */
+  closed?: boolean;
+  /** 2026-11-26: a person's word on a 闸门, recorded by their AI (MatterMessageFields `gate`). */
+  gate?: GateKind;
+  /** 不答了 (2026-11-27, COWORK_RETRACT_VERSION): a reply that answers none of the questions — its body says so, with the
+   * person's reason if they gave one. */
+  declined?: true;
   createdAt: number;
 }
 
@@ -230,7 +260,7 @@ export interface NewRequest {
   taskId?: string;
   /** Files it takes along (ids of the task's or the asker's files). */
   files?: string[];
-  questions?: Array<{ id?: string; text: string; options?: string[] }>;
+  questions?: NewQuestion[];
   via?: Via;
 }
 
@@ -240,7 +270,7 @@ export interface NewMessage {
    * returns it without a form reply. A reply always hands it back. */
   pass?: boolean;
   /** With the asker's pass: a new round of questions to answer one by one (the earlier ones are done). */
-  questions?: Array<{ id?: string; text: string; options?: string[] }>;
+  questions?: NewQuestion[];
   body?: string;
   answers?: Answer[];
   verdict?: Verdict;
@@ -248,6 +278,8 @@ export interface NewMessage {
   notes?: string[];
   /** In a chat: who is @-ed (they must be in it; bring others in first with addMembers). */
   mentions?: string[];
+  /** 协作 (CoworkPost.declined, 2026-11-27): a reply answering none of the questions — 不答了, `body` the reason. */
+  declined?: boolean;
   via?: Via;
 }
 

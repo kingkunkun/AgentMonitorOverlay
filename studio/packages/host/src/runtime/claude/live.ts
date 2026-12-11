@@ -44,6 +44,8 @@ export interface Live {
   /** Settles once the session's permission mode is in force (see ensureLive). */
   ready: Promise<void>;
   interrupted: boolean;
+  /** Started without the session's earlier conversation (R4-16): its first message tells the model so. */
+  startedOver?: boolean;
   /**
    * 立即发送 (2026-11-02): the turn ends to give way to a waiting message, not because the person stopped it — its end
    * is "interrupted" (the CLI says error_during_execution), and nothing of 停止 (declined approvals, the 15 s close) runs.
@@ -69,6 +71,8 @@ export interface Live {
    */
   atCli: Set<string>;
   onAtCli: Map<string, () => void>;
+  /** 撤回 asked of the CLI (cancel_async_message, R3-5): its `cancelled` lifecycle means 已撤回, not 没送到. */
+  withdrawing: Set<string>;
   /** Closed by Studio (idle, archive, Host shutdown) rather than ended by the CLI. */
   closedByHost: boolean;
   /** Its end handled (finish): once, also when Studio gave up waiting for a stuck process. */
@@ -76,6 +80,14 @@ export interface Live {
   /** Message types Studio failed to handle in this query (each told once in the conversation). */
   handlerErrors: Set<string>;
   background: Set<string>;
+  /**
+   * 多账号 (R4-9): tasks of `background` that ended but were not notified (one stopped with TaskStop may never be), a
+   * background task's notification no turn has taken up yet, and when the CLI last said anything. The CLI answers such a
+   * notification with a turn of its own right away: the process is not closed for another account before that.
+   */
+  endedTasks: Set<string>;
+  notified: boolean;
+  lastMessageAt: number;
   idleTimer: ReturnType<typeof setTimeout> | null;
   /** Tokens in the context after the latest model call of this turn (from the assistant messages' usage). */
   context?: number;
@@ -95,6 +107,8 @@ export interface Live {
   tools: Map<string, Id>;
   /** tool_use id -> when the call was made */
   toolStarted: Map<string, number>;
+  /** The mode the CLI says it is in: the model may enter plan mode by itself. */
+  permissionMode?: string;
   declinedTools: Set<string>;
   approvals: Map<string, PendingApproval>;
   /** question item id -> the canUseTool call waiting for its answer */
@@ -145,7 +159,7 @@ export interface Live {
   stopLoopAtEnd: boolean;
   /** The next message is Studio's own (wake), not the person's. */
   sendingForStudio: boolean;
-  /** Claude 多账号: the account the process was started on (local login only; for host.log, 2026-11-12). */
+  /** Claude 多账号: the account the process was started on, and stays on (local login only). */
   account: string | null;
 }
 
@@ -166,9 +180,13 @@ export function newLive(push: Live["push"], end: Live["end"]): Live {
     undelivered: new Map(),
     atCli: new Set(),
     onAtCli: new Map(),
+    withdrawing: new Set(),
     closedByHost: false,
     handlerErrors: new Set(),
     background: new Set(),
+    endedTasks: new Set(),
+    notified: false,
+    lastMessageAt: 0,
     idleTimer: null,
     turn: null,
     streaming: [],

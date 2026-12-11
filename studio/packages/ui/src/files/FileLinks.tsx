@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { BOOKMARKS_ENABLED, PREVIEW_IMAGE_TYPES, remoteFileKind, type FileDiff } from "@amo-studio/protocol";
 import { copyText, HostApiError, type HostLink } from "../host/client.js";
 import { ActionMenu } from "../lib/ActionMenu.js";
@@ -34,6 +34,7 @@ export interface PreviewTarget {
 interface FileLinksValue {
   link: HostLink;
   workspaceId: string | null;
+  /** Whose windows its files open in. */
   sessionId: string | null;
   vscode: boolean;
   /** A click: the viewer window, or the quick look for a change of this turn. */
@@ -149,8 +150,9 @@ export const useVsCode = (link: HostLink): boolean => useLocalEditors(link).vsco
 export function FileLinks({
   link,
   workspaceId,
-  sessionId = null,
-  onPreview,
+  sessionId: shown = null,
+  windowSession,
+  onPreview: preview,
   onError,
   remoteTask,
   children,
@@ -160,6 +162,8 @@ export function FileLinks({
   workspaceId: string | null;
   /** The conversation's session (Review opened from a turn's changes sends comments back to it). */
   sessionId?: string | null;
+  /** Whose windows its files open in (R4-20), when not its own: a subagent's main session. */
+  windowSession?: string | null;
   onPreview(target: PreviewTarget): void;
   onError?(text: string): void;
   /**
@@ -169,6 +173,7 @@ export function FileLinks({
   remoteTask?: string;
   children: ReactNode;
 }) {
+  const sessionId = windowSession ?? shown;
   const { vscode, antigravity } = useLocalEditors(link);
   const [menu, setMenu] = useState<Menu>(null);
   const remote = useMemo<FileLinksValue | null>(() => {
@@ -177,7 +182,12 @@ export function FileLinks({
     return { link, workspaceId, sessionId, vscode: false, remote: true, remoteTask, open, preview: open, editor: open, menu: (e, target, image) => setMenu({ x: e.clientX, y: e.clientY, target, ...(image ? { image } : {}) }) };
   }, [remoteTask, link, workspaceId, sessionId]);
 
-  const fail = useCallback((err: unknown) => onError?.(message(err)), [onError]);
+  // The page makes these anew as it draws; the links get the same ones, or each piece of a streaming reply would draw
+  // every file name in the conversation again (R4-5).
+  const given = useRef({ preview, onError });
+  given.current = { preview, onError };
+  const onPreview = useCallback((t: PreviewTarget) => given.current.preview(t), []);
+  const fail = useCallback((err: unknown) => given.current.onError?.(message(err)), []);
   const editor = useCallback(
     (t: PreviewTarget) => {
       if (!vscode) return viewFile(t, workspaceId, sessionId);
@@ -264,7 +274,7 @@ export function FileLinks({
             [{ label: "在资源管理器中显示", key: "E", run: () => void revealInExplorer(link, t.file).catch(fail) }],
             [
               { label: "复制路径", key: "C", run: () => void copyText(t.file.path) },
-              BOOKMARKS_ENABLED && !attachment && { label: "加书签", key: "B", run: () => void markOrShow(link, t.file, t.line, sessionId ?? undefined).catch(fail) },
+              BOOKMARKS_ENABLED && !attachment && { label: "加书签", key: "B", run: () => void markOrShow(link, t.file, t.line, shown ?? undefined).catch(fail) },
             ],
           ]}
         />

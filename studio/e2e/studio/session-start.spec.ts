@@ -28,6 +28,8 @@ for (const [profileId, other] of [["claude-mock", "codex-mock"], ["codex-mock", 
     const sessions = async () => (await studio!.api<{ sessions: Session[] }>("GET", "/api/state")).sessions.filter((s) => s.taskId === task.id);
     // No approval asked: the second main session is there, named, on the model asked for, marked as the caller's.
     await expect.poll(async () => (await sessions()).find((s) => s.id !== caller.id)?.title, { timeout: 60_000 }).toBe("数表");
+    // Marked once it has started: its row is there, named, a moment before.
+    await expect.poll(async () => (await sessions()).find((s) => s.id !== caller.id)?.startedBy, { timeout: 15_000 }).toBe(caller.id);
     const started = (await sessions()).find((s) => s.id !== caller.id)!;
     expect(started).toMatchObject({ kind: "main", parentId: null, title: "数表", profileId: other, startedBy: caller.id, workspaceId: beta.id, taskId: task.id });
 
@@ -35,7 +37,8 @@ for (const [profileId, other] of [["claude-mock", "codex-mock"], ["codex-mock", 
     const thread = page.getByTestId("thread");
     // The caller's conversation gets the report once the new session's turn ends.
     // 2026-11-15 (交流框架): not as the person's bubble — a folded row that says whose it is, all of it on a click.
-    const report = thread.getByTestId("msg-origin").filter({ hasText: "子会话「数表」回报" });
+    // R5-8: its name in the head, opening it; what kind of message it is after it.
+    const report = thread.locator('[data-testid="msg-origin"][data-kind="report"]').filter({ has: page.getByTestId("msg-origin-who").filter({ hasText: "数表" }) });
     await expect(report).toBeVisible({ timeout: 60_000 });
     await expect(report).toHaveAttribute("data-kind", "report");
     await expect(report.getByTestId("msg-origin-brief")).toContainText("MOCK:");
@@ -65,8 +68,8 @@ for (const [profileId, other] of [["claude-mock", "codex-mock"], ["codex-mock", 
       await page.waitForTimeout(500);
       await page.getByLabel("输入消息").pressSequentially("我先写一句");
       await page.waitForTimeout(500);
-      const mail = await studio.api<{ id: string }>("POST", "/api/mail", { to: { kind: "session", sessionId: caller.id }, text: "打字时转来的留言" });
-      await studio.api("POST", `/api/mail/${mail.id}/forward`, {});
+      // Since 2026-11-25 (plans/mail-release.md) mail goes into the session by itself: no forward (it would be a 409).
+      await studio.api("POST", "/api/mail", { to: { kind: "session", sessionId: caller.id }, text: "打字时转来的留言" });
       const heldLine = page.getByTestId("msg-delivery").filter({ hasText: "等你发出下一条消息时一起送进去" });
       await expect(heldLine).toHaveAttribute("data-delivery", "held");
       await expect(thread.getByTestId("msg-origin").filter({ hasText: "留言 · 来自" })).toBeVisible();

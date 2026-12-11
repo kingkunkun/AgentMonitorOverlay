@@ -54,7 +54,7 @@ test("a 脉络会话 opens as its building; a card picked opens its conversation
 
   await page.getByTestId("task-card").first().click();
   const thread = page.getByTestId("thread");
-  await expect(thread.getByTestId("msg-origin").filter({ hasText: "子会话「数表」回报" })).toBeVisible({ timeout: 30_000 });
+  await expect(thread.locator('[data-testid="msg-origin"][data-kind="report"]').filter({ hasText: "数表" })).toBeVisible({ timeout: 30_000 });
   // Not a 脉络会话 yet: the conversation as ever, with the switch above it.
   await expect(page.getByTestId("tower-switch")).toBeVisible();
   await expect(page.getByTestId("thread-cover")).toHaveCount(0);
@@ -230,7 +230,7 @@ test("a 脉络会话 opens as its building; a card picked opens its conversation
   await expect.poll(() => rounds(app).length).toBe(0);
   await expect(page.getByTestId("thread-cover")).toHaveCount(0);
   await expect(page.getByLabel("输入消息")).toBeVisible();
-  await expect(thread.getByTestId("msg-origin").filter({ hasText: "子会话「数表」回报" })).toBeVisible();
+  await expect(thread.locator('[data-testid="msg-origin"][data-kind="report"]').filter({ hasText: "数表" })).toBeVisible();
   await page.getByTestId("tower-view-tower").click();
   await expect(page.getByTestId("thread-cover")).toBeVisible();
   await expect(frame.locator("#rail button[data-f]").first()).toBeVisible({ timeout: 30_000 });
@@ -239,11 +239,34 @@ test("a 脉络会话 opens as its building; a card picked opens its conversation
   const lastRow = after.rounds.at(-1)!.itemId!;
   const toChat = await openRound(app, page, { sessionId: session.id, itemId: lastRow });
   await expect(toChat.getByTestId("round-pin")).toHaveAttribute("aria-pressed", "false");
+  // At the card's row first, as a person sees it: the window follows its conversation's end until then (2026-12-06,
+  // R3-23: clicked before, it sent an earlier row).
+  const cardRow = (p: Page) => p.getByTestId("thread").locator(`[data-row-id="${lastRow}"], [data-item-id="${lastRow}"]`).first();
+  await expect(cardRow(toChat)).toBeInViewport();
+  // The row read at the window's top, and how far its top is from the view's: the workbench puts it as far (R3-23: from
+  // its start before, and a long reply read to its end left the card under the workbench's shorter view).
+  const readTop = (p: Page, id?: string) =>
+    p.evaluate((want) => {
+      const view = document.querySelector<HTMLElement>('[data-testid="thread"]')!;
+      const top = view.getBoundingClientRect().top;
+      const rows = [...view.querySelectorAll<HTMLElement>("[data-row-id], [data-item-id]")];
+      const row = want ? rows.find((r) => (r.dataset.rowId ?? r.dataset.itemId) === want) : rows.find((r) => r.getBoundingClientRect().bottom > top + 8);
+      return row ? { id: (row.dataset.rowId ?? row.dataset.itemId)!, offset: Math.round(row.getBoundingClientRect().top - top) } : null;
+    }, id);
+  const read = (await readTop(toChat))!;
   await toChat.getByTestId("round-chat").click();
   await expect.poll(() => rounds(app).length).toBe(0);
+  // Studio brings the workbench forward then (not in tests, round-window.ts): as it does, or the workbench waits behind
+  // the other workers' windows with its timers held, and the row is never put in place.
+  await (await app.browserWindow(page)).evaluate((w) => {
+    w.show();
+    w.moveTop();
+    w.focus();
+  });
   await expect(page.getByTestId("thread-cover")).toHaveCount(0);
   await expect(page.getByTestId("tower-view-chat")).toHaveAttribute("aria-selected", "true");
-  await expect(thread.locator(`[data-row-id="${lastRow}"], [data-item-id="${lastRow}"]`).first()).toBeInViewport();
+  await expect.poll(async () => Math.abs((await readTop(page, read.id))!.offset - read.offset)).toBeLessThanOrEqual(2);
+  await expect(cardRow(page)).toBeInViewport();
   // Back to the building with the switch; unticking 脉络会话 returns the session to a plain conversation.
   await page.getByTestId("tower-view-tower").click();
   await expect(page.getByTestId("thread-cover")).toBeVisible();

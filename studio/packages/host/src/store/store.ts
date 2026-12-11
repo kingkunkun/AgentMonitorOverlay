@@ -24,24 +24,55 @@ export class StoreTooNewError extends Error {
   }
 }
 
+/**
+ * An item still under way: a pending approval or question, a reply streaming, a tool, command, turn or compaction
+ * running, a message the model has not read. The WHERE of the partial index items_unfinished and of listUnfinishedItems
+ * (SQLite uses the index only when the query has its condition as it is). Changing it builds the index again under a
+ * new name — the old one would be kept up to date for nothing.
+ */
+export const UNFINISHED_ITEM = "(json_extract(body, '$.state') IN ('pending', 'running') OR json_extract(body, '$.streaming') = 1 OR json_extract(body, '$.status') = 'running' OR json_extract(body, '$.delivery') = 'waiting')";
+
+/** An id as newId makes it; others (a remote copy's, a test's) are looked for one by one. */
+const STUDIO_ID = /\b[a-z]+-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g;
+
+/** The WAL file is cut back to this after a checkpoint (R4-18): one long transaction left it as big as it had been. */
+const WAL_LIMIT = 64 * 1024 * 1024;
+
+const attachmentsIn = (texts: readonly unknown[]): string[] => [...new Set(texts.flatMap((t) => (typeof t === "string" ? (t.match(ATTACHMENT_ID) ?? []) : [])))];
+
 export function newId(prefix: string): Id {
   return `${prefix}-${randomUUID()}`;
 }
 
 /**
  * SQLite-backed store (node:sqlite, works in Node 24 and Electron 44's Node). Single writer: only the Host opens it.
- * All methods are synchronous; callers emit HostEvents through `appendEvent` alongside each change they publish.
+ * All methods are synchronous; callers emit HostEvents through `appendEvent` alongside each change they publish, in one
+ * transaction with it, and tell them `afterCommit`.
  */
 export class Store extends DocumentStore {
   readonly db: DatabaseSync;
+  /** What waits for the commit (afterCommit), in order. */
+  private told: Array<() => void> = [];
 
   constructor(readonly path: string, private readonly now: () => Date = () => new Date()) {
     super();
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     try {
-      this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2000;");
+      this.db.exec(`PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2000; PRAGMA synchronous = FULL; PRAGMA journal_size_limit = ${WAL_LIMIT};`);
+      // Upgrading the data still waits for the disk: it is rare, the person waits for it anyway, and what comes after a
+      // migration (old backups deleted, the platform keeping an older version to go back to) takes it as done.
       this.migrate();
+      // R3-11 (2026-12-04): the items still under way, indexed. Every start asks each session for them (the runtimes settle
+      // what the last Host left open), and without it SQLite read and parsed every item there is, several times: 8.5 s
+      // of a held event loop on 260 000 items (816 MB) before the Host could answer, longer from a cold disk — past the
+      // shell's 20 s on a colleague's machine. Built once (1.3 s on that database), then a few rows. Not a migration: it
+      // changes no table, so an older Studio still opens the data and keeps the index up to date without knowing it.
+      this.db.exec(`CREATE INDEX IF NOT EXISTS items_unfinished ON items(session_id, seq) WHERE ${UNFINISHED_ITEM}`);
+      // R4-18 (2026-12-08, the user knows and agreed): from here a commit does not wait for the disk (5.8 ms → 0.1 ms an
+      // item). Power lost or a blue screen can take the last commits, never part of one nor the database; the Host ended
+      // or crashed takes none. What must not be taken back (files deleted for good): `flush` first.
+      this.db.exec("PRAGMA synchronous = NORMAL");
     } catch (err) {
       // Not left open: the file stays free for the newer Studio, and the Host can exit cleanly.
       this.db.close();
@@ -61,14 +92,48 @@ export class Store extends DocumentStore {
   transaction<T>(fn: () => T): T {
     if (this.db.isTransaction) return fn();
     this.db.exec("BEGIN IMMEDIATE");
+    // Still telling an earlier commit's (a listener writes): those stay.
+    const before = this.told.length;
+    let out: T;
     try {
-      const out = fn();
+      out = fn();
       this.db.exec("COMMIT");
-      return out;
     } catch (err) {
-      this.db.exec("ROLLBACK");
+      this.told.length = before;
+      // A commit that failed for the disk (full, an I/O error) may have rolled back by itself.
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw err;
     }
+    if (!before) this.tell();
+    return out;
+  }
+
+  /**
+   * Runs `fn` once what is written now is committed: at once outside a transaction, after the outermost one's commit
+   * inside it, never when that rolls back. Windows and features hear of a change this way (R4-18): not before it is
+   * stored, and in the order it was.
+   */
+  afterCommit(fn: () => void): void {
+    if (this.db.isTransaction || this.told.length) this.told.push(fn);
+    else fn();
+  }
+
+  private tell(): void {
+    const failed: unknown[] = [];
+    for (let fn = this.told.shift(); fn; fn = this.told.shift()) {
+      try {
+        fn();
+      } catch (err) {
+        // The others still hear; the writer gets the first failure, as from a listener before.
+        failed.push(err);
+      }
+    }
+    if (failed.length) throw failed[0];
+  }
+
+  /** Everything committed so far is on the disk when this returns: before files it speaks of are deleted for good. */
+  flush(): void {
+    this.db.exec("PRAGMA wal_checkpoint(PASSIVE)");
   }
 
   private migrate(): void {
@@ -139,7 +204,7 @@ export class Store extends DocumentStore {
   }
 
   listWorkspaces(): Workspace[] {
-    return (this.db.prepare("SELECT * FROM workspaces ORDER BY created_at, id").all() as Row[]).map(toWorkspace);
+    return (this.db.prepare("SELECT * FROM workspaces ORDER BY created_at, rowid").all() as Row[]).map(toWorkspace);
   }
 
   /** 编辑项目: its name in Studio (the folder keeps its own) and its note. */
@@ -180,7 +245,7 @@ export class Store extends DocumentStore {
 
   /** Tasks from the old cross-workspace area that still have no workspace (resolved at Host start-up). */
   listTasksWithoutWorkspace(): Task[] {
-    return (this.db.prepare("SELECT * FROM tasks WHERE workspace_id IS NULL ORDER BY created_at, id").all() as Row[]).map(toTask);
+    return (this.db.prepare("SELECT * FROM tasks WHERE workspace_id IS NULL ORDER BY created_at, rowid").all() as Row[]).map(toTask);
   }
 
   getTask(id: Id): Task | undefined {
@@ -189,24 +254,25 @@ export class Store extends DocumentStore {
   }
 
   listTasks(): Task[] {
-    return (this.db.prepare("SELECT * FROM tasks ORDER BY created_at, id").all() as Row[]).map(toTask);
+    return (this.db.prepare("SELECT * FROM tasks ORDER BY created_at, rowid").all() as Row[]).map(toTask);
   }
 
   /** `description`, `firstMessage`: empty removes it. */
-  updateTask(id: Id, patch: Partial<Pick<Task, "title" | "column" | "workspaceId" | "topicId" | "archivedAt" | "description" | "firstMessage" | "lead" | "relayAuto" | "remote">>): Task {
+  updateTask(id: Id, patch: Partial<Pick<Task, "title" | "column" | "workspaceId" | "topicId" | "archivedAt" | "description" | "firstMessage" | "lead" | "remote">> & { leadSessionId?: Id | null }): Task {
     const task = this.getTask(id);
     if (!task) throw new Error(`task ${id} not found`);
-    const { description: _old, firstMessage: _oldFirst, lead: _wasLead, relayAuto: _wasAuto, remote: _wasRemote, ...rest } = task;
+    const { description: _old, firstMessage: _oldFirst, lead: _wasLead, remote: _wasRemote, leadSessionId: _wasLeadSession, ...rest } = task;
     const description = patch.description !== undefined ? patch.description.trim() : (task.description ?? "");
     const firstMessage = patch.firstMessage !== undefined ? patch.firstMessage.trim() : (task.firstMessage ?? "");
     const lead = patch.lead !== undefined ? patch.lead : !!task.lead;
-    const relayAuto = patch.relayAuto !== undefined ? patch.relayAuto : !!task.relayAuto;
     const remote = patch.remote !== undefined ? patch.remote : task.remote;
-    const { description: _d, firstMessage: _f, lead: _l, relayAuto: _r, remote: _m, ...plain } = patch;
-    const next: Task = { ...rest, ...plain, ...(description ? { description } : {}), ...(firstMessage ? { firstMessage } : {}), ...(lead ? { lead: true } : {}), ...(relayAuto ? { relayAuto: true } : {}), ...(remote ? { remote } : {}), updatedAt: this.timestamp() };
+    // 任务主控 the person picked (2026-11-25); null / absent: the default (core/role.ts taskLeadOf).
+    const leadSessionId = patch.leadSessionId !== undefined ? patch.leadSessionId : task.leadSessionId;
+    const { description: _d, firstMessage: _f, lead: _l, remote: _m, leadSessionId: _ls, ...plain } = patch;
+    const next: Task = { ...rest, ...plain, ...(description ? { description } : {}), ...(firstMessage ? { firstMessage } : {}), ...(lead ? { lead: true } : {}), ...(leadSessionId ? { leadSessionId } : {}), ...(remote ? { remote } : {}), updatedAt: this.timestamp() };
     this.db
-      .prepare("UPDATE tasks SET title = ?, column_name = ?, workspace_id = ?, topic_id = ?, archived_at = ?, description = ?, first_message = ?, lead = ?, relay_auto = ?, remote = ?, updated_at = ? WHERE id = ?")
-      .run(next.title, next.column, next.workspaceId || null, next.topicId, next.archivedAt, description || null, firstMessage || null, lead ? 1 : 0, relayAuto ? 1 : 0, remote ? JSON.stringify(remote) : null, next.updatedAt, id);
+      .prepare("UPDATE tasks SET title = ?, column_name = ?, workspace_id = ?, topic_id = ?, archived_at = ?, description = ?, first_message = ?, lead = ?, lead_session = ?, remote = ?, updated_at = ? WHERE id = ?")
+      .run(next.title, next.column, next.workspaceId || null, next.topicId, next.archivedAt, description || null, firstMessage || null, lead ? 1 : 0, leadSessionId || null, remote ? JSON.stringify(remote) : null, next.updatedAt, id);
     return next;
   }
 
@@ -227,7 +293,7 @@ export class Store extends DocumentStore {
   }
 
   listTopics(): Topic[] {
-    return (this.db.prepare("SELECT * FROM topics ORDER BY created_at, id").all() as Row[]).map(toTopic);
+    return (this.db.prepare("SELECT * FROM topics ORDER BY created_at, rowid").all() as Row[]).map(toTopic);
   }
 
   updateTopic(id: Id, patch: Partial<Pick<Topic, "title" | "workspaceIds" | "archivedAt" | "description">>): Topic {
@@ -245,13 +311,15 @@ export class Store extends DocumentStore {
 
   createSession(input: Omit<Session, "id" | "createdAt" | "updatedAt" | "archivedAt" | "options"> & { id?: Id; options?: SessionOptions }): Session {
     const at = this.timestamp();
-    const s: Session = { ...input, options: input.options ?? {}, id: input.id ?? newId("s"), createdAt: at, updatedAt: at, archivedAt: null, endedAt: null };
+    // Under a 小队's session (a fork, a sub-agent): that 小队's too. The runtimes copy the parent's task and topic, not this.
+    const squadId = input.squadId ?? (input.parentId && !input.taskId && !input.topicId ? this.getSession(input.parentId)?.squadId : undefined);
+    const s: Session = { ...input, ...(squadId ? { squadId } : {}), options: input.options ?? {}, id: input.id ?? newId("s"), createdAt: at, updatedAt: at, archivedAt: null, endedAt: null };
     this.db
       .prepare(
-        `INSERT INTO sessions (id, task_id, topic_id, parent_id, kind, runtime, profile_id, workspace_id, title, status, writer, runtime_ref, options, created_at, updated_at, archived_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        `INSERT INTO sessions (id, task_id, topic_id, squad_id, parent_id, kind, runtime, profile_id, workspace_id, title, status, writer, runtime_ref, options, created_at, updated_at, archived_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       )
-      .run(s.id, s.taskId, s.topicId, s.parentId, s.kind, s.runtime, s.profileId, s.workspaceId, s.title, s.status, s.writer, s.runtimeRef, JSON.stringify(s.options), at, at);
+      .run(s.id, s.taskId, s.topicId, s.squadId ?? null, s.parentId, s.kind, s.runtime, s.profileId, s.workspaceId, s.title, s.status, s.writer, s.runtimeRef, JSON.stringify(s.options), at, at);
     return s;
   }
 
@@ -265,19 +333,24 @@ export class Store extends DocumentStore {
     return r && toSession(r);
   }
 
-  /** All sessions, or one owner's (a task's or a topic's). */
-  listSessions(filter: { taskId?: Id; topicId?: Id } = {}): Session[] {
+  /** All sessions, or one owner's (a task's, a topic's or a 小队's). */
+  listSessions(filter: { taskId?: Id; topicId?: Id; squadId?: Id } = {}): Session[] {
     const rows = filter.taskId
-      ? this.db.prepare("SELECT * FROM sessions WHERE task_id = ? ORDER BY created_at, id").all(filter.taskId)
+      ? this.db.prepare("SELECT * FROM sessions WHERE task_id = ? ORDER BY created_at, rowid").all(filter.taskId)
       : filter.topicId
-        ? this.db.prepare("SELECT * FROM sessions WHERE topic_id = ? ORDER BY created_at, id").all(filter.topicId)
-        : this.db.prepare("SELECT * FROM sessions ORDER BY created_at, id").all();
+        ? this.db.prepare("SELECT * FROM sessions WHERE topic_id = ? ORDER BY created_at, rowid").all(filter.topicId)
+        : filter.squadId
+          ? this.db.prepare("SELECT * FROM sessions WHERE squad_id = ? ORDER BY created_at, rowid").all(filter.squadId)
+          : this.db.prepare("SELECT * FROM sessions ORDER BY created_at, rowid").all();
     return (rows as Row[]).map(toSession);
   }
 
-  /** The sessions sharing this session's owner. */
+  /** The sessions sharing this session's owner; with none (R3-25), the others without one: its tree is among them. */
   private ownerSessions(s: Session): Session[] {
-    return s.taskId ? this.listSessions({ taskId: s.taskId }) : this.listSessions({ topicId: s.topicId! });
+    if (s.taskId) return this.listSessions({ taskId: s.taskId });
+    if (s.topicId) return this.listSessions({ topicId: s.topicId });
+    if (s.squadId) return this.listSessions({ squadId: s.squadId });
+    return (this.db.prepare("SELECT * FROM sessions WHERE task_id IS NULL AND topic_id IS NULL AND squad_id IS NULL ORDER BY created_at, rowid").all() as Row[]).map(toSession);
   }
 
   /**
@@ -350,6 +423,27 @@ export class Store extends DocumentStore {
     });
   }
 
+  /** 先问 (2026-11-25, Session.askFirst): only this column is written — not updatedAt, which Focus and the list follow. */
+  setSessionAskFirst(id: Id, on: boolean): Session {
+    this.db.prepare("UPDATE sessions SET ask_first = ? WHERE id = ?").run(on ? 1 : 0, id);
+    const s = this.getSession(id);
+    if (!s) throw new Error(`session ${id} not found`);
+    return s;
+  }
+
+  /**
+   * The tasks' old 「别的任务发来的先问我」 (tasks.relay_auto: 1 不用确认, 2 先问; 2026-11-25 it became the session's
+   * 先问): the tasks that had 先问, and every task's value cleared to 0 — read once by the migration (matters.ts), which
+   * finds nothing the next time.
+   */
+  takeOldRelayAuto(): Id[] {
+    return this.transaction(() => {
+      const ids = (this.db.prepare("SELECT id FROM tasks WHERE relay_auto = 2 ORDER BY id").all() as Row[]).map((r) => String(r.id));
+      this.db.prepare("UPDATE tasks SET relay_auto = 0 WHERE relay_auto <> 0").run();
+      return ids;
+    });
+  }
+
   /** session_start with report: the session this one's turns are reported to. Only this column is written. */
   setSessionReportTo(id: Id, to: Id): Session {
     this.db.prepare("UPDATE sessions SET report_to = ? WHERE id = ?").run(to, id);
@@ -378,13 +472,19 @@ export class Store extends DocumentStore {
     return this.getSession(s.id)!;
   }
 
-  /** 远程 step 2: an item of a copied session as it came, under its own seq (new, or replacing the copy of it). */
-  putRemoteItem(item: SessionItem): { item: SessionItem; added: boolean } {
+  /**
+   * 远程 step 2: an item of a copied session as it came, under its own seq (new, or replacing the copy of it). `cut`:
+   * another item was there. A lost its last commits (power lost, R4-18) and went on from before them: what this computer
+   * has from there on is gone on A, and goes here too.
+   */
+  putRemoteItem(item: SessionItem): { item: SessionItem; added: boolean; cut: boolean } {
     const had = !!this.db.prepare("SELECT 1 FROM items WHERE id = ?").get(item.id);
     const { seq, ...body } = item;
+    const cut = !had && !!this.db.prepare("SELECT 1 FROM items WHERE session_id = ? AND seq = ?").get(item.sessionId, seq);
+    if (cut) this.db.prepare("DELETE FROM items WHERE session_id = ? AND seq >= ?").run(item.sessionId, seq);
     if (had) this.db.prepare("UPDATE items SET body = ? WHERE id = ?").run(JSON.stringify(body), item.id);
     else this.db.prepare("INSERT INTO items (session_id, seq, id, type, created_at, body) VALUES (?, ?, ?, ?, ?, ?)").run(item.sessionId, seq, item.id, item.type, item.createdAt, JSON.stringify(body));
-    return { item: this.getItem(item.id)!, added: !had };
+    return { item: this.getItem(item.id)!, added: !had, cut };
   }
 
   /** The highest seq of a session's items (0 when it has none). */
@@ -429,22 +529,65 @@ export class Store extends DocumentStore {
     });
   }
 
+  /**
+   * Exactly these sessions archived, or restored, at one time (归档做完的子会话, R5-4): the shared `archivedAt` is what makes
+   * them a batch in 已归档. updatedAt stays: putting old ones away, or back, is no activity of theirs or of their task.
+   */
+  setArchived(ids: readonly Id[], archived: boolean): Session[] {
+    return this.transaction(() => {
+      const at = archived ? this.timestamp() : null;
+      return ids.flatMap((id) => {
+        const s = this.getSession(id);
+        if (!s || !!s.archivedAt === archived) return [];
+        const writer = archived ? "archived" : "workbench";
+        this.db.prepare("UPDATE sessions SET archived_at = ?, writer = ? WHERE id = ?").run(at, writer, id);
+        return [{ ...s, archivedAt: at, writer } satisfies Session];
+      });
+    });
+  }
+
   // Permanent deletion (数据管理, 2026-10-14)
 
   /**
-   * How much a deletion takes with it: messages (items) of the sessions and the attachment ids they mention. The
-   * caller has already gathered the sessions and tasks.
+   * The next `limit` items of a session after `seq`: how many, the last one's seq (null: no more) and the attachments they
+   * mention. A piece at a time (R4-15, 2026-12-08): an archived project can be hundreds of MB, and reading or deleting it
+   * in one go holds the Host.
    */
-  countItems(sessionIds: readonly Id[]): { items: number; attachmentIds: string[] } {
-    let items = 0;
-    const attachments = new Set<string>();
-    for (const id of sessionIds) {
-      for (const r of this.db.prepare("SELECT body FROM items WHERE session_id = ?").all(id) as Row[]) {
-        items++;
-        for (const m of str(r.body).matchAll(ATTACHMENT_ID)) attachments.add(m[0]);
+  itemBatch(sessionId: Id, seq: number, limit: number): { count: number; last: number | null; attachmentIds: string[] } {
+    const rows = this.db.prepare("SELECT seq, CASE WHEN instr(body, 'att-') > 0 THEN body END AS body FROM items WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT ?").all(sessionId, seq, limit) as Row[];
+    return { count: rows.length, last: rows.length ? Number(rows.at(-1)!.seq) : null, attachmentIds: attachmentsIn(rows.map((r) => r.body)) };
+  }
+
+  /** How big a session's conversation is, without reading it. */
+  itemBytes(sessionId: Id): number {
+    return Number((this.db.prepare("SELECT COALESCE(SUM(octet_length(body)), 0) AS n FROM items WHERE session_id = ?").get(sessionId) as Row).n);
+  }
+
+  /** Deletes a session's items up to `seq` (itemBatch's `last`). */
+  deleteItemsThrough(sessionId: Id, seq: number): void {
+    this.db.prepare("DELETE FROM items WHERE session_id = ? AND seq <= ?").run(sessionId, seq);
+  }
+
+  /** The attachments the next `limit` items of all sessions mention, after the row `after`; `last` null: no more. */
+  attachmentsInItems(after: number, limit: number): { last: number | null; attachmentIds: string[] } {
+    const rows = this.db.prepare("SELECT rowid AS n, CASE WHEN instr(body, 'att-') > 0 THEN body END AS body FROM items WHERE rowid > ? ORDER BY rowid LIMIT ?").all(after, limit) as Row[];
+    return { last: rows.length ? Number(rows.at(-1)!.n) : null, attachmentIds: attachmentsIn(rows.map((r) => r.body)) };
+  }
+
+  /**
+   * The attachments everything else mentions: every text column of every table (便签, canvases, documents, mail, a task's
+   * first message…), so a table added later counts too. Not the event log, which only repeats them, nor the kv key `except`.
+   */
+  attachmentsElsewhere(except: string): string[] {
+    const found: unknown[] = [];
+    const tables = this.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('items', 'events')").all() as Row[];
+    for (const t of tables) {
+      for (const c of this.db.prepare(`PRAGMA table_info("${str(t.name)}")`).all() as Row[]) {
+        const rows = this.db.prepare(`SELECT "${str(c.name)}" AS v FROM "${str(t.name)}" WHERE instr("${str(c.name)}", 'att-') > 0${t.name === "kv" ? " AND key <> ?" : ""}`);
+        found.push(...((t.name === "kv" ? rows.all(except) : rows.all()) as Row[]).map((r) => r.v));
       }
     }
-    return { items, attachmentIds: [...attachments] };
+    return attachmentsIn(found);
   }
 
   /**
@@ -464,12 +607,18 @@ export class Store extends DocumentStore {
     this.transaction(() => {
       each(sessions, "DELETE FROM items WHERE session_id = ?");
       each(sessions, "DELETE FROM annotations WHERE session_id = ?");
+      each(sessions, "DELETE FROM permission_log WHERE session_id = ?");
       each(sessions, "DELETE FROM decisions WHERE session_id = ?");
       each(tasks, "DELETE FROM decisions WHERE task_id = ?");
       each(sessions, "DELETE FROM mail WHERE to_session = ?");
       each(tasks, "DELETE FROM mail WHERE to_task = ?");
       each(topics, "DELETE FROM mail WHERE to_topic = ?");
+      each(tasks, "DELETE FROM matters WHERE scope_id = ?");
+      each(topics, "DELETE FROM matters WHERE scope_id = ?");
+      // A session without an owner keeps its 事项 under its own id (matters.ts scopeOf).
+      each(sessions, "DELETE FROM matters WHERE scope_id = ?");
       each(tasks, "DELETE FROM task_notes WHERE task_id = ?");
+      each(sessions, "DELETE FROM task_notes WHERE session_id = ? AND task_id IS NULL");
       each(tasks, "DELETE FROM checklist_items WHERE task_id = ?");
       for (const p of this.listProposals()) if ((p.taskId && tasks.has(p.taskId)) || (p.sessionId && sessions.has(p.sessionId))) this.db.prepare("DELETE FROM proposals WHERE id = ?").run(p.id);
       for (const t of this.listTodos()) if (t.taskId && tasks.has(t.taskId)) this.putTodo({ ...t, taskId: null });
@@ -509,19 +658,15 @@ export class Store extends DocumentStore {
       dropKv("task", tasks);
       dropKv("workspace", ids.workspaceIds);
       // The event log is only for catching up after a reconnect; events about what is gone would bring it back.
-      const gone = [...sessions, ...tasks, ...topics];
-      for (let i = 0; i < gone.length; i += 50) {
-        const chunk = gone.slice(i, i + 50);
-        this.db.prepare(`DELETE FROM events WHERE ${chunk.map(() => "instr(payload, ?) > 0").join(" OR ")}`).run(...chunk);
+      // One pass over it (R4-15): asking SQLite for each id took 5 s and more for a project with hundreds of sessions.
+      const gone = new Set<Id>([...sessions, ...tasks, ...topics]);
+      const odd = [...gone].filter((id) => id.match(STUDIO_ID)?.[0] !== id);
+      const drop = this.db.prepare("DELETE FROM events WHERE seq = ?");
+      for (const e of gone.size ? (this.db.prepare("SELECT seq, payload FROM events").all() as Row[]) : []) {
+        const payload = str(e.payload);
+        if (payload.match(STUDIO_ID)?.some((id) => gone.has(id)) || odd.some((id) => payload.includes(id))) drop.run(Number(e.seq));
       }
     });
-  }
-
-  /** Whether any item or kv value (the scratchpad) still mentions this attachment. */
-  attachmentInUse(id: string): boolean {
-    return !!(
-      this.db.prepare("SELECT 1 FROM items WHERE instr(body, ?) > 0 LIMIT 1").get(id) ?? this.db.prepare("SELECT 1 FROM kv WHERE instr(value, ?) > 0 LIMIT 1").get(id)
-    );
   }
 
   // Items
@@ -536,6 +681,18 @@ export class Store extends DocumentStore {
         .prepare("INSERT INTO items (session_id, seq, id, type, created_at, body) VALUES (?, ?, ?, ?, ?, ?)")
         .run(item.sessionId, item.seq, item.id, item.type, item.createdAt, JSON.stringify(body));
       return item;
+    });
+  }
+
+  /**
+   * Many items of one session at once: one transaction (R4-11, 2026-12-08: each commit waited for the disk then, and
+   * thousands of appendItem in a row held the Host for minutes). Nobody is told: the caller publishes items.reloaded.
+   */
+  appendItems(sessionId: Id, inputs: readonly SessionItemInput[]): void {
+    this.transaction(() => {
+      let seq = Number((this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM items WHERE session_id = ?").get(sessionId) as Row).m);
+      const insert = this.db.prepare("INSERT INTO items (session_id, seq, id, type, created_at, body) VALUES (?, ?, ?, ?, ?, ?)");
+      for (const input of inputs) insert.run(sessionId, ++seq, input.id, input.type, input.createdAt, JSON.stringify({ ...input, sessionId }));
     });
   }
 
@@ -555,8 +712,14 @@ export class Store extends DocumentStore {
     return next;
   }
 
-  listItems(sessionId: Id, afterSeq = 0): SessionItem[] {
-    return (this.db.prepare("SELECT * FROM items WHERE session_id = ? AND seq > ? ORDER BY seq").all(sessionId, afterSeq) as Row[]).map(toItem);
+  /** A session's items after `afterSeq`, oldest first; `limit`: only so many. */
+  listItems(sessionId: Id, afterSeq = 0, limit = -1): SessionItem[] {
+    return (this.db.prepare("SELECT * FROM items WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT ?").all(sessionId, afterSeq, limit) as Row[]).map(toItem);
+  }
+
+  /** A session's items before `beforeSeq` (and after `afterSeq`), oldest first; `count`: only the last so many of them. */
+  listItemsBefore(sessionId: Id, beforeSeq: number, afterSeq = 0, count = -1): SessionItem[] {
+    return (this.db.prepare("SELECT * FROM (SELECT * FROM items WHERE session_id = ? AND seq > ? AND seq < ? ORDER BY seq DESC LIMIT ?) ORDER BY seq").all(sessionId, afterSeq, beforeSeq, Math.floor(count)) as Row[]).map(toItem);
   }
 
   /** The last `count` items of a session, oldest first. */
@@ -567,14 +730,14 @@ export class Store extends DocumentStore {
   /**
    * A session's items of a type whose body fields (dotted paths, e.g. `raw.turnId`) have these values, picked out by
    * SQLite rather than reading and parsing the whole session (2026-10-20: several callers did that per event or poll);
-   * oldest first, or the newest first with `newest`.
+   * oldest first, or the newest first with `newest`; `after`: only those after that seq.
    */
-  findItems(sessionId: Id, type: SessionItem["type"], where: Record<string, string | number | boolean> = {}, opts: { newest?: boolean; limit?: number } = {}): SessionItem[] {
+  findItems(sessionId: Id, type: SessionItem["type"], where: Record<string, string | number | boolean> = {}, opts: { newest?: boolean; limit?: number; after?: number } = {}): SessionItem[] {
     const keys = Object.keys(where);
     for (const k of keys) if (!/^[A-Za-z][A-Za-z0-9]*(\.[A-Za-z][A-Za-z0-9]*)*$/.test(k)) throw new Error(`bad item field ${k}`);
-    const sql = `SELECT * FROM items WHERE session_id = ? AND type = ?${keys.map((k) => ` AND json_extract(body, '$.${k}') = ?`).join("")} ORDER BY seq${opts.newest ? " DESC" : ""}${opts.limit ? ` LIMIT ${Math.floor(opts.limit)}` : ""}`;
+    const sql = `SELECT * FROM items WHERE session_id = ? AND seq > ? AND type = ?${keys.map((k) => ` AND json_extract(body, '$.${k}') = ?`).join("")} ORDER BY seq${opts.newest ? " DESC" : ""}${opts.limit ? ` LIMIT ${Math.floor(opts.limit)}` : ""}`;
     const values = keys.map((k) => (typeof where[k] === "boolean" ? (where[k] ? 1 : 0) : where[k]!));
-    return (this.db.prepare(sql).all(sessionId, type, ...values) as Row[]).map(toItem);
+    return (this.db.prepare(sql).all(sessionId, opts.after ?? 0, type, ...values) as Row[]).map(toItem);
   }
 
   /** Items still under way: a pending approval or question, a reply streaming, a tool, command, turn or compaction running. */
@@ -593,13 +756,13 @@ export class Store extends DocumentStore {
   }
 
   listUnfinishedItems(sessionId: Id): SessionItem[] {
-    return (
-      this.db
-        .prepare(
-          `SELECT * FROM items WHERE session_id = ? AND (json_extract(body, '$.state') IN ('pending', 'running') OR json_extract(body, '$.streaming') = 1 OR json_extract(body, '$.status') = 'running' OR json_extract(body, '$.delivery') = 'waiting') ORDER BY seq`,
-        )
-        .all(sessionId) as Row[]
-    ).map(toItem);
+    // The condition is the index's, word for word: only then does SQLite use items_unfinished (store.test.ts checks).
+    return (this.db.prepare(`SELECT * FROM items WHERE session_id = ? AND ${UNFINISHED_ITEM} ORDER BY seq`).all(sessionId) as Row[]).map(toItem);
+  }
+
+  /** A session's questions and approvals that still wait for the person, oldest first; by the same index (R4-5: read twice over, the biggest session took 33 ms). */
+  listPendingItems(sessionId: Id): SessionItem[] {
+    return (this.db.prepare(`SELECT * FROM items WHERE session_id = ? AND ${UNFINISHED_ITEM} AND type IN ('question', 'approval') AND json_extract(body, '$.state') = 'pending' ORDER BY seq`).all(sessionId) as Row[]).map(toItem);
   }
 
   // Events

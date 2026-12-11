@@ -52,8 +52,13 @@ export interface Task {
    * project when it is in none). Its sessions get the 主控 role card and may propose tasks and relay messages.
    */
   lead?: boolean;
-  /** 主控传话不用确认 (stage 16): a 主控's relays go into this task's session without asking the person. */
-  relayAuto?: boolean;
+  // relayAuto (主控传话不用确认, stage 16; 先问 from 11-25) went on 2026-11-25 (plans/mail-release.md): 先问 is a session's
+  // (Session.askFirst). Tasks that had it off had their sessions set to 先问 when the Host started (matters.ts).
+  /**
+   * 任务主控 (2026-11-25, plans/collab-agent-spec.md §1): the session the person made the task's 主控. Absent: the first
+   * main session the person opened in it (not one another session started) — core/role.ts taskLeadOf.
+   */
+  leadSessionId?: Id;
   /**
    * 远程 (step 2, 2026-10-29): this computer's copy of a task a paired device granted it — the task and its sessions run
    * there; here they are kept in sync and worked through it. Absent: an ordinary task of this computer.
@@ -84,11 +89,12 @@ export interface Topic {
 /**
  * `dsh`: DeepSeek through a DeepSeek Harness source clone over ACP (stage 17, plans/done/stage-17-dsh.md). `remote`
  * (远程, step 2, 2026-10-29): this computer's copy of a session that runs on a paired device; what is sent to it goes
- * there through the team server (features/remote/).
+ * there through the team server (features/remote/). `agy` (2026-11-24, plans/agy.md): Gemini through Google's
+ * Antigravity CLI over ACP (`agy acp`), on the person's own Google sign-in in agy.
  */
-export type SessionRuntime = "codex" | "claude" | "dsh" | "gemini" | "cage" | "remote";
-/** How the runtime is named next to a profile ("Codex · DeepSeek", "DSH · DeepSeek"). */
-export const RUNTIME_LABELS: Record<SessionRuntime, string> = { codex: "Codex", claude: "Claude", dsh: "DSH", gemini: "Gemini CLI", cage: "Cage", remote: "远程" };
+export type SessionRuntime = "codex" | "claude" | "dsh" | "gemini" | "agy" | "cage" | "remote";
+/** How the runtime is named next to a profile ("Codex · DeepSeek", "DSH · DeepSeek", "Antigravity · Gemini"). */
+export const RUNTIME_LABELS: Record<SessionRuntime, string> = { codex: "Codex", claude: "Claude", dsh: "DSH", gemini: "Gemini CLI", agy: "Antigravity", cage: "Cage", remote: "远程" };
 export type SessionKind = "main" | "fork" | "sub";
 
 /**
@@ -156,6 +162,19 @@ export interface SessionOptions {
    * the global ones. A new session of a task copies them from the task's latest main session.
    */
   mcp?: Record<string, boolean>;
+  /**
+   * AMO MCP 瘦身 (2026-11-26, plans/mcp-size.md): which groups of AMO tools the session is listed (host mcp/groups.ts),
+   * set when it starts. `only`: besides the three it always has, only these (a session session_start sends off to do a
+   * piece of work); `add`: on top of what its task, topic and role give it (a session 值守 starts: duty, issues).
+   * Absent: worked out from its state. Not copied to the task's next session.
+   */
+  tools?: SessionTools;
+}
+
+/** {@link SessionOptions.tools}: group ids (host mcp/groups.ts). */
+export interface SessionTools {
+  only?: string[];
+  add?: string[];
 }
 
 /**
@@ -168,6 +187,12 @@ export interface Session {
   taskId: Id | null;
   /** Owner when the session belongs to a topic (a 专题会话). */
   topicId: Id | null;
+  /**
+   * Owner when the session belongs to a 小队 (R3-25, 2026-12-07, plans/squad-view.md): opened by its 领队 or a 队员, in no
+   * task. At most one of taskId, topicId and this is set; with none the session is 自由 (no owner: nothing in the UI or
+   * among the AI's tools makes one). Absent: none.
+   */
+  squadId?: Id;
   /** Parent session for forks and subagents; null for main sessions. */
   parentId: Id | null;
   kind: SessionKind;
@@ -214,6 +239,12 @@ export interface Session {
    * Absent: never moved — after the ranked ones, by createdAt, so a new session goes to the end as before.
    */
   rank?: number;
+  /**
+   * 先问 (2026-11-25, plans/mail-release.md): messages from other sessions wait for the person (Focus, 待我处理) to send
+   * them in or drop them, instead of going in by themselves (localmail.ts deliveryMode). Set when the session is made
+   * (NewSessionInput.askFirst) or later (PATCH /api/sessions/:id). Absent: they go in by themselves.
+   */
+  askFirst?: boolean;
 }
 
 /** The statuses a session is in once a turn has ended. */
@@ -307,9 +338,14 @@ export interface TurnDecode {
   /**
    * How `ms` was measured. Absent: from each call's first output token to its end (generation only). "request"
    * (2026-10-27, Claude subagents, whose stream Studio does not get): from the call's request to its last block, so it
-   * includes the wait for the first token and reads lower.
+   * includes the wait for the first token and reads lower. "chunks" (2026-11-25, Gemini on agy, which gives token counts
+   * only for the whole turn): the turn's output tokens over the time Studio received its streamed text, run by run of
+   * text chunks (from a run's first chunk to its last); an estimate, shown as 「约 N tok/s」 — wrong by far (agy sends a
+   * reply in one or two chunks), not shown since 12-01. "agy" (2026-12-03, Gemini on agy): the output tokens of the
+   * turn's model calls over each call's time from its request to its last chunk, as agy records them in its own
+   * conversation file (Host runtime/agy/speed.ts); the wait for the first token is in it, as in "request".
    */
-  basis?: "request";
+  basis?: "request" | "chunks" | "agy";
 }
 
 export interface ToolFields {
@@ -357,9 +393,12 @@ export interface MessageImage {
  * Where a message stands before the model read it (see the `user` item). `waiting`: sent mid-turn, at the runtime, not
  * read yet (立即发送, 2026-11-02). `unsent`: its process went (or it could not go in) before the model read it; 重新发送
  * sends it again. `held` (2026-11-04, plans/done/message-delivery.md): from an agent or from Studio (中转回复, 值守, 传话,
- * session_send…), in the session's inbox until the session is free — then it goes in by itself.
+ * session_send…), in the session's inbox until the session is free — then it goes in by itself. `withdrawn`
+ * (2026-11-25): a held one its sender took back (撤回) before it went in; never sent. Since 2026-12-03 (R3-5) also a
+ * `waiting` one of the person's they took back (撤回) before the model read it — Claude, DSH and Gemini; not Codex,
+ * whose mid-turn message is handed to app-server at once (turn/steer) and cannot be recalled.
  */
-export type UserDelivery = "waiting" | "unsent" | "held";
+export type UserDelivery = "waiting" | "unsent" | "held" | "withdrawn";
 
 /**
  * Who put a message into a session when it was not the person (交流框架, 2026-11-15, plans/collab-framework.md — the
@@ -386,6 +425,26 @@ export interface MessageOrigin {
   state?: "done" | "stopped" | "failed";
   /** `cowork`: the 协作 and where in it (「在群聊里 @ 了你」「回复了子会话「X」」…); its thread is the first of `threadIds`. */
   cowork?: { id: string; title: string; where: string };
+  /**
+   * A message of a 事项 (R5-8, 2026-12-09, the user: 最好有办法能看出是哪个队员的，并且能跳转回去): its #number and what kind it
+   * is (LOCAL_VIA_LABEL). With them, the text's first line is the 【…】 one Studio wrote for the model, which the row leaves out.
+   */
+  seq?: number;
+  via?: import("./localmail.js").LocalMessageVia;
+  /** The person's answer on a card (via "answer"): the card, what it asked and about which work (DecisionSquad.item). */
+  card?: { id: Id; question: string; item?: string };
+}
+
+/**
+ * Whose word a message is (R4-27, 2026-12-08), set by whoever sends it. Beside `origin`, which says how a row is drawn: a
+ * 传话 (desk_message) or the 工作台 page's amo.say goes in and shows as the person's messages do, and 协作 took it for their
+ * confirmation. `person`: typed or clicked by them, here or on a device of theirs; `session`: another session; `page`: a
+ * page's script; `studio`: Studio itself (自动继续, 值守…). Absent: from before, or a sender that does not say. Read with
+ * `whoSaid` (origin.ts), never by itself; an unknown kind is not the person.
+ */
+export interface MessageSender {
+  kind: "person" | "session" | "page" | "studio";
+  sessionId?: Id;
 }
 
 /**
@@ -435,7 +494,7 @@ export type SessionItem =
    * person's own turn; the user: 「留言的立即发送 触发了 打断重发」). `origin` (2026-11-15): not the person's — who put it
    * there (see MessageOrigin).
    */
-  | (ItemBase & { type: "user"; text: string; images?: MessageImage[]; delivery?: UserDelivery; withPerson?: true; origin?: MessageOrigin })
+  | (ItemBase & { type: "user"; text: string; images?: MessageImage[]; delivery?: UserDelivery; withPerson?: true; origin?: MessageOrigin; /** Whose word it is (R4-27). */ by?: MessageSender; /** When the model got it, of one that had to wait (R4-14): which turn read it. */ readAt?: Timestamp })
   | (ItemBase & { type: "agent"; markdown: string; streaming: boolean })
   /** The model's thinking before or between steps. */
   | (ItemBase & { type: "reasoning"; text: string; streaming: boolean; durationMs?: number })
@@ -446,7 +505,8 @@ export type SessionItem =
    * turn (forkSession's upToMessageId). Turns from before it have none: only the latest of them can be forked.
    */
   | (ItemBase & { type: "turn"; turnId: string; state: TurnState; startedAt: Timestamp; endedAt?: Timestamp; usage?: TurnUsage; decode?: TurnDecode; error?: string; retry?: TurnRetry; forkPoint?: string })
-  | (ItemBase & { type: "approval"; approvalId: string; kind: ApprovalKind; summary: string; detail?: string; state: ApprovalState })
+  /** `rules` (R5-3): approved by the person's 审批规则, and by which. Clients that do not know it show 已批准. */
+  | (ItemBase & { type: "approval"; approvalId: string; kind: ApprovalKind; summary: string; detail?: string; state: ApprovalState; rules?: import("./permissions.js").PermissionRuleRef[] })
   /** A question to the person, a form, or a plan to review (stage 12; see questions.ts). */
   | (ItemBase & { type: "question" } & QuestionFields)
   /** `usage`: what the agent spent over all its runs, when the runtime tells (Claude, 2026-10-17). */
@@ -580,9 +640,9 @@ export interface PlannedTask {
 export const TASK_PLAN_MAX_TASKS = 20;
 
 /**
- * 传话 (stage 16, from the stage 15 design): a 主控 asks Studio to say something in another task's session. The
- * person confirms it first (main window or Focus), unless the task takes relays without asking (relayAuto); then it
- * goes into that task's main session (queued while it runs; a new session when it has none).
+ * 传话 (stage 16, from the stage 15 design): a 主控 asks Studio to say something in another task's session. It goes into
+ * that task's main session (queued while it runs; a new session when it has none); since 2026-11-25 the person confirms it
+ * first only when that session says 先问 (Session.askFirst).
  */
 export interface Relay {
   id: Id;
@@ -597,6 +657,10 @@ export interface Relay {
   sessionId?: Id;
   /** Why delivering failed. */
   error?: string;
+  /** Its message in the 事项 it opened (2026-11-25, localmail.ts). */
+  mailId?: Id;
+  /** 委派 (waits for the result, reported back) or 通知 (only informs); absent before 2026-11-25: 委派. */
+  kind?: "delegate" | "notice";
 }
 export const RELAY_TEXT_MAX = 20_000;
 
@@ -662,6 +726,28 @@ export interface CoworkJoin {
   /** The 协作 was ended (结束). */
   ended: boolean;
   joinedAt: number;
+  /**
+   * Its role there (2026-11-24, protocol/matters.ts): 主控 of its side, or 执行 of one 事项 (`matter`). null: 未分角色 — joined
+   * before roles (or on a service from before them), it works as before until the person picks one.
+   */
+  role?: "lead" | "worker" | null;
+  /** An 执行's 事项: its id, 「事项 N」 and title. */
+  matter?: { id: string; no: number; title: string } | null;
+  /** Items in its 待我处理 (a 主控's), as the patrol last read them. */
+  pending?: number;
+  /** The service has 事项 and roles (/api/health `cowork` ≥ 2): the new tools and the patrol; else the old way. */
+  matters?: boolean;
+}
+
+/** 拉进协作's role choice for one 协作 (GET /api/cowork/:id/roles). */
+export interface CoworkRoleChoices {
+  coworkId: string;
+  /** The service has roles (health `cowork` ≥ 2); false: the session joins as before, no choice. */
+  matters: boolean;
+  /** My side's 主控 now: its name and (when it is one of this computer's) session. null: none yet. */
+  lead: { name: string; mark: string; sessionId: Id | null } | null;
+  /** 事项 an 执行 may take, not closed, newest first. */
+  openMatters: Array<{ id: string; no: number; title: string; status: string; side: string }>;
 }
 
 /** A 协作 the person is in, to bring a session into (拉进协作). */
@@ -683,6 +769,7 @@ export interface CoworkChoice {
  * which session takes it (or a new one). Kept until taken or put away, or for an hour.
  */
 export interface CoworkHandoff {
+  /** The 子会话 (事项); for `lead`, `lead:<coworkId>`. */
   threadId: string;
   coworkId: string;
   coworkTitle: string;
@@ -691,6 +778,54 @@ export interface CoworkHandoff {
   from: string;
   to: string;
   at: Timestamp;
+  /**
+   * 在我的 Studio 里开这一方的主控 (2026-11-24, the 中转 client's `cowork-lead-<coworkId>`): no 子会话 — the session (or a
+   * new task's) joins as this side's 主控 and is given the 协作's goal, 已定的事 and 事项.
+   */
+  lead?: true;
+  /**
+   * `lead`: the word whoever brought me in left for me (2026-11-26, 从对话里拉起协作 — 「X 拉你进协作 Y，想让你做……」); it
+   * goes into the 主控's first message.
+   */
+  invite?: { from: string; text: string; why: string };
+}
+
+/** 拉起协作 (2026-11-26, plans/cowork.md「从对话里拉起协作」): what the AI drafted from the design talked through. */
+export interface CoworkStartDraft {
+  title: string;
+  /** 目标说明 (Markdown), taken from the design. */
+  goal: string;
+  repo: string;
+  branch: string;
+  /** Whom to bring in (team accounts) and one line why. */
+  people: Array<{ name: string; why: string }>;
+  /** 给对方的第一句话: what they are wanted for, shown to them as the invite. */
+  invite: string;
+  /** 这一方主控的第一句话: the design summary and the goal, for a new 主控. */
+  leadBrief: string;
+}
+
+/** A start waiting for the person in the 开启协作 window. */
+export interface CoworkStart {
+  id: string;
+  /** The conversation it was asked from (its AI is told how it went). */
+  sessionId: Id;
+  sessionTitle: string;
+  at: Timestamp;
+  draft: CoworkStartDraft;
+}
+
+/** 开启: the window's fields as the person left them, and who leads this side. */
+export interface CoworkStartConfirm {
+  title: string;
+  goal: string;
+  repo: string;
+  branch: string;
+  /** Account names. */
+  people: string[];
+  invite: string;
+  /** `current`: the conversation it was asked from; `existing`: another of the person's sessions; `new`: a new one (its first sentence is the design summary as they left it). */
+  lead: { kind: "current" | "existing"; sessionId: Id } | { kind: "new"; start: import("./api.js").NewSessionTarget };
 }
 export const TOPIC_DOC_BODY_MAX = 50_000;
 
@@ -711,12 +846,14 @@ export const isCanvasColor = (v: unknown): v is CanvasColor => CANVAS_COLORS.som
 
 /**
  * `task`: a task of the topic (at most one card each). `ref`: a reference card (S11-A) pointing at a task of another
- * topic or of none; the task keeps its own project and topic, and deleting the card never changes it.
+ * topic or of none; the task keeps its own project and topic, and deleting the card never changes it. `squad`: a 小队
+ * put into the topic (R5-10, 2026-12-09; SquadRecord.topicId), on its canvas while it is in the topic.
  */
 export type CanvasNode =
   | { id: Id; kind: "task"; taskId: Id; groupId: Id | null; pos: Point; size?: Size; color?: CanvasColor }
   | { id: Id; kind: "note"; text: string; groupId: Id | null; pos: Point; size?: Size; color?: CanvasColor }
   | { id: Id; kind: "ref"; taskId: Id; groupId: Id | null; pos: Point; size?: Size; color?: CanvasColor }
+  | { id: Id; kind: "squad"; squadId: Id; groupId: Id | null; pos: Point; size?: Size; color?: CanvasColor }
   | CanvasItem;
 
 /** 审阅条目的状态 (画布审阅, 2026-10-27). */
@@ -836,7 +973,8 @@ export interface TodoItem {
 /** A progress note or handoff summary on a task. `sessionId` null: written by the person. */
 export interface TaskNote {
   id: Id;
-  taskId: Id;
+  /** null: written by a session without a task (a 小队's, R3-25); it is found by its session. */
+  taskId: Id | null;
   sessionId: Id | null;
   kind: "progress" | "handoff";
   text: string;
@@ -881,8 +1019,9 @@ export interface ChecklistItem {
 export type MailRecipient = { kind: "session"; sessionId: Id } | { kind: "task"; taskId: Id } | { kind: "topic"; topicId: Id };
 
 /**
- * A message for another session or task. It never enters a conversation by itself: the person forwards it (or
- * dismisses it), or the recipient's agent reads it with `mailbox_read` on its next turn.
+ * A message for another session or task. Since 2026-11-25 (localmail.ts deliveryMode) it goes into the recipient's
+ * conversation by itself, unless the session says 先问 or there is no session to go into: then the person lets it in
+ * from 待我处理 (or drops it). Agents no longer read a mailbox of their own (mailbox_read went with plans/mail-release.md).
  */
 export interface MailMessage {
   id: Id;
@@ -897,6 +1036,33 @@ export interface MailMessage {
   createdAt: Timestamp;
   /** When it was read, forwarded or dismissed. */
   handledAt: Timestamp | null;
+  // 本机的事项和消息 (2026-11-25, localmail.ts): every 留言, 传话, session_start / session_send message and report is one of
+  // these, in a 事项 of the Host. Mail from before gets a seq and receipts when the Host starts (no 事项: `matter` absent).
+  /** 「#7」: numbered per Host from 1 (事项 are numbered apart, per task). */
+  seq?: number;
+  /** Its 事项 (a Matter of scope "task"). */
+  matter?: Id;
+  /** The message it answers (#seq). */
+  replyTo?: number;
+  via?: import("./localmail.js").LocalMessageVia;
+  /** One per recipient: 排队 → 送到 → 看过 → 处理了 (matters.ts). */
+  receipts?: import("./matters.js").Receipt[];
+  /** 撤回 while still queued (the row in the receiving session is taken back). */
+  withdrawnAt?: number;
+  /** 改写 while still queued. */
+  editedAt?: number;
+  /** 等你放行 (deliveryMode "ask"): waiting for the person to send it in. */
+  ask?: boolean;
+  /**
+   * 旧留言、没送到 (2026-11-25, plans/mail-release.md): mail from before 11-25 that was left for the recipient's own
+   * mailbox_read and never read (the first 11-25 migration had marked it `ask`). Kept in the history as it was, state
+   * "dismissed" and its receipt 处理了; not in 待我处理, not counted by Focus.
+   */
+  lapsed?: true;
+  /** A 传话's (via "relay"): the Relay the person decides on. */
+  relayId?: Id;
+  /** The row it became in the receiving session (an inbox row while queued; 撤回 / 改写 change it). */
+  itemId?: Id;
 }
 
 /** A question an agent puts to the person; the answer goes back to the asking session as mail. */
@@ -908,12 +1074,78 @@ export interface DecisionRequest {
   topicId?: Id | null;
   question: string;
   options: string[];
-  state: "open" | "answered" | "withdrawn";
+  /**
+   * declined (2026-11-27, plans/cowork.md「11-27 用下来要改的」1, the user: 「给人家个按钮点击拒绝并且说出缘由」): the person
+   * did not answer — 「不答了」, with `declineReason` when they gave one; it goes back to the AI as an answer would
+   * (answeredAt is when). withdrawn: the AI took it back (withdrawnAt), or recorded the gate itself.
+   */
+  state: "open" | "answered" | "withdrawn" | "declined";
   answer: string | null;
   createdAt: Timestamp;
   answeredAt: Timestamp | null;
+  declineReason?: string;
+  /** 改过 (2026-11-27): the AI changed the question and options while it was open (decision_request / cowork_ask `edit`). */
+  editedAt?: Timestamp;
+  withdrawnAt?: Timestamp;
   /** The mail the answer went back as (2026-11-05): still unread once the turn is over, it goes in as a message. */
   mailId?: Id;
+  /**
+   * A card of several questions (2026-11-26, plans/cowork.md「给人的问题卡片」: what is asked of one person at one time is
+   * one card, answered at once), each as the card shows it. `question` is then the whole as text (a Focus row, an old
+   * client) and `options` the first one's. Missing: one question, `question` with `options`.
+   */
+  questions?: DecisionQuestion[];
+  /**
+   * 知会 (R4-23, 2026-12-08, the user: 「需要我知会的问题，我点确定后，不消耗token不发给你」): nothing to answer, no options —
+   * 知道了 puts it away (state "answered", `answer` null, no mail) and the session hears nothing; what the person writes
+   * on it goes back as an answer does. Never counted as a question.
+   */
+  notice?: true;
+  /** With `questions`: the answer to each, in order (`answer` is them as text). */
+  answers?: string[];
+  /**
+   * A 协作 主控 asking its own person at a 闸门 (cowork_ask to them, 2026-11-26, plans/cowork.md「11-26 定」a): the card is
+   * this question in the session, not a 「等人确认」 事项 in 中转; the answer is also recorded in the 协作 (a message with
+   * `gate` in the 事项 it is about, or the 群聊). Withdrawn when the AI records the same gate itself (the person said it
+   * in the conversation instead).
+   */
+  cowork?: DecisionCowork;
+  /**
+   * 小队 (R3-4 A4, plans/desk-squads.md): the asker is a 小队's 领队 or 队员 — the card and Focus say which 小队 and 哪件事,
+   * and the asking and the answer are written to its reports (the 领队 is not woken for them).
+   */
+  squad?: import("./desk.js").DecisionSquad;
+}
+
+/** One question of a card (the 中转 question card's parts, relay Question): its first line, what to pick, the asker's pick. */
+export interface DecisionQuestion {
+  /** What they are to decide, in one sentence. */
+  text: string;
+  options?: string[];
+  /** One of the options. */
+  recommend?: string;
+  /** 不答会怎样. */
+  ifNoAnswer?: string;
+  /** Background, folded away until opened. */
+  detail?: string;
+}
+
+export interface DecisionCowork {
+  coworkId: string;
+  coworkTitle: string;
+  /** The asking agent's mark in the 协作 (it records the answer as that agent). */
+  mark: string;
+  /** GateKind (relay's cowork-protocol), with its label as shown; null (2026-11-26): a plain question, not a 闸门 — gateLabel
+   * is then 「提问」. */
+  gate: string | null;
+  gateLabel: string;
+  /** What is to be confirmed, one line (the AI's title). */
+  title: string;
+  /** The 事项 it is about (where the answer is recorded); null: the 群聊. */
+  matterId: string | null;
+  matterNo: number | null;
+  /** The message the answer became in the 协作, once recorded; 0: could not be recorded (said in the log). */
+  recordedSeq?: number;
 }
 
 /** One quota window of a subscription (e.g. GPT's 5-hour and weekly limits). */

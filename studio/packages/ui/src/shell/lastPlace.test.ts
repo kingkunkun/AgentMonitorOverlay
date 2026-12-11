@@ -27,11 +27,13 @@ describe("last place", () => {
     expect(readPlace()).toEqual({ view: { kind: "task", taskId: "t1", sessionId: "s2", back: { kind: "canvas" } }, scope: { kind: "topic", id: "p1" } });
   });
 
-  it("comes back to the canvas; other pages come back as the board", () => {
+  it("comes back to the canvas or the board; other pages come back as the list", () => {
     savePlace({ kind: "canvas" }, { kind: "workspace", id: "w1" });
     expect(readPlace().view).toEqual({ kind: "canvas" });
     savePlace({ kind: "new" }, { kind: "all" });
     expect(readPlace().view).toEqual({ kind: "new" });
+    savePlace({ kind: "board" }, { kind: "all" });
+    expect(readPlace().view).toEqual({ kind: "board" });
     savePlace({ kind: "review" } as never, { kind: "all" });
     expect(readPlace().view).toEqual({ kind: "board" });
   });

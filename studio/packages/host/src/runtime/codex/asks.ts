@@ -1,6 +1,8 @@
 import { codexAnswers, elicitationForm, formContent, storedAnswers, type ApprovalDecision, type Id, type QuestionReply, type SessionItem } from "@amo-studio/protocol";
 import type { ServerRequest } from "./rpc-client.js";
 import type { CodexServerHandle } from "./server-manager.js";
+import { codexCommand } from "./command-ask.js";
+import { codexPermission } from "../choices.js";
 import { inputQuestions } from "./describe.js";
 import { approvalKey, ELICITATION, isApprovalMethod, USER_INPUT, type CodexCore, type PendingApproval, type PendingQuestion } from "./state.js";
 
@@ -47,14 +49,20 @@ export class CodexAsks {
     const toolSummary = tool?.type === "tool" ? (kind === "command" ? tool.input : tool.summary) || undefined : undefined;
     const amo = elicitation ? amoCallOf(params) : null;
     const note = amo ? this.core.approvalNote?.(s.id, amo.tool, amo.args) : undefined;
+    // 帮我审批: what reaches the person there is what Codex's review agent wanted the person to see; a stored rule is no
+    // answer to that (the lead, 2026-12-09, as Claude's auto mode).
+    const reviewed = codexPermission(s.options?.permission).reviewer === "auto_review";
+    const plain = r.method === "item/commandExecution/requestApproval" && !reviewed ? codexCommand(r.params as Record<string, unknown>) : null;
+    const rules = plain ? this.core.approvalRules?.({ sessionId: s.id, approvalId: String(r.id), kind: "command", ...plain }) : null;
     const item = this.core.appendItem(s.id, {
       type: "approval",
       approvalId: String(r.id),
       kind,
       summary: elicitation ? (params.message ?? `MCP 服务 ${params.serverName ?? ""} 请求批准`) : (toolSummary ?? params.command ?? params.reason ?? r.method),
       ...(note ? { detail: note } : elicitation ? (params.serverName ? { detail: `MCP：${params.serverName}` } : {}) : params.cwd ? { detail: params.cwd } : {}),
-      state: "pending",
+      ...(rules ? { state: "accepted", rules } : { state: "pending" }),
     }, { method: r.method, ...(params.itemId ? { itemId: params.itemId } : {}), ...(params.turnId ? { turnId: params.turnId } : {}) });
+    if (rules) return handle.client.respond(r.id, { decision: "accept" });
     this.approvals.set(key, { kind: elicitation ? "elicitation" : "approval", sessionId: s.id, itemId: item.id, profileId: handle.profileId, requestId: r.id });
     this.core.setStatus(s.id, "awaiting-approval");
     // Switched to 完全访问 during the turn (which still runs under the policy it started with): granted at once.
@@ -77,6 +85,8 @@ export class CodexAsks {
     if ([...this.questions.values()].some((q) => q.profileId === handle.profileId && String(q.requestId) === String(r.id))) return;
     const raw = { method: r.method, ...(params.itemId ? { itemId: params.itemId } : {}), ...(params.turnId ? { turnId: params.turnId } : {}) };
     const questions = r.method === USER_INPUT ? inputQuestions(params.questions) : [];
+    const gate = questions.length ? this.core.askGate?.(s.id) : null;
+    if (gate) return handle.client.respond(r.id, { answers: Object.fromEntries(questions.map((q) => [q.id, { answers: [`[AMO Studio] ${gate}`] }])) });
     const item =
       r.method === USER_INPUT
         ? this.core.appendItem(s.id, { type: "question", source: "codex-input", questions, state: "pending" }, raw)
@@ -167,7 +177,8 @@ export class CodexAsks {
   cancelStale(): void {
     for (const s of this.core.store.listSessions()) {
       if (s.runtime !== "codex") continue;
-      for (const item of this.core.store.findItems(s.id, "question", { state: "pending" })) {
+      // From the index of items under way (R3-11): looking by type read every item of every Codex session at each start.
+      for (const item of this.core.store.listUnfinishedItems(s.id)) {
         if (item.type === "question" && item.state === "pending" && item.source !== "codex-async") this.core.updateItem(item.id, (it) => (it.type === "question" ? { ...it, state: "cancelled" } : it));
       }
     }

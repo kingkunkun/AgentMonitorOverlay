@@ -1,11 +1,16 @@
 // Host API: REST requests/responses and the WS event stream. Host listens on 127.0.0.1 only.
 import type { AccountUsage, Annotation, FolderAccessStatus, CanvasDoc, ChecklistItem, ScheduleProposal, DecisionRequest, Id, MailMessage, MailRecipient, ModelProfile, TaskNote, TodoItem, Session, SessionItem, SessionOptions, Task, TaskColumn, TaskPlan, PlannedTask, Relay, Timestamp, Topic, TurnState, TopicDoc, Workspace } from "./entities.js";
+import type { SessionLatest } from "./latest.js";
 import type { CanvasRoutes } from "./canvas.js";
 import type { ChannelRoutes } from "./channels.js";
 import type { ChatFileRoutes } from "./chatfiles.js";
 import type { CliRoutes } from "./cli.js";
 import type { DataRoutes } from "./datamgmt.js";
+import type { AutoArchived, RetentionRoutes } from "./retention.js";
+import type { UnderRoutes } from "./archive-under.js";
 import type { DutyRoutes } from "./duty.js";
+import type { PermissionRoutes } from "./permissions.js";
+import type { LocalMailRoutes } from "./localmail.js";
 import type { FileRoutes } from "./files.js";
 import type { GitReviewRoutes } from "./gitreview.js";
 import type { MaintenanceRoutes } from "./maintenance.js";
@@ -30,6 +35,39 @@ export const HOST_DEFAULT_PORT = 47900;
  * person, shown as it is (e.g. the data was migrated by a newer Studio).
  */
 export const HOST_START_FAILED = "amo:host-start-failed";
+
+/**
+ * What a starting Host tells its shell over the IPC channel each time it begins a step of its start (R3-11, 2026-12-04):
+ * the shell's 启动窗口 shows the step and how long it has taken, and gives up only when no step came for a long time —
+ * a Host whose event loop is held up cannot send the next one, so the window stays on the step that is slow.
+ */
+export const HOST_START_STEP = "amo:host-start-step";
+
+/**
+ * The steps of a Host's start, in order (host-process.ts reports them; the shell names them for the person). "upgrade"
+ * only when the database needs migrating (R3-25, 2026-12-07: backed up first, host/src/store/backup.ts).
+ */
+export const HOST_START_STEPS = ["load", "database", "upgrade", "credentials", "channels", "codex", "claude", "dsh", "features", "server"] as const;
+export type HostStartStep = (typeof HOST_START_STEPS)[number];
+
+/** The person's words for each step (启动窗口). */
+export const HOST_START_STEP_LABELS: Record<HostStartStep, string> = {
+  load: "载入后台程序",
+  database: "打开数据库",
+  upgrade: "备份并升级数据",
+  credentials: "读取保存的密钥",
+  channels: "准备模型渠道",
+  codex: "准备 Codex 会话",
+  claude: "准备 Claude 会话",
+  dsh: "准备 DeepSeek / Gemini 会话",
+  features: "准备各项功能",
+  server: "启动本地服务",
+};
+
+export interface HostStartStepMessage {
+  type: typeof HOST_START_STEP;
+  step: HostStartStep;
+}
 
 /** One turn in the 分支 dialog's list. */
 export interface ForkTurn {
@@ -68,6 +106,8 @@ export interface StateSnapshot {
   tasks: Task[];
   sessions: Session[];
   profiles: ModelProfile[];
+  /** The 小队 (R3-25, 2026-12-07), while 测试功能 「工作台」 is on; read again (GET /api/desk/squads) when a desk.changed names _amo/squads.json. */
+  squads?: import("./desk.js").SquadView[];
   /** Last event sequence included in this snapshot; subscribe to the event stream after it. */
   eventSeq: number;
 }
@@ -94,6 +134,20 @@ export interface NewSessionInput {
   resumeFrom?: string;
   /** 子会话设定 named in the first message (see SubsessionSetup): kept for the new session. */
   subsessions?: SubsessionSetup[];
+  /** 先问 (2026-11-25): messages from other sessions wait for the person (Session.askFirst). Left out: they go in by themselves. */
+  askFirst?: boolean;
+}
+
+/**
+ * 通用的选会话 / 新建会话 (2026-11-26, plans/cowork.md): where a new session goes — a task's (`taskId`), or a new task's first
+ * in a project (`workspaceId`, optional `topicId`, `taskTitle`; blank: the caller's default) — and how it starts.
+ */
+export interface NewSessionTarget {
+  taskId?: Id;
+  workspaceId?: Id;
+  topicId?: Id | null;
+  taskTitle?: string;
+  session: NewSessionInput;
 }
 
 /** 接续已有会话 (2026-11-05): a Claude session started outside Studio, as GET /api/claude/outside-sessions lists it. */
@@ -265,8 +319,10 @@ export const OPTIONAL_FEATURES: readonly { id: OptionalFeature; label: string; h
 /**
  * 设置 → 测试功能 (2026-11-01, the user: 设置里加个测试功能页，这个功能加个开关): features still being tried out. The
  * opposite of OPTIONAL_FEATURES: off until the person turns one on, and the settings list the ones turned on.
+ * "agy" (Gemini) left on 2026-12-09 (R5-18, the user: 比较稳定了，改成常规渠道): an "agy" still in someone's settings is
+ * dropped when read, like any id no longer listed (config service experimentalFeatures).
  */
-export type ExperimentalFeature = "panorama" | "tracks" | "typing-hold" | "whiteboard" | "review-progress";
+export type ExperimentalFeature = "panorama" | "tracks" | "typing-hold" | "whiteboard" | "review-progress" | "desk";
 
 /**
  * `dev` (2026-11-09, the user: 给测试功能全景加一个开发中的标记): still being built, shown as 「开发中」 beside its name —
@@ -275,11 +331,14 @@ export type ExperimentalFeature = "panorama" | "tracks" | "typing-hold" | "white
 export const EXPERIMENTAL_FEATURES: readonly {
   id: ExperimentalFeature;
   label: string;
+  /** All it does, on its own page. */
   hint: string;
+  /** One line of it, in 总览 (R4-10, 2026-12-08); an option has none. */
+  brief?: string;
   stage?: "dev";
   /**
    * An option of that feature (2026-11-15, the user: 给脉络单独加一个弹窗或者选项卡…我们开发中的有些东西可以先放在里面): listed
-   * on the feature's own page in 设置 → 测试功能 → 详细设置, not in the list; it counts only while the feature is on too
+   * on the feature's own page in 设置 → 测试功能, not in 总览; it counts only while the feature is on too
    * (experimentalEnabled).
    */
   parent?: ExperimentalFeature;
@@ -289,6 +348,7 @@ export const EXPERIMENTAL_FEATURES: readonly {
   {
     id: "panorama",
     label: "全景",
+    brief: "把所有专题和任务画成一张地图，等你处理的会话立着牌子。",
     hint: "左边栏「全部任务」下面多一个「全景」：把所有专题画成一张地图，每个专题一块区域，每个任务一条路，会话是路上的节点，等你处理的会话立着牌子，点「N 件等你」依次飞过去。还在测试，只读不改数据，样子和内容以后会变。",
     stage: "dev",
   },
@@ -298,7 +358,8 @@ export const EXPERIMENTAL_FEATURES: readonly {
   {
     id: "tracks",
     label: "脉络",
-    hint: "一个会话里同时推进几件事时，把每条线做到哪、还欠什么、在等谁记在会话外面，上下文压缩了也不丢；现在做了两块（事项清单、脉络会话）。里面有什么、还有哪些开发中的选项可以单独打开，点「详细设置」看。",
+    brief: "把一个会话里同时推进的几件事记在会话外面，压缩了也不丢。",
+    hint: "一个会话里同时推进几件事时，把每条线做到哪、还欠什么、在等谁记在会话外面，上下文压缩了也不丢；现在做了两块（事项清单、脉络会话），在下面；再下面是还在开发、可以单独打开的选项。",
     stage: "dev",
     has: [
       {
@@ -315,6 +376,7 @@ export const EXPERIMENTAL_FEATURES: readonly {
   {
     id: "whiteboard",
     label: "白板",
+    brief: "AI 把计划、结论和进展写成一块白板，你只看和写批注。",
     hint: "每个会话的对话上方多一项「白板」：AI 把确认下来的任务内容、推进计划、它给的每条建议、子会话查到的结论、定下来的事写成一块白板，有进展就改上面的节点；你不用翻对话，看白板就知道推进到哪了。你不改白板，只在上面写批注：点一个节点写，或者在任意位置右键写；批注攒着，随你的下一条消息一起带给 AI，它逐条回应。上下文压缩之后 AI 也靠它找回前面的事。在一个会话里点「开白板」才开始，开了之后 AI 多花一些 token 来写它。现在只有会话自己的白板，远程任务和手机上还没有。",
     stage: "dev",
   },
@@ -333,7 +395,16 @@ export const EXPERIMENTAL_FEATURES: readonly {
   {
     id: "review-progress",
     label: "审阅进度",
+    brief: "在 AI 回复右边的竖线上标你读到哪了、哪里有问题。",
     hint: "对话里每一条 AI 回复的右边多一条竖线，用来标你读到哪了。在竖线上某一段的高度左键点一下：这条回复从头读到这一段（下面画一道线，写「读到这里」）；再点别处位置跟着走，在同一处再点一次是取消。右键点一下：这一段标一个「!」，表示有问题；再右键一次取消。什么都不会自动标，滚过去不算读过。对话右上角的「复盘」：打开后没读到的段落带底色，顶上写还有几条回复没读完、几处有问题，可以跳到下一处没读的，或者在某一条回复末尾点「到这里为止都读过」一次标完。你发下一条消息时，新标的「!」和最后一条回复读到哪（只读了一部分时）会随消息告诉 AI。进度记在这台电脑的 Studio 里，换会话、重启都在；脉络的会话弹窗里也一样。现在只做了对话，文档、查看包、Git 改动还不记。",
+    stage: "dev",
+  },
+  // 工作台 (2026-12-02, plans/desk.md; the user: 这个整个功能也做成测试功能，要开了开关之后才能使用。不要过度耦合).
+  {
+    id: "desk",
+    label: "工作台",
+    brief: "一页 AI 写的总览网页，加一个能替你跨任务派活的主控；小队也在这里。",
+    hint: "左边栏多一个「工作台」：整个 AMO 一张，是本机的一个文件夹（默认在 Studio 的数据文件夹里的 desk，带本机 git 历史，开着时在这一页换位置），里面一页 AI 写的网页、各块区域的规则和记录；右边是工作台主控的对话。新建任务页多一个「工作台」选项卡，用来建工作台主控：它能替你在任何任务里开会话、建任务、归档，不用你每次同意；派出去的会话按它给的路径读写工作台里的文件。任务列表里它固定在最上面。还在开发中，关掉开关就都不见了（文件夹和任务留着）。",
     stage: "dev",
   },
 ];
@@ -360,7 +431,7 @@ export interface StudioSettings {
   /** Features still being tried out that the person turned on (设置 → 测试功能); off by default. */
   experimentalFeatures: ExperimentalFeature[];
   /**
-   * 设置 → 测试功能 → 开发界面目录 (2026-11-05, the user: iterate 全景's view without a release each time): a folder holding
+   * 设置 → 维护 → 开发界面目录 (2026-11-05, the user: iterate 全景's view without a release each time): a folder holding
    * a UI build (its index.html) the Host serves instead of the installed one; null when off. Kept in memory only, so
    * restarting Studio (the Host) goes back to the installed UI.
    */
@@ -419,8 +490,34 @@ export interface StudioSettings {
   projectGroups: ProjectGroup[];
   /** 专题分组 (2026-10-27): the left column's topic groups, in order, like the project groups. */
   topicGroups: TopicGroup[];
+  /** The left column's 专题, 小队 and 项目, top to bottom (R5-10, 2026-12-09); always all of NAV_SECTIONS. */
+  navSections: NavSection[];
   /** 设置 → 子会话 (2026-10-26): notes on models as sub-sessions, for the main model. */
   subsessionNotes: SubsessionNote[];
+  /** 任务列表 (2026-12-01): the 看板 tab is shown (设置 → 任务); the list is always there. */
+  showBoard: boolean;
+  /** 快捷标签 under the task list's filter box, in order. */
+  quickFilters: QuickFilter[];
+  /** 钉住的任务, in the order they were pinned (kept here, not on the task: pinning is no activity). */
+  pinnedTasks: Id[];
+  /** 自动命名 (设置 → 任务). */
+  autoTitle: AutoTitleSettings;
+  /** 自动归档 (R4-19): what it took, for the task list's 撤销; null or absent: nothing to show. */
+  autoArchived?: AutoArchived | null;
+}
+
+/**
+ * The left column's three blocks (R5-10, 2026-12-09; the user: 专题在最上，然后是小队，再后面才是项目，设置里可以加一个手动拖顺序),
+ * in their default order. 小队 shows only while 测试功能「工作台」 is on.
+ */
+export const NAV_SECTIONS = ["topic", "squad", "project"] as const;
+export type NavSection = (typeof NAV_SECTIONS)[number];
+export const NAV_SECTION_LABEL: Record<NavSection, string> = { topic: "专题", squad: "小队", project: "项目" };
+/** A saved order as a whole one: known blocks once each, those it lacks where the default has them. */
+export function navSectionOrder(saved: readonly unknown[] | null | undefined): NavSection[] {
+  const known = [...new Set((saved ?? []).filter((s): s is NavSection => (NAV_SECTIONS as readonly unknown[]).includes(s)))];
+  for (const [i, s] of NAV_SECTIONS.entries()) if (!known.includes(s)) known.splice(Math.min(i, known.length), 0, s);
+  return known;
 }
 
 /**
@@ -445,6 +542,65 @@ export interface TopicGroup {
   description: string;
   topicIds: Id[];
 }
+
+/**
+ * 任务列表的筛选框 (2026-12-01, plans/done/task-list.md): what a 标签 in the box (or in a 快捷标签) stands for. `value` is a
+ * workspace, project group or topic id ("none" for a task in no topic), or a TaskListStatus; `neg`: leave those out.
+ */
+export interface FilterChip {
+  kind: "workspace" | "group" | "topic" | "status";
+  value: string;
+  neg?: boolean;
+}
+
+/** A task's state in the list: a session running, one waiting for the person, stopped, or none started yet. */
+export type TaskListStatus = "running" | "waiting" | "idle" | "todo";
+
+/** 快捷标签 (2026-12-01): a filter the person saved under a name, shown under the box. */
+export interface QuickFilter {
+  id: Id;
+  name: string;
+  chips: FilterChip[];
+  text: string;
+}
+
+export const MAX_QUICK_FILTERS = 40;
+export const QUICK_FILTER_NAME_MAX = 24;
+export const QUICK_FILTER_TEXT_MAX = 400;
+export const MAX_PINNED_TASKS = 100;
+
+/**
+ * 自动命名 (设置 → 任务, 2026-12-01): a weak model of one of the person's channels names sessions and tasks — by itself
+ * after a task's first turn, or from a session's ⋯ on its last 3 rounds. `channelId` null: off.
+ */
+export interface AutoTitleSettings {
+  /** A channel of 设置 → 模型, or this computer's own login (AUTO_TITLE_LOCAL). */
+  channelId: string | null;
+  /**
+   * The channel's model to ask; null: the channel's own (DeepSeek: its first model, Claude: 快速模型, Codex: its model;
+   * 本机 Claude Code: haiku; 本机 Codex: the first mini model of its list).
+   */
+  model: string | null;
+  /** 第一轮结束后自动命名会话和任务. */
+  afterFirstTurn: boolean;
+  /** 标题前加项目名: 「项目名 · 标题」 (not for the common space). */
+  projectPrefix: boolean;
+  /** The title's length at most, in characters. */
+  maxChars: number;
+  /** The person's own words added to what the model is asked. */
+  extra: string;
+}
+
+export const AUTO_TITLE_DEFAULTS: AutoTitleSettings = { channelId: null, model: null, afterFirstTurn: true, projectPrefix: false, maxChars: 20, extra: "" };
+export const AUTO_TITLE_MAX_CHARS = { min: 6, max: 40 } as const;
+/**
+ * 自动命名 on this computer's login, no key (2026-12-01, the user: 没看到本机的渠道 → Claude 和 Codex 都加): one question
+ * to the local Claude Code (Claude Agent SDK, no tools, nothing kept) or `codex exec --ephemeral`.
+ */
+export const AUTO_TITLE_LOCAL = { claude: "local:claude", codex: "local:codex" } as const;
+export type AutoTitleLocal = (typeof AUTO_TITLE_LOCAL)[keyof typeof AUTO_TITLE_LOCAL];
+export const isAutoTitleLocal = (id: string | null | undefined): id is AutoTitleLocal => id === AUTO_TITLE_LOCAL.claude || id === AUTO_TITLE_LOCAL.codex;
+export const AUTO_TITLE_EXTRA_MAX = 300;
 
 /** A channel's own 自动压缩点: tokens, or "cli" to leave it to the CLI. */
 export type AutoCompactChoice = number | "cli";
@@ -541,6 +697,52 @@ export const DEFAULT_QUOTA_DISPLAY: QuotaDisplay = { footer: true, focus: false 
 export type ClaudeLogin = "token" | "local";
 
 /**
+ * 多账号 (R4-9, 2026-12-08, plans/multi-account.md): the accounts of a subscription, Claude's and Gemini's alike, as 左下角
+ * and 设置 show them. `current` is the only word on which account is in use — the one the next message runs on —, told
+ * to every window with `accounts.updated`.
+ */
+export interface SubscriptionAccounts {
+  provider: "claude" | "agy";
+  /** The profiles that run on them (AccountUsage.profileId). */
+  profileIds: Id[];
+  /** The row in use: always one of `accounts`. */
+  current: Id;
+  accounts: AccountRow[];
+  /** Sessions whose process is still on another account than `current` (a switch while they were at work); absent: none. */
+  staying?: AccountStaying[];
+}
+
+/**
+ * A session that goes on on the account it was started on after a switch: until its turn ends ("turn": a reply, an approval
+ * or a question), its background commands and agents do ("background"), or a usage limit whose reset time is not known is
+ * over ("wait"). A message moves it at once in the last case; in the second it goes to the old account too.
+ */
+export interface AccountStaying {
+  sessionId: Id;
+  title: string;
+  account: Id;
+  why: "turn" | "background" | "wait";
+}
+
+/** "signed-out" cannot be switched to; "unusable": signed in, but the provider will not serve it; "unknown": not found out. */
+export type AccountSignIn = "ok" | "signed-out" | "unusable" | "unknown";
+
+export interface AccountRow {
+  /** The sign-in it runs on (switching takes this id). */
+  id: Id;
+  /** The person's name for it, else the email it is signed in as now, else a stand-in. */
+  label: string;
+  name: string | null;
+  email: string | null;
+  plan: string | null;
+  signIn: AccountSignIn;
+  /** One of its sign-ins is the one the person's terminal uses. */
+  withTerminal: boolean;
+  /** Every sign-in of this account (more than one when the same account was signed in twice: one row). */
+  logins: Id[];
+}
+
+/**
  * Claude 多账号 (2026-11-03, the user): Claude Code keeps one login per config dir (CLAUDE_CONFIG_DIR, its documented
  * way to use several accounts). "default" is the person's own Claude Code dir (~/.claude, what a terminal uses); each
  * account added in 设置 → 模型 gets its own dir under ~/.claude-accounts, which shares the default dir's conversation
@@ -578,7 +780,7 @@ export interface ClaudeAccountLogin {
 export interface ClaudeAccountsState {
   current: Id;
   accounts: ClaudeAccount[];
-  /** Why switching is not possible now (a Claude session is at work); null when it is. */
+  /** Always null since R4-9 (a session at work no longer stops a switch); for windows older than that. */
   switchBlocked: string | null;
 }
 
@@ -650,6 +852,73 @@ export interface DshCheck {
   kind?: "desktop" | "clone";
 }
 
+/**
+ * 设置 → 模型 → Antigravity (2026-11-24, plans/agy.md): the agy Gemini sessions run on. Read without starting it but for
+ * `--version` (a passive check); `check` is the last 「检查」 and `login` the sign-in going on or last tried.
+ */
+export interface AgyStatus {
+  /** The agy.exe sessions use and its version; null when none is found (`unavailable` says why). */
+  exe: { path: string; version: string | null } | null;
+  unavailable: string | null;
+  /** The current account's last 「检查」. */
+  check: AgyCheck | null;
+  /** Gemini 多账号 (2026-12-01): every account, the default one (agy's own sign-in, shared with the terminal) first. */
+  accounts: AgyAccount[];
+  /** The account Gemini sessions use. */
+  current: Id;
+  /** Always null since R4-9 (a session at work no longer stops a switch); for windows older than that. */
+  switchBlocked: string | null;
+  /** The models besides Gemini that agy offers and the person turned on (设置; off by default, 2026-11-24). */
+  extraModels: string[];
+  /** Every model agy offered at the last 「检查」 or session, for 设置 to list. */
+  offered: Array<{ id: string; label: string }>;
+  /**
+   * The plan (套餐) agy named in `_meta.antigravity` of its initialize or session/new answer (2026-11-25), e.g. "Google AI
+   * Pro"; null when it named none (agy 1.5.16 on an unverified account names none). Never asked for separately.
+   */
+  tier?: string | null;
+}
+
+/**
+ * What Studio knows of an account's Google sign-in in agy (2026-12-01). "unknown": never found out (Studio asks no one
+ * until a 「检查」 or a session tells); "signed-out": agy has no sign-in; "unusable": signed in, but agy says the account
+ * cannot use Gemini (to verify, not eligible…: `said` is its words, `verifyUrl` Google's page). Only signed-in accounts
+ * get their quota read, and nothing automatic opens a browser (the user 12-01).
+ */
+export type AgySignInState = "unknown" | "signed-in" | "signed-out" | "unusable";
+
+export interface AgyAccount {
+  id: Id;
+  /** The person's name for it, else its Google email, else a stand-in. */
+  label: string;
+  /** agy's own sign-in (~/.gemini and the Windows Credential Manager, the terminal's too); cannot be removed. */
+  isDefault: boolean;
+  /** The `.gemini` folder agy uses for it. */
+  dir: string;
+  /** The Google account agy last said it signed in as (its own log); null when not known. */
+  email: string | null;
+  signIn: { state: AgySignInState; at: Timestamp | null; said: string | null; verifyUrl: string | null };
+  /** The plan agy named for it (`_meta.antigravity.tier`). */
+  tier: string | null;
+  /** A sign-in or sign-out going on (a browser window waits for 登录), or the last one that failed. */
+  login: { state: "running" | "failed"; at: Timestamp; message: string } | null;
+}
+
+export interface AgyCheck {
+  ok: boolean;
+  at: Timestamp;
+  /** What failed, or e.g. "可用 · ACP 1 · 4 个型号". */
+  message: string;
+  version: string | null;
+  /** agy said it needs a sign-in (no session could be opened). */
+  needsLogin?: boolean;
+}
+
+/**
+ * 设置 → 统计 (2026-10-27): tokens per local day and model, counted again from every turn's usage each time it is asked
+ * for. A model is a profile (a channel: Claude, GPT, GLM, a third-party one); subagents and delegated sessions count
+ * under the model they ran on. `input` here is what was not read from the cache (the runtimes' input minus cachedInput).
+ */
 /** Only counters from the Host computer. Account quotas (GET /api/usage) have a different scope and unit. */
 export type TokenSource = "studio" | "codex" | "claude" | "claude-shared" | "gemini-antigravity";
 export interface TokenSourceReport {
@@ -732,14 +1001,18 @@ export interface HostRoutes
     DutyRoutes,
     FileRoutes,
     GitReviewRoutes,
+    LocalMailRoutes,
     MaintenanceRoutes,
     MarkRoutes,
     McpRoutes,
     OpenInRoutes,
+    PermissionRoutes,
     PromptTemplateRoutes,
     QuestionRoutes,
     RemoteRoutes,
     CooperationRoutes,
+    RetentionRoutes,
+    UnderRoutes,
     ViewPackRoutes {
   "GET /api/state": { req: void; res: StateSnapshot };
   /**
@@ -779,6 +1052,27 @@ export interface HostRoutes
   "PUT /api/dsh": { req: { path?: string | null; source?: "auto" | "clone"; desktopPath?: string | null; auth?: "account" | "key" }; res: DshStatus };
   /** Starts DSH over ACP and opens a session in a scratch folder, without a model call; the result is kept. */
   "POST /api/dsh/check": { req: void; res: DshStatus };
+  /** The agy Gemini sessions use (plans/agy.md). */
+  "GET /api/agy": { req: void; res: AgyStatus };
+  /** Which models besides Gemini the pickers offer (ids from `offered`). */
+  "PUT /api/agy": { req: { extraModels?: string[] }; res: AgyStatus };
+  /** 「检查」 of the current account: starts agy over ACP and opens a session in a scratch folder (no model call, no browser), then reads its /usage. */
+  "POST /api/agy/check": { req: void; res: AgyStatus };
+  /** 「登录」 of the current account (a browser window); answers at once with the account's `login.state` running, GET follows it. */
+  "POST /api/agy/login": { req: void; res: AgyStatus };
+  /** Gemini 多账号 (2026-12-01): adds an account (its own folder, signed out) and starts its sign-in unless `signIn: false`. */
+  "POST /api/agy/accounts": { req: { label?: string; signIn?: boolean }; res: AgyStatus };
+  /** Switches the account Gemini sessions use; refused (conflict) while a Gemini session is at work. */
+  "PUT /api/agy/accounts/current": { req: { id: Id }; res: AgyStatus };
+  "PATCH /api/agy/accounts/:id": { req: { label: string }; res: AgyStatus };
+  /** Removes an added account: its sign-in (agy's logout) and its folder. Not the default one, not the current one. */
+  "DELETE /api/agy/accounts/:id": { req: void; res: AgyStatus };
+  /** 「登录」 (`fresh`: 「重新登录」 — agy's logout first, so the browser asks again instead of agy reusing what it kept). */
+  "POST /api/agy/accounts/:id/login": { req: { fresh?: boolean }; res: AgyStatus };
+  /** 「登出」: agy's logout for the account; the account stays in the list. */
+  "POST /api/agy/accounts/:id/logout": { req: void; res: AgyStatus };
+  /** 「检查」 of one account (no model call, no browser). */
+  "POST /api/agy/accounts/:id/check": { req: void; res: AgyStatus };
   /**
    * A DSH session's folder-access notice (NoticeAction): gives the person inherited full control of the session's
    * folder (the old permissions saved first), so DSH's write sandbox can be set up there. Answers at once; the notice
@@ -803,6 +1097,8 @@ export interface HostRoutes
    * accounts now (GPT: may start its app-server); otherwise the last numbers read.
    */
   "GET /api/usage": { req: void; res: AccountUsage[] };
+  /** 多账号 (R4-9): the accounts of the Claude and Gemini subscriptions; `accounts.updated` follows every change. */
+  "GET /api/accounts": { req: void; res: SubscriptionAccounts[] };
   /**
    * 接续已有会话 (2026-11-05): Claude sessions started outside Studio (a terminal, the Claude desktop app) that are not
    * Studio's and were not taken on yet, most recent first. Start one with `firstSession.resumeFrom` (POST /api/tasks).
@@ -834,7 +1130,9 @@ export interface HostRoutes
   /** The file itself; also accepts `?token=` so an <img> can load it. */
   "GET /api/attachments/:id": { req: void; res: Blob };
   /** `commonDir`: moves the common space to this folder (created if missing; it must not be a registered project). */
-  "PUT /api/settings": { req: { commonDir?: string; devUiDir?: string | null; presets?: SessionPreset[]; disabledFeatures?: OptionalFeature[]; experimentalFeatures?: ExperimentalFeature[]; teamAutoSend?: boolean; shellHelp?: boolean; scratchpadShortcut?: string; modelPrefs?: Record<string, ModelPrefs | null>; scratchpadSafeNewlines?: boolean; quotaDisplay?: Record<string, QuotaDisplay | null>; quickModels?: QuickModel[]; hiddenModels?: Record<string, string[]>; autoCompactTokens?: number | null; autoCompactProfiles?: Record<string, AutoCompactChoice | null>; projectGroups?: Array<Omit<ProjectGroup, "id"> & { id?: Id }>; topicGroups?: Array<Omit<TopicGroup, "id"> & { id?: Id }>; subsessionNotes?: SubsessionNote[] }; res: StudioSettings };
+  "PUT /api/settings": { req: { commonDir?: string; devUiDir?: string | null; presets?: SessionPreset[]; disabledFeatures?: OptionalFeature[]; experimentalFeatures?: ExperimentalFeature[]; teamAutoSend?: boolean; shellHelp?: boolean; scratchpadShortcut?: string; modelPrefs?: Record<string, ModelPrefs | null>; scratchpadSafeNewlines?: boolean; quotaDisplay?: Record<string, QuotaDisplay | null>; quickModels?: QuickModel[]; hiddenModels?: Record<string, string[]>; autoCompactTokens?: number | null; autoCompactProfiles?: Record<string, AutoCompactChoice | null>; projectGroups?: Array<Omit<ProjectGroup, "id"> & { id?: Id }>; topicGroups?: Array<Omit<TopicGroup, "id"> & { id?: Id }>; /** R5-10: all three, in order. */ navSections?: NavSection[]; subsessionNotes?: SubsessionNote[]; showBoard?: boolean; quickFilters?: Array<Omit<QuickFilter, "id"> & { id?: Id }>; pinnedTasks?: Id[]; autoTitle?: Partial<AutoTitleSettings> }; res: StudioSettings };
+  /** 自动命名 → 试一下 (2026-12-01): names a sample conversation with these settings (the saved ones for what is left out). */
+  "POST /api/auto-title/try": { req: Partial<AutoTitleSettings>; res: { title: string; ms: number } };
   /** Models (with reasoning efforts) and permission settings of a profile, asked from its CLI. */
   "GET /api/profiles/:id/choices": { req: void; res: ProfileChoices };
   "GET /api/credentials": { req: void; res: CredentialStatus[] };
@@ -857,7 +1155,7 @@ export interface HostRoutes
    * `workspaceId` (null: the common space) only while the task has no sessions. `topicId` moves the task to another
    * topic or out of its topic (null); its place, group and dependencies on the old topic's canvas are removed.
    */
-  "PATCH /api/tasks/:id": { req: { title?: string; description?: string; firstMessage?: string; lead?: boolean; relayAuto?: boolean; column?: TaskColumn; workspaceId?: Id | null; topicId?: Id | null }; res: Task };
+  "PATCH /api/tasks/:id": { req: { title?: string; description?: string; firstMessage?: string; lead?: boolean; leadSessionId?: Id | null; column?: TaskColumn; workspaceId?: Id | null; topicId?: Id | null }; res: Task };
   /** Archives the task and all its sessions; returns the task. */
   "POST /api/tasks/:id/archive": { req: void; res: Task };
   "POST /api/tasks/:id/unarchive": { req: void; res: Task };
@@ -893,8 +1191,10 @@ export interface HostRoutes
    * Returns the sessions whose place changed. A remote task's copy: done on its own computer (rt.order).
    */
   "PUT /api/tasks/:id/session-order": { req: { order: Id[] }; res: Session[] };
-  /** `?after=<seq>`: only later ones. `?tail=<n>`: only the last n, and pending questions and approvals from before them (Focus shows a session's latest; 2026-10-24). */
+  /** `?after=<seq>`: only later ones. `?tail=<n>`: only the last n, and pending questions and approvals from before them (Focus shows a session's latest; 2026-10-24). `?before=<seq>`: only earlier ones; with tail, the last n of those and nothing besides; with after, those between the two (2026-12-08). */
   "GET /api/sessions/:id/items": { req: void; res: SessionItem[] };
+  /** 任务列表 · 会话在前 (2026-12-01): each session's row words (latest.ts); ids not found are left out. At most 200 ids. */
+  "POST /api/sessions/latest": { req: { ids: Id[] }; res: Record<Id, SessionLatest> };
   /** Starts a turn when idle, steers the running turn otherwise. */
   /** `queue`: a Claude session was mid-turn; the message runs as the next turn. Codex steers the running turn instead. */
   /**
@@ -906,7 +1206,7 @@ export interface HostRoutes
    * `now` (立即发送, 2026-11-02; Claude and Codex): while a turn runs, the model reads the message at once — the turn's
    * current step gives way (Ctrl+Enter); `mode` stays what the message would have been without it.
    */
-  "POST /api/sessions/:id/messages": { req: { text: string; attachments?: Id[]; annotations?: Id[]; now?: boolean; subsessions?: SubsessionSetup[] }; res: { mode: "start" | "steer" | "queue" } };
+  "POST /api/sessions/:id/messages": { req: { text: string; attachments?: Id[]; annotations?: Id[]; now?: boolean; startOver?: boolean; subsessions?: SubsessionSetup[] }; res: { mode: "start" | "steer" | "queue" } };
   "POST /api/sessions/:id/interrupt": { req: void; res: { ok: true } };
   /**
    * 打字时不插队 (2026-11-15): the person touched this session's composer (`active`; said at most once a minute while
@@ -932,6 +1232,50 @@ export interface HostRoutes
   "GET /api/whiteboards": { req: void; res: { on: Array<{ sessionId: Id; rev: number; seenRev: number }> } };
   "GET /api/sessions/:id/whiteboard": { req: void; res: import("./whiteboard.js").WhiteboardData };
   "PUT /api/sessions/:id/whiteboard": { req: { on?: boolean; seen?: true }; res: import("./whiteboard.js").WhiteboardData };
+  // 工作台 (2026-12-02, desk.ts): the folder, its 工作台主控 task, and the page's bridge.
+  "GET /api/desk": { req: void; res: import("./desk.js").DeskInfo };
+  /**
+   * 设置 the 工作台 folder (empty: the default, `desk` in the data folder). Set up already: moved there whole, or a 工作台
+   * already there is taken up (`moved` says which); refused while a session working in it is in a turn (R3-1).
+   */
+  "PUT /api/desk": { req: { folder?: string | null }; res: import("./desk.js").DeskInfo };
+  /** Makes the folder ready (git, first files) and registers it as the project 工作台; the new-task page's 工作台 tab calls it first. */
+  "POST /api/desk/setup": { req: void; res: import("./desk.js").DeskInfo };
+  /** Marks a task just made in the 工作台 project as the 工作台主控 (pinned at the top of the list). */
+  "POST /api/desk/task": { req: { taskId: Id }; res: import("./desk.js").DeskInfo };
+  "GET /api/desk/file": { req: void; res: import("./desk.js").DeskFile };
+  "PUT /api/desk/file": { req: { path: string; text: string }; res: import("./desk.js").DeskFile };
+  "GET /api/desk/list": { req: void; res: import("./desk.js").DeskEntry[] };
+  /** _amo/ as AMO is now, from memory, for a page's amo.data (R3-21 B). ?files=tasks.json,squads.json: only those. */
+  "GET /api/desk/snapshot": { req: void; res: import("./desk.js").DeskData };
+  /** 工作台窗口 (R3-6): an absolute .html / .htm anywhere, read-only (?path=…&known=<mtime>: text null when unchanged). */
+  "GET /api/desk/html": { req: void; res: { path: string; text: string | null; mtime: number } };
+  /** The page's 「对主控说」: into the 工作台 task's latest main session. */
+  "POST /api/desk/say": { req: { text: string }; res: { sessionId: Id } };
+  /** 工作台窗口 (R3-6 第 3 批): the workbench did what a desk.window event asked (ok and its answer, or the shell's words). */
+  "POST /api/desk/windows/ack": { req: { request: string; ok: boolean; value?: unknown; error?: string }; res: null };
+  /** 工作台服务 (R3-21 C): 服务/<name>/service.json and how each is; with the tokens of those running. */
+  "GET /api/desk/services": { req: void; res: import("./desk.js").DeskService[] };
+  /** Answers once its process runs; desk.services says when it is up. A service not approved, or whose port is taken, is refused. */
+  "POST /api/desk/services/:name/start": { req: void; res: import("./desk.js").DeskService };
+  "POST /api/desk/services/:name/stop": { req: void; res: import("./desk.js").DeskService };
+  "POST /api/desk/services/:name/restart": { req: void; res: import("./desk.js").DeskService };
+  /** The person's 「允许」 (once per name): only AMO's own UI calls it — no page's bridge and no MCP tool has it. */
+  "POST /api/desk/services/:name/approve": { req: void; res: import("./desk.js").DeskService };
+  /** ?tail=200: its last lines. */
+  "GET /api/desk/services/:name/log": { req: void; res: import("./desk.js").DeskServiceLog };
+  /** 小队 (R3-4): the live ones and the templates in 小队模板/ (a broken one with its error). */
+  "GET /api/desk/squads": { req: void; res: import("./desk.js").DeskSquads };
+  /** The 小队 panel and page: what its 领队 may do (grants, the whole set), its name (R4-6: only what is shown; at most 60 characters), or 归档 and 恢复 (R3-25; its own sessions and what it was given go and come back with it). */
+  "PATCH /api/desk/squads/:id": { req: { grants?: import("./desk.js").DeskCapability[]; name?: string; /** true: 归档; false: 恢复. */ end?: boolean; /** R5-10: the topic to put it into (its card goes onto that canvas); null: out of its topic. The person's only. */ topic?: Id | null }; res: import("./desk.js").DeskSquads };
+  /** 小结 (R4-14): what it did after `since` (and up to `until`). */
+  "GET /api/desk/squads/:id/recap": { req: void; res: import("./desk.js").SquadRecap };
+  /** What its 领队 told a 队员, whole and in order: opened in 小队动态 (R4-14). */
+  "GET /api/desk/members/:sessionId/given": { req: void; res: import("./desk.js").SquadGiven[] };
+  /** The person changes a 队员's 档 (R4-14): whom it asks at once, its card with its next message; wakes nobody. */
+  "PATCH /api/desk/members/:sessionId": { req: { mode: import("./desk.js").SquadMode }; res: import("./desk.js").DeskSquads };
+  /** 起小队 by the person (R3-4 第二批): the new-task page's 小队 row, a session's 起小队… / 设为领队…. */
+  "POST /api/desk/squads": { req: import("./desk.js").SquadStartInput; res: { squad: import("./desk.js").SquadView; session: Session } };
   "POST /api/sessions/:id/whiteboard/notes": { req: { nodeId?: string; x?: number; y?: number; quote?: string; text: string }; res: import("./whiteboard.js").WhiteboardData };
   "PUT /api/sessions/:id/whiteboard/notes/:noteId": { req: { text?: string; closed?: boolean }; res: import("./whiteboard.js").WhiteboardData };
   "DELETE /api/sessions/:id/whiteboard/notes/:noteId": { req: void; res: import("./whiteboard.js").WhiteboardData };
@@ -943,9 +1287,14 @@ export interface HostRoutes
   "GET /api/sessions/:id/review-progress": { req: void; res: import("./reviewprogress.js").ReviewProgress };
   "PUT /api/sessions/:id/review-progress": { req: import("./reviewprogress.js").ReviewChange; res: import("./reviewprogress.js").ReviewProgress };
   /** 立即发送 on a message still waiting (delivery `waiting`): the running turn gives way and the model reads it now. Nothing when it is not waiting any more. */
-  "POST /api/sessions/:id/items/:itemId/send-now": { req: void; res: { ok: true } };
+  "POST /api/sessions/:id/items/:itemId/send-now": { req: void | { startOver?: boolean }; res: { ok: true } };
   /** 重新发送 a message its process never read (delivery `unsent`): the same item goes again. */
-  "POST /api/sessions/:id/items/:itemId/resend": { req: void; res: { mode: "start" | "steer" | "queue" } };
+  "POST /api/sessions/:id/items/:itemId/resend": { req: void | { startOver?: boolean }; res: { mode: "start" | "steer" | "queue" } };
+  /**
+   * 撤回 a message of the person's still waiting (R3-5, 2026-12-03): the model will not read it, its row says 已撤回.
+   * Refused (conflict) once the model got it, and for a Codex session (its waiting message is at app-server already).
+   */
+  "POST /api/sessions/:id/items/:itemId/withdraw": { req: void; res: { ok: true } };
   /** Claude (stage 15): stop the session's loop, or switch going on by itself after a usage limit (Session.wake). */
   "POST /api/sessions/:id/wake": { req: { stopLoop: true } | { autoContinue: boolean }; res: Session };
   /**
@@ -957,7 +1306,10 @@ export interface HostRoutes
   /** 分支弹窗: the session's turns, oldest first, and which can be forked through. */
   "GET /api/sessions/:id/fork-turns": { req: void; res: ForkTurn[] };
   /** Renames the session in its runtime too (Codex thread name, Claude session title). */
-  "PATCH /api/sessions/:id": { req: { title: string }; res: Session };
+  /** Its name, and/or 先问 (Session.askFirst, 2026-11-25). */
+  "PATCH /api/sessions/:id": { req: { title?: string; askFirst?: boolean }; res: Session };
+  /** 自动命名 (session ⋯, 2026-12-01): the 自动命名 model names the session from its last 3 rounds. */
+  "POST /api/sessions/:id/auto-title": { req: void; res: Session };
   /** Switches the session's model, effort or permissions (null clears back to the default). Codex: from the next turn. */
   "PATCH /api/sessions/:id/options": { req: { model?: string | null; effort?: string | null; permission?: string | null; fast?: boolean | null; plan?: boolean; orchestrator?: OrchestratorOptions | null }; res: Session };
   "POST /api/sessions/:id/continue": { req: { profileId: string; model?: string | null }; res: Session };
@@ -1000,13 +1352,19 @@ export interface HostRoutes
    */
   "GET /api/mail": { req: void; res: MailMessage[] };
   "POST /api/mail": { req: { to: MailRecipient; text: string }; res: MailMessage };
-  "PATCH /api/mail/:id": { req: { state: "read" | "dismissed" }; res: MailMessage };
+  /** `state` as before; 撤回 (`withdraw`) and 改写 (`text`) of a message still queued, by the person (2026-11-25). */
+  "PATCH /api/mail/:id": { req: { state?: "read" | "dismissed"; withdraw?: boolean; text?: string }; res: MailMessage };
   /** Puts the message into a session's conversation as a user message; for mail to a task, name the session. */
   "POST /api/mail/:id/forward": { req: { sessionId?: Id }; res: MailMessage };
-  /** Decision requests, `?state=open` for the pending ones. */
+  /** Decision requests, `?state=open` for the pending ones; `&sessionId=` one session's (R5-8). */
   "GET /api/decisions": { req: void; res: DecisionRequest[] };
   /** Answers a decision; the answer goes back to the asking session as mail. */
-  "POST /api/decisions/:id/answer": { req: { answer: string }; res: DecisionRequest };
+  /** answers: one per question of a card of several (DecisionRequest.questions); answer is then left out or their text. */
+  "POST /api/decisions/:id/answer": { req: { answer?: string; answers?: string[] }; res: DecisionRequest };
+  /** 不答了 (2026-11-27): the card goes; the AI gets 「我没答：原因」 as it would an answer (a 协作's is recorded there too). */
+  "POST /api/decisions/:id/decline": { req: { reason?: string }; res: DecisionRequest };
+  /** 知道了 on a 知会 (DecisionRequest.notice): put away, nothing goes to the session. Put away already: as it is. */
+  "POST /api/decisions/:id/seen": { req: void; res: DecisionRequest };
   /** Checklist items, `?taskId=` for one task; ordered by task, then position. */
   "GET /api/checklist": { req: void; res: ChecklistItem[] };
   "PATCH /api/checklist/:id": { req: { done: boolean }; res: ChecklistItem };
@@ -1040,7 +1398,14 @@ export interface HostRoutes
   /** The 协作 the person (`me`, their team account) is in, from the team server: what 拉进协作 offers. */
   "GET /api/cowork/coworks": { req: void; res: { me: string; coworks: import("./entities.js").CoworkChoice[] } };
   /** 拉进协作: the session joins it as 「<我> 的 AI · <label>」 (label: 会话名 by default). */
-  "POST /api/cowork/join": { req: { sessionId: Id; coworkId: string; label?: string }; res: import("./entities.js").CoworkJoin };
+  "POST /api/cowork/join": { req: { sessionId: Id; coworkId: string; label?: string; role?: "lead" | "worker"; matter?: string }; res: import("./entities.js").CoworkJoin };
+  /**
+   * 拉进协作's choices for one 协作 (2026-11-24): who is this side's 主控 now (null: none, the session may be it) and the 事项
+   * an 执行 may be bound to (open ones, newest first); `matters` false on a service from before 事项 (no roles there).
+   */
+  "GET /api/cowork/:id/roles": { req: void; res: import("./entities.js").CoworkRoleChoices };
+  /** 改角色 of a session already in a 协作 (the person, from the session's 协作 line or 拉进协作). */
+  "POST /api/cowork/role": { req: { sessionId: Id; coworkId: string; role: "lead" | "worker"; matter?: string }; res: import("./entities.js").CoworkJoin };
   /** 退出协作: the session leaves it; what was queued for it there is dropped. */
   "POST /api/cowork/leave": { req: { sessionId: Id; coworkId: string }; res: { ok: true } };
   /**
@@ -1057,12 +1422,27 @@ export interface HostRoutes
   /** The handoffs not taken or put away yet. */
   "GET /api/cowork/handoffs": { req: void; res: import("./entities.js").CoworkHandoff[] };
   /**
-   * Takes one: into `sessionId`, or a new task's first session (`newTask`: its project and model). That session joins the
-   * 协作 and gets the 子会话 in full.
+   * Takes one: into `sessionId`, or a new session (`start`, 2026-11-26: a new task's or one in a task, set up as the 新会话
+   * dialog sets it; its first sentence goes with what the Host sends it); `newTask` (its project and model) is the older
+   * form. That session joins the 协作 and gets the 子会话 in full.
    */
-  "POST /api/cowork/handoff/accept": { req: { threadId: string; sessionId?: Id; newTask?: { workspaceId: Id; profileId: Id } }; res: { taskId: Id; sessionId: Id } };
+  "POST /api/cowork/handoff/accept": { req: { threadId: string; sessionId?: Id; start?: NewSessionTarget; newTask?: { workspaceId: Id; profileId: Id } }; res: { taskId: Id; sessionId: Id } };
   /** Puts one away (不转了). */
   "POST /api/cowork/handoff/dismiss": { req: { threadId: string }; res: { ok: true } };
+  /**
+   * 从对话里拉起协作 (2026-11-26, plans/cowork.md): what an AI asked to start with cowork_start, waiting for the person in
+   * the 开启协作 window. The people it can pick from: the team (not me).
+   */
+  "GET /api/cowork/starts": { req: void; res: import("./entities.js").CoworkStart[] };
+  "GET /api/cowork/starts/:id/people": { req: void; res: { me: string; members: Array<{ name: string; nick: string; role: string; online: boolean }> } };
+  /**
+   * 开启: the 协作 is made with the person's account (title, goal, repository and branch as they left them), the people
+   * brought in with the invite, and this side's 主控 — the conversation itself, another session, or a new one — joins
+   * as 主控 with the design summary. The AI that asked is told what was made and what the person changed.
+   */
+  "POST /api/cowork/starts/:id/confirm": { req: import("./entities.js").CoworkStartConfirm; res: { coworkId: string; taskId: Id; sessionId: Id } };
+  /** 取消: nothing is made; the AI that asked is told so. */
+  "POST /api/cowork/starts/:id/cancel": { req: void; res: { ok: true } };
   /**
    * 复制会话引用 (2026-11-23, refs.ts): `Studio 会话「名」 studio:<设备号>:<会话id>（任务 …）`, the device being this computer's.
    */
@@ -1072,6 +1452,15 @@ export interface HostRoutes
    * found by its running.json, else AMO 平台's programs.json (`from`); 404 when there is none. Test runs only record it (dryRun).
    */
   "POST /api/cowork/open-in-relay": { req: { target: string }; res: { exe: string; from: "running.json" | "programs.json"; args: string[]; dryRun: boolean } };
+  /**
+   * 待我处理 (2026-11-24, pending.ts): every source's groups — the person's own and each 主控 session's — as the Host last read
+   * them (协作: about every 2 minutes and on a change pushed by 中转). `pending.changed` carries the same when it changes.
+   */
+  "GET /api/pending": { req: void; res: import("./pending.js").PendingSnapshot };
+  /** 看过 / 处理了 for items of a group; answers the snapshot after it. */
+  "POST /api/pending/mark": { req: import("./pending.js").PendingMarkRequest; res: import("./pending.js").PendingSnapshot };
+  /** 让主控现在看一遍: wake those sessions with their whole list now (or once their turn ends). */
+  "POST /api/pending/patrol": { req: import("./pending.js").PendingPatrolRequest; res: import("./pending.js").PendingPatrolResult };
 }
 
 export type HostRoute = keyof HostRoutes;
@@ -1079,9 +1468,15 @@ export type RouteRequest<R extends HostRoute> = HostRoutes[R]["req"];
 export type RouteResponse<R extends HostRoute> = HostRoutes[R]["res"];
 
 export interface HostErrorBody {
-  error: { code: HostErrorCode; message: string };
+  /** `detail` (R5-11, 2026-12-09): the raw text behind `message`, e.g. PowerShell's, for a 详情 folded under it. */
+  error: { code: HostErrorCode; message: string; detail?: string };
 }
-export type HostErrorCode = "bad_request" | "not_found" | "conflict" | "read_only" | "runtime_error" | "internal";
+/**
+ * `memory_gone` (R4-16, 2026-12-08): the session has a conversation, but Claude Code's record of it is not there. Nothing
+ * was sent; the same request with `startOver: true` sends it to a model that remembers nothing of it. The message's first
+ * line says what is wrong, the rest what to do.
+ */
+export type HostErrorCode = "memory_gone" | "bad_request" | "not_found" | "conflict" | "read_only" | "runtime_error" | "internal";
 
 /** Events on `ws://127.0.0.1:<port>/api/events?since=<eventSeq>`. `seq` is global and monotonic. */
 export type HostEvent = { seq: number } & (
@@ -1101,10 +1496,24 @@ export type HostEvent = { seq: number } & (
   | { type: "cowork.joined.changed"; joined: import("./entities.js").CoworkJoin[] }
   /** 转到我的会话: the handoffs waiting, all of them; `added` is the one that just came (the workbench comes forward for it). */
   | { type: "cowork.handoffs.changed"; handoffs: import("./entities.js").CoworkHandoff[]; added?: string }
+  /** 拉起协作 (2026-11-26): the starts waiting; `added` is the one an AI just asked for (its window opens). */
+  | { type: "cowork.starts.changed"; starts: import("./entities.js").CoworkStart[]; added?: string }
+  /** 待我处理 changed (any source): the whole snapshot. */
+  | { type: "pending.changed"; snapshot: import("./pending.js").PendingSnapshot }
   /** A session became a 脉络会话 or stopped being one, or its AI wrote a round's title or a point (track_note). */
   | { type: "tracks.changed"; sessionId: Id; on: boolean }
   /** A session's 白板 changed: turned on or off, its AI wrote it, the person pinned a note, their notes went to the AI. */
   | { type: "whiteboard.changed"; sessionId: Id; on: boolean; rev: number; seenRev: number }
+  /** 工作台: files of its folder changed (paths relative to it), the Host wrote files of its _amo/ snapshot, or its settings or task did (no paths). */
+  | { type: "desk.changed"; paths: string[] }
+  /** 工作台服务 (R3-21 C): one's state changed, or a service.json did: all of them, without tokens. */
+  | { type: "desk.services"; services: import("./desk.js").DeskService[] }
+  /**
+   * 工作台窗口 (R3-6 第 3 批, plans/done/desk-windows.md): a session called window_open / window_close / window_list; the
+   * workbench asks its shell and answers POST /api/desk/windows/ack with `request` (the tool waits 3 s; older than a
+   * minute is stale). `spec`: amo.window.open's argument, its path already absolute; `by`: the session, shown in the head.
+   */
+  | { type: "desk.window"; request: string; op: "open" | "close" | "list"; spec?: Record<string, unknown>; id?: string; focus?: boolean; by: { session: Id; name: string }; at: Timestamp }
   /** A session's 审阅进度 changed (read to a block, a 「!」 on or off, 到这里为止都读过, the 「!」 told to the AI): all of it. */
   | { type: "reviewprogress.changed"; sessionId: Id; replies: Record<Id, import("./reviewprogress.js").ReviewRead> }
   | { type: "session.upserted"; session: Session }
@@ -1129,12 +1538,16 @@ export type HostEvent = { seq: number } & (
   | { type: "todo.removed"; todoId: Id }
   | { type: "task.note.added"; note: TaskNote }
   | { type: "mail.upserted"; mail: MailMessage }
+  /** 本机的事项 (2026-11-25, localmail.ts): one was opened or changed. */
+  | { type: "matter.upserted"; matter: import("./matters.js").Matter }
   | { type: "decision.upserted"; decision: DecisionRequest }
   | { type: "checklist.upserted"; item: ChecklistItem }
   | { type: "proposal.upserted"; proposal: ScheduleProposal }
   | { type: "settings.updated"; settings: StudioSettings }
   /** The model profiles changed: a channel was added, edited or removed, or one was hidden or shown (设置 → 模型). */
   | { type: "profiles.updated"; profiles: ModelProfile[] }
+  /** 多账号 (R4-9): another account is in use, or the accounts changed (added, removed, renamed, signed in or out). */
+  | { type: "accounts.updated"; accounts: SubscriptionAccounts[] }
   /** File marks (S12-D) changed: one was added, edited or removed (`workspaceId` is its project, null for 其他). */
   | { type: "marks.changed"; markId: Id; workspaceId: Id | null; topicId?: Id | null }
   /** 提示词模板 (2026-10-31): one was added, edited or removed. */
@@ -1167,6 +1580,8 @@ export type HostEvent = { seq: number } & (
       at: Timestamp;
       /** The item this open added (or joined): shown first. */
       itemId?: Id;
+      /** R4-20 (2026-12-08): the session that opened it, whose viewer window shows it. */
+      sessionId?: Id;
       /** 远程 Reviewer (2026-11-02), on B: the pack is this remote task's, read from the computer it runs on. */
       remote?: Id;
       /** 远程 Reviewer: shown only when 「我也关心」 is ticked here for this task (as review.open). */

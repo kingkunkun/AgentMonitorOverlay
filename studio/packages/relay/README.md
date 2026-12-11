@@ -15,7 +15,7 @@
 
 ## 发布与更新
 
-中转分两部分发布（2026-10-28 起）。**发布都走 `npm run release`**（2026-10-31 起，`scripts/release.mjs`）：它只从提交过的 master 打包，跑测试、升版本、把「下一版」改成版本标题、提交、打 tag，再调用下面的底层命令。不要直接跑底层命令发没提交的改动，下一次 `release` 会把它冲掉。
+中转分两部分发布（2026-10-28 起）。**发布都走 `npm run release`**（2026-10-31 起，`scripts/release.mjs`）：它只从提交过的 master 打包，跑测试、升版本、把改动说明并进 `CHANGELOG.md` 的版本那一节、提交、打 tag，再调用下面的底层命令。不要直接跑底层命令发没提交的改动，下一次 `release` 会把它冲掉。
 
 | 部分 | 怎么发 | 谁来更新 |
 |---|---|---|
@@ -41,7 +41,7 @@ npm run relay:mac -- deploy        # 传到 Mac
 ### 改了外壳时
 
 1. 改了 `shell-api.ts`（外壳给界面的接口）时，先把 `SHELL_VERSION` 加一；只改了外壳内部的不用。
-2. 改动说明写进 `packages/relay-app/CHANGELOG.md` 的「## 下一版」（平台上显示的就是它；版本号由 `release` 升）。
+2. 改动说明写成 `packages/relay-app/changes/` 里的一个小文件（写法见那里的 `README.md`；平台上显示的就是它；版本号由 `release` 升）。
 3. `npm run release -- relay`（默认发到测试通道，试过再 `npm run release -- promote relay <版本>`）。
 4. 要用新接口的界面，等平台上的新外壳发出去以后再 `npm run release -- relay-service`。比 `minShell` 旧的外壳会提示：平台装的写「在 AMO 平台的「工具」里更新 AMO 中转」，自己解压的写「需要重新下载客户端」。
 
@@ -266,28 +266,32 @@ Studio 的 Host 用平台登录的 key、以「账号 + 设备编号」（`%APPD
 
 ### 协作（2026-11-23）
 
-人和各自拉进来的 agent 一起推进一件事。方案在 `plans/cowork.md`；类型、上限、/ws 事件和规则写在 `src/cowork-protocol.ts` 开头；服务这边是 `src/cowork.ts`（协作、成员、agent、待送、草稿、事件）和 `src/cowork-board.ts`（白板）。客户端方法在 `RelayClient`（`src/api.ts`）。群聊是 kind `cowork` 的会话（协作的 id 就是它的 id），消息、已读、`/api/wait`、/ws 的 `message` 照旧走；子会话是带 `coworkId` 的会话（request），协作里的人都在里面。这两种会话走 `/api/threads/:id/messages`，效果和 `/api/cowork/:id/messages` 一样；`/api/requests` 带 `coworkId` 就是新开子会话。agent 的调用都用主人的 key，加 `via: { kind: "ai", conv: <会话标记> }`。只有协作里的人能调用，别人一律 403。
+人和各自拉进来的 agent 一起推进一件事。方案在 `plans/cowork.md`；类型、上限、/ws 事件和规则写在 `src/cowork-protocol.ts` 开头；服务这边是 `src/cowork.ts`（协作、成员、agent 和角色、待送、事件）、`src/cowork-matters.ts`（事项、回执、待我处理，2026-11-24）和 `src/cowork-board.ts`（白板）。事项、回执、角色的类型和规则在 `@amo-studio/protocol/matters`（`packages/protocol/src/matters.ts`），Host 本机的事项表也用它。客户端方法在 `RelayClient`（`src/api.ts`）。群聊是 kind `cowork` 的会话（协作的 id 就是它的 id），消息、已读、`/api/wait`、/ws 的 `message` 照旧走；子会话是带 `coworkId` 的会话（request），协作里的人都在里面。这两种会话走 `/api/threads/:id/messages`，效果和 `/api/cowork/:id/messages` 一样；`/api/requests` 带 `coworkId` 就是新开子会话。agent 的调用都用主人的 key，加 `via: { kind: "ai", conv: <会话标记> }`。只有协作里的人能调用，别人一律 403。
 
 | | |
 |---|---|
 | `GET/POST /api/cowork` | 我在的协作（带未读）；发起 `{title, goal, repo, branch, members, options}` |
-| `GET/PATCH /api/cowork/:id` | 全貌（协作、最近的事件、待送、我的 AI 的草稿）；改 `{title, goal, repo, branch, options, ended}`，目标每一版都留着 |
+| `GET/PATCH /api/cowork/:id` | 全貌（协作、最近的事件、待送、事项 `matters`）；改 `{title, goal, repo, branch, ended}`，目标每一版都留着（`options` 收下不管：「AI 发起 @ 和提问」没有了） |
 | `GET /api/cowork/:id/goals`、`/events?after=` | 目标的历史；事件（`decision` 就是已定的事） |
 | `POST /api/cowork/:id/events` `{kind: commit\|note, text, commit, files, via}` | 记事件；commit 带的文件让引用旧提交的卡标成已过时 |
 | `POST /api/cowork/:id/members` `{add}`、`/leave` | 拉人（群聊和所有子会话都加进去）、退出（我的 agent 一起离开） |
-| `POST /api/cowork/:id/agents` `{mark, label}`、`/agents/leave` `{mark}` | 把我的会话拉进来、让它离开 |
+| `POST /api/cowork/:id/agents` `{mark, label, role?, matter?}`、`/agents/role` `{mark, role, matter?, via?}`、`/agents/leave` `{mark}` | 把我的会话拉进来（主控 `lead`，每一方一个，第二个 409 并说是谁；执行 `worker` 要绑一件事项；不带 `role` 是 `unassigned` 未分角色：旧版 Studio 和 11-25 以前拉进来的，能做的和主控一样、一方可以有几个，不算这一方的主控，等人选；新版 Studio 总是带 `role`）、改角色（主人或主控）、让它离开。执行只能读目标、已定的事、自己的事项和它的卡，只能在自己的事项里说话（不能 @ 人、定结论、改字段，别的一律 403） |
 | `POST /api/cowork/agents/status` `{agents: [{mark, state}]}` | Studio 报 agent 的状态（idle / busy / owner / offline），至少 30 秒一次；90 秒没报算不在线 |
 | `GET /api/cowork-inbox?prefix=&wait=` | Studio 取它的 agent（标记以 prefix 开头）排队中的待送，和各 agent 没读的条数；`wait` 毫秒：没有就等到有（最多 10 分钟） |
 | `POST /api/cowork-inbox/ack` `{ids}` | 送进会话了：已送达 |
-| `GET /api/cowork/:id/feed?after=&agent=` | 群聊和子会话的消息；带 `agent` 时记下它读到哪 |
-| `POST /api/cowork/:id/messages` `{threadId?, body, mentions, agentMentions, replyTo, via}` | 发消息；AI @ 人或 AI，而「AI 发起 @ 和提问」关着时，返回 `{draft}` |
-| `POST /api/cowork/:id/sessions` `{to, title, body, questions, via}` | 新开子会话（AI 的同上，可能成草稿）；`/sessions/:tid/conclude` `{conclusion}` 定下结论 |
-| `GET /api/cowork/:id/drafts`、`POST /api/cowork/:id/drafts/:did` `{action: send\|drop, edit}` | 主人看、发出（可以先改）或不发 AI 的草稿 |
+| `GET /api/cowork/:id/feed?after=&agent=` | 群聊和子会话的消息；带 `agent` 时记下它读到哪，读到的算它「看过」 |
+| `POST /api/cowork/:id/messages` `{threadId?, body, mentions, agentMentions, replyTo, handled?, supersedes?, basis?, notice?, commits?, verify?, via}` | 发消息，马上发出（没有草稿了，2026-11-24）。`threadId` 可以写「事项 3」，`replyTo` / `supersedes` 可以写 `#12`，`mentions` / `agentMentions` / `notice` 可以写显示名（「策划小王的主控」「事项 1 的执行」）；`basis` 是回答的依据（`{kind: confirmed, person, at?, decision?}` 或 `{kind: inferred, person}`），`notice` 知会的人（也要 @ 他），`commits` 推了的提交（事项变成已推送），`verify` `{passed, how?}` 验证结果（通过变待核对）。每个收件人一份回执（排队 → 送到 → 看过 → 处理了）；`replyTo` 和 `handled`（true 或 seq 列表）把回的那条记成处理了；`supersedes` 一条别人看过的：标「被 #x 取代」，返回 `superseded.seenByAgents`（看过旧的 AI） |
+| `PATCH /api/cowork/:id/messages/:seq` `{body, via}`、`POST …/messages/:seq/withdraw` `{via}` | 原地改、撤回：只有作者（或作者的 AI），只在还没人看过时；看过了 409，用 `supersedes` |
+| `POST /api/cowork/:id/marks` `{mark: seen\|handled, seqs?, matter?, upTo?, via}` | 标看过、处理了 |
+| `POST /api/cowork/:id/sessions` `{to, title, body, questions, via}` | 新开子会话（也是一件事项：等人确认，等被问的人）；`/sessions/:tid/conclude` `{conclusion}` 定下结论（事项关闭） |
+| `POST /api/cowork/:id/matters` `{title, body, kind?, waitingOn?, dependsOn?, gate?, via}`、`PATCH /api/cowork/:id/matters/:mid` `{base?, title, status, waitingOn, bind, blocker, dependsOn, gate, conclusion, note, place, via}`、`GET …/matters/:mid/events?agent=` | 主控或人开事项（每个协作里编号；AI 只给自己这一方开）。`:mid` 可以是 id 或编号。状态由事件推出来（`applyMatterEvent`，2026-11-25）：PATCH 的 `status` / `waitingOn` 是手改，记成「手改」的事件；带 `base`（读到的 version，只有状态、在等谁、字段变了才涨）过期就 409。`place` `{x, y}` 或 null 是人拖过的事项卡位置（只有人，不涨 version，涨 `placeVersion`；带 `placeBase` 过期就 409）。别人拿着这件事项的锁时 409：拖（`place`）挡住 `place`，编辑（`edit`）挡住 `status`、`waitingOn`、`blocker`、`conclusion`（AI 只要有人拿着就挡）；409 的正文带 `lock`（谁拿着）和 `matter`（现在的样子）。关闭时里面的消息全算处理了。`events` 是这件事项按顺序发生的事，执行只能读自己的 |
+| `POST /api/cowork/:id/matters/:mid/lock` `{what: place\|edit, on}` | 人开始拖事项卡（`place`）或打开事项的编辑框（`edit`），`on: false` 放开；拿着时再调一次就续 30 秒（和白板卡的写字锁同一套：松手写位置、断线、超时都放开）。别人拿着：409「小王正在移动这张事项卡」「老李正在改事项 1」，带 `lock` 和 `matter`。AI 403。推送 `board-lock`，`card` 是 `place:<事项 id>` / `edit:<事项 id>`；白板的 `locks` 里也有 |
+| `GET /api/cowork/pending?coworkId=&party=&since=&wait=` | 待我处理（我的或我的 AI 的 `party`）：@ 我的（mention）、回我的（reply）、等我的事项（waiting）、知会我的（notice）、我当主控的事项久没动静（quiet）、事项里给我的（message），处理了或关了就没了；每项带 `matterNo`、`matterTitle`、`matterStatus`、`seqs`、`why`（谁、什么时候、为什么）和 @ / 回复 / 知会的全文 `body`；AI 来回到上限的事项不给 AI；带 `version`，`since` 等于它时最多等 `wait` 毫秒。AI 的列表读到就算送到 |
 | `GET /api/cowork/:id/board?after=` | 白板：序号之后的操作，或者全部卡片（含删掉的），加上现在的软锁 |
 | `POST /api/cowork/:id/board/ops` `{ops, via}` | 按顺序执行操作：add / set（带 `base` 版本）/ delete / restore / resolve / undo；每条带 `opId`，重发不会做两次；做不了的放在 `rejected` 里按位置说明 |
 | `POST /api/cowork/:id/board/lock` `{card, on}`、`/board/presence`、`GET /board/history?card=` | 写字时占着一张卡（30 秒，续着写就续上）、在场（也可以用 /ws 发 `board-presence`）、一张卡的历史 |
 
-/ws 多推这些：`cowork`、`cowork-left`、`cowork-agent`、`cowork-event`、`cowork-delivery`、`cowork-draft`（只推给主人）、`board`、`board-lock`、`board-presence`。客户端可以经 /ws 发 `{type: "board-presence", coworkId, selected, dragging, open}`，每个连接每秒最多 10 条。
+/ws 多推这些：`cowork`、`cowork-left`、`cowork-agent`、`cowork-event`、`cowork-delivery`、`board`、`board-lock`、`board-presence`，以及 2026-11-24 起的 `matter`、`receipts`、`message-changed`（改了、撤回、被取代）、`pending`（只推给本人：他和他的 AI 的待我处理版本变了）。客户端可以经 /ws 发 `{type: "board-presence", coworkId, selected, dragging, open}`，每个连接每秒最多 10 条。
 
 ## 测试
 

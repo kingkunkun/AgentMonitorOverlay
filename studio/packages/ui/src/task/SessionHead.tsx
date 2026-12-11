@@ -1,13 +1,17 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { BOOKMARKS_ENABLED, type Session } from "@amo-studio/protocol";
-import { HostApiError, type HostLink } from "../host/client.js";
+import { call, copyText, HostApiError, type HostLink } from "../host/client.js";
+import { useSettings } from "../settings/useSettings.js";
+import { showToast } from "../lib/toast.js";
 import { openMarks } from "../marks/open.js";
 import { CopyId } from "../lib/CopyId.js";
 import { openInEditor, revealInExplorer } from "../lib/openin.js";
 import { useVsCode } from "../files/FileLinks.js";
 import { ArchiveIcon, formatDay } from "./Archived.js";
 import { EditableName } from "./EditableName.js";
+import { menuCan } from "./sessionCan.js";
 import { PopMenu, below, folderIcon, type Anchor } from "./TaskHead.js";
+import { ASK_FIRST_HINT, ASK_FIRST_LABEL, ASK_FIRST_ON } from "../collab/release.js";
 
 // The bar over a session's conversation and the banners under it (stage 16 split out of TaskPage.tsx).
 
@@ -17,6 +21,28 @@ const WRITER = {
   "terminal-handoff": { label: "已交给终端 · 只读", color: "var(--attention)" },
   archived: { label: "已归档 · 只读", color: "var(--text-dim)" },
 } as const;
+
+/** 追踪: `what` is put on top in Focus (the 小队页 has it for a session without a task, R4-30). */
+export function TrackButton({ on, what, onToggle }: { on: boolean; what: string; onToggle(): void }) {
+  return (
+    <button
+      type="button"
+      className={on ? "bar-btn labeled track on" : "bar-btn labeled track"}
+      aria-pressed={on}
+      aria-label="在 Focus 里追踪"
+      title={on ? `追踪中：${what}置顶在 Focus 最上面。点一下取消` : `追踪：把${what}置顶在 Focus 最上面（和在 Focus 里点置顶一样）`}
+      onClick={onToggle}
+      data-testid="session-track"
+    >
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <circle cx="8" cy="8" r="5.6" />
+        <circle cx="8" cy="8" r="2.1" className={on ? "dot on" : "dot"} />
+        <path d="M8 .9v2.2M8 12.9v2.2M.9 8h2.2M12.9 8h2.2" />
+      </svg>
+      <span className="bar-label">{on ? "追踪中" : "追踪"}</span>
+    </button>
+  );
+}
 
 /**
  * The session's name and model, who writes to it, and the ⋯ menu for session actions.
@@ -37,10 +63,22 @@ export function SessionHead({
   forkRuntime = session.runtime,
   forkOff,
   onArchive,
+  onArchiveUnder,
   onError,
   onBindTodo,
   onCowork,
   onCopyRef,
+  taskLead,
+  squad,
+  onAskFirst,
+  onReview,
+  trackWhat = "这个任务",
+  archiveOff,
+  compact = false,
+  before,
+  after,
+  actions,
+  menu = [],
 }: {
   link: HostLink;
   session: Session;
@@ -66,7 +104,11 @@ export function SessionHead({
   /** 远程分支 (2026-11-12): a copy's runtime on the computer it runs on, and why 分支 is greyed (that Studio is too old). */
   forkRuntime?: Session["runtime"];
   forkOff?: string;
-  onArchive(): void;
+  /** Absent: not archived from here; `archiveOff` says why, in ⋯. */
+  onArchive?(): void;
+  archiveOff?: string;
+  /** 归档做完的子会话… (R5-4): absent where nothing hangs under it. */
+  onArchiveUnder?(): void;
   onError(text: string): void;
   /** 绑定到待办 (问题 #10): absent where it cannot be done (a plain browser, a remote task's copy). */
   onBindTodo?(): void;
@@ -74,6 +116,24 @@ export function SessionHead({
   onCowork?(): void;
   /** 复制会话引用 (2026-11-23, lib/copyRef.ts): absent for a remote task's copy (the line names this computer's device). */
   onCopyRef?(): void;
+  /** 任务主控 (2026-11-25): whether this session is the task's 主控; `set` absent where it cannot be made one. */
+  taskLead?: { is: boolean; set?(): void };
+  /** 小队 (R3-4 第二批, 测试功能「工作台」): 设为领队… this session, 起小队… a new one in its task; absent where not. */
+  squad?: { lead?(): void; start?(): void };
+  /** 先问 (2026-11-25, Session.askFirst): absent where it cannot be switched (archived, a subagent, a remote copy). */
+  onAskFirst?(on: boolean): void;
+  /** Git Review of the session's own folder (the 小队页, R4-32). */
+  onReview?(): void;
+  /** What 追踪 puts on top. */
+  trackWhat?: string;
+  /** The 小队页 (R4-32, the user's 领队: 常用的露在外面：追踪、侧栏、详情、档位): no model, project and 编号 on the bar; 归档 and the 编号 in ⋯. */
+  compact?: boolean;
+  /** Before the name, right after it, and among the buttons, left of ⋯. */
+  before?: ReactNode;
+  after?: ReactNode;
+  actions?: ReactNode;
+  /** First in ⋯. */
+  menu?: ReadonlyArray<{ label: string; title: string; testId: string; run(): void }>;
 }) {
   const [sessionMenu, setSessionMenu] = useState<Anchor | null>(null);
   const writer = WRITER[session.writer];
@@ -82,18 +142,25 @@ export function SessionHead({
   const remote = session.runtime === "remote";
   const vscode = useVsCode(link);
   const fail = (err: unknown) => onError(err instanceof HostApiError ? err.message : String(err));
+  // 自动命名 (2026-12-01, plans/done/task-list.md): the weak model of 设置 → 任务 names this session from its last 3 rounds.
+  const namer = useSettings(link)?.autoTitle.channelId ?? null;
+  const [naming, setNaming] = useState(false);
+  const autoName = () => {
+    setNaming(true);
+    void call(link, "POST /api/sessions/:id/auto-title", { id: session.id })
+      .then((s) => showToast({ text: `会话改名为「${s.title}」`, key: "auto-title" }))
+      .catch(fail)
+      .finally(() => setNaming(false));
+  };
   const dir = remote ? undefined : workdir;
-  // DSH shows it greyed (2026-11-10, the user: 灰掉就行); a Claude subagent has no conversation of its own.
-  // A copy's (2026-11-12) is made on the computer it runs on; its subagents and delegated sessions follow their parent there.
-  const canFork = !session.archivedAt && !(remote && session.kind === "sub") && !(forkRuntime === "claude" && session.kind === "sub");
-  // DSH sessions (stage 17) have no terminal of their own to hand to, and no fork.
-  const terminal = !session.archivedAt && !remote && session.writer !== "terminal-handoff" && session.runtime !== "dsh" && !(session.runtime === "claude" && session.kind === "sub");
+  const { fork: canFork, noFork, terminal } = menuCan(session, forkRuntime);
   const pick = (f: () => void) => () => {
     setSessionMenu(null);
     f();
   };
   return (
-    <div className="thread-head" data-testid="thread-head">
+    <div className={compact ? "thread-head compact" : "thread-head"} data-testid="thread-head">
+      {before}
       <span className="thread-title">
         <EditableName
           value={session.title}
@@ -103,17 +170,25 @@ export function SessionHead({
           onSave={onRename}
         />
       </span>
-      <span className="thread-model" data-testid="thread-model">
-        {model}
-      </span>
-      {project !== undefined && (
+      {after}
+      {!compact && (
+        <span className="thread-model" data-testid="thread-model">
+          {model}
+        </span>
+      )}
+      {!compact && project !== undefined && (
         <span className="thread-project" title={project ? `项目：${project}${remote ? "（在那台电脑上）" : ""}${dir ? `
 ${dir}` : ""}` : `在公共目录里运行${dir ? `：${dir}` : ""}`} data-testid="session-project">
           {folderIcon}
           <span className="thread-project-name">{project ?? "未指定项目"}</span>
         </span>
       )}
-      <CopyId id={session.id} label="会话" className="thread-id" testId="session-id" />
+      {session.askFirst && !session.archivedAt && (
+        <span className="thread-ask" title={ASK_FIRST_ON} data-testid="head-ask-first">
+          先问
+        </span>
+      )}
+      {!compact && <CopyId id={session.id} label="会话" className="thread-id" testId="session-id" />}
       {/* 仅工作台 is the usual case and says nothing; the other writers matter. */}
       {writer && !session.archivedAt && session.writer !== "workbench" && (
         <span className="writer" style={{ color: writer.color }} data-testid="writer">
@@ -121,11 +196,22 @@ ${dir}` : ""}` : `在公共目录里运行${dir ? `：${dir}` : ""}`} data-testi
         </span>
       )}
       <span className="spacer" />
+      {compact && onTrack && <TrackButton on={!!tracked} what={trackWhat} onToggle={onTrack} />}
+      {onReview && (
+        <button type="button" className="bar-btn labeled" aria-label="Git Review" title="Git Review：查看这个会话所在目录的改动并逐行批注，批注发回这个会话" onClick={onReview} data-testid="session-review">
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M3 2.5h7l3 3v8H3z" />
+            <path d="M6 7.5h4M8 5.5v4M6 11.5h4" />
+          </svg>
+          <span className="bar-label">Review</span>
+        </button>
+      )}
+      {actions}
       <button
         type="button"
         className="bar-btn"
         aria-label="会话的更多操作"
-        title={["更多", [canFork && "分支", dir && vscode && "VS Code", dir && "资源管理器", terminal && "在终端打开", BOOKMARKS_ENABLED && "书签", onBindTodo && "绑定到待办", onCowork && "拉进协作"].filter(Boolean).join("、")].join("：")}
+        title={["更多", [...menu.map((m) => m.label), canFork && "分支", dir && vscode && "VS Code", dir && "资源管理器", terminal && "在终端打开", BOOKMARKS_ENABLED && "书签", onBindTodo && "绑定到待办", onCowork && "拉进协作", onAskFirst && "先问", onArchiveUnder && "归档做完的子会话"].filter(Boolean).join("、")].join("：")}
         onClick={(e) => setSessionMenu(below(e.currentTarget))}
         data-testid="session-more"
       >
@@ -137,14 +223,20 @@ ${dir}` : ""}` : `在公共目录里运行${dir ? `：${dir}` : ""}`} data-testi
       </button>
       {sessionMenu && (
         <PopMenu at={sessionMenu} label="会话" onClose={() => setSessionMenu(null)} testId="session-menu">
+          {menu.map((m) => (
+            <button key={m.testId} type="button" role="menuitem" title={m.title} onClick={pick(m.run)} data-testid={m.testId}>
+              {m.label}
+            </button>
+          ))}
+          {menu.length > 0 && <div className="menu-sep" role="separator" />}
           {/* 分支 (on the bar until 2026-11-10): from the latest turn; each turn has its own under its reply. */}
           {canFork && (
             <>
               <button
                 type="button"
                 role="menuitem"
-                title={forkOff ?? (forkRuntime === "dsh" ? "DeepSeek 会话不能分支：DSH 不支持" : "从最新一轮分出一个新会话，原会话不受影响；也可以点每轮回复下面的分支图标")}
-                disabled={busy || !session.runtimeRef || forkRuntime === "dsh" || !!forkOff}
+                title={forkOff ?? noFork ?? "从最新一轮分出一个新会话，原会话不受影响；也可以点每轮回复下面的分支图标"}
+                disabled={busy || !session.runtimeRef || !!noFork || !!forkOff}
                 onClick={pick(onFork)}
                 data-testid="session-fork"
               >
@@ -174,15 +266,15 @@ ${dir}` : ""}` : `在公共目录里运行${dir ? `：${dir}` : ""}`} data-testi
             <button
               type="button"
               role="menuitem"
-              title={session.runtime === "claude" ? "交给终端里的 Claude 继续，工作台暂时只读" : "终端接入同一会话，两边都能输入"}
-              disabled={busy || !session.runtimeRef || (session.runtime === "claude" && session.status === "running")}
+              title={terminal === "handoff" ? "交给终端里的 Claude 继续，工作台暂时只读" : "终端接入同一会话，两边都能输入"}
+              disabled={busy || !session.runtimeRef || (terminal === "handoff" && session.status === "running")}
               onClick={pick(onTerminal)}
               data-testid="session-terminal"
             >
               在终端打开
             </button>
           )}
-          {(!!dir || terminal) && <div className="menu-sep" role="separator" />}
+          {(!!dir || !!terminal) && <div className="menu-sep" role="separator" />}
           {BOOKMARKS_ENABLED && <button
             type="button"
             role="menuitem"
@@ -202,21 +294,88 @@ ${dir}` : ""}` : `在公共目录里运行${dir ? `：${dir}` : ""}`} data-testi
               拉进协作…
             </button>
           )}
+          {taskLead && (taskLead.is || taskLead.set) && (
+            <button
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={taskLead.is}
+              disabled={taskLead.is}
+              title="任务主控：这个任务里它开的会话把结果交回它，别的任务的来信也进它这里；Studio 每 2 分钟替它看一次待处理。默认是你在任务里开的第一个会话"
+              onClick={taskLead.set ? pick(taskLead.set) : undefined}
+              data-testid="session-task-lead"
+            >
+              {taskLead.is ? "✓ 任务主控" : "设为任务主控"}
+            </button>
+          )}
+          {squad?.lead && (
+            <button type="button" role="menuitem" title="让这个会话当一个小队的领队：选小队模板和它能用的派活工具（工作台，测试功能）" onClick={pick(squad.lead)} data-testid="session-squad-lead">
+              设为领队…
+            </button>
+          )}
+          {squad?.start && (
+            <button type="button" role="menuitem" title="在这个任务里开一个新会话当小队的领队（工作台，测试功能）" onClick={pick(squad.start)} data-testid="session-squad-start">
+              起小队…
+            </button>
+          )}
+          {!session.archivedAt && !remote && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                title={namer ? "让设置里选的模型按最近 3 轮对话给这个会话起个新名字（任务名不动）" : "还没选起名用的模型：在 设置 → 任务 → 自动命名 里选一个渠道"}
+                disabled={!namer || naming}
+                onClick={pick(autoName)}
+                data-testid="session-auto-title"
+              >
+                {naming ? "起名中…" : "自动命名"}
+              </button>
+              {!namer && (
+                <span className="menu-note" data-testid="session-auto-title-off">
+                  在 设置 → 任务 → 自动命名 里选一个渠道后可用
+                </span>
+              )}
+            </>
+          )}
           {onCopyRef && (
             <button type="button" role="menuitem" title="复制一行「Studio 会话「名」 studio:设备号:会话id（任务 …）」，贴给 AI 或别人，让对方知道说的是哪个会话" onClick={pick(onCopyRef)} data-testid="session-copy-ref">
               复制会话引用
             </button>
           )}
-          {(onTrack || !session.archivedAt) && <div className="menu-sep" role="separator" />}
-          {onTrack && (
+          {onAskFirst && (
+            <button type="button" role="menuitemcheckbox" aria-checked={!!session.askFirst} title={ASK_FIRST_HINT} onClick={pick(() => onAskFirst(!session.askFirst))} data-testid="session-ask-first">
+              {session.askFirst ? "✓ " : ""}
+              {ASK_FIRST_LABEL}
+            </button>
+          )}
+          {onArchiveUnder && (
+            <>
+              <div className="menu-sep" role="separator" />
+              <button type="button" role="menuitem" title="挑出它下面很久没动静的子 agent 和委派会话，一次归档；它自己不动" onClick={pick(onArchiveUnder)} data-testid="session-archive-under">
+                归档做完的子会话…
+              </button>
+            </>
+          )}
+          {compact && (
+            <button type="button" role="menuitem" title={`复制会话编号 ${session.id}`} onClick={pick(() => void copyText(session.id).then(() => showToast(`已复制会话编号：${session.id}`), fail))} data-testid="session-copy-id">
+              复制会话编号
+            </button>
+          )}
+          {((!compact && onTrack) || (!session.archivedAt && (onArchive || (compact && archiveOff)))) && <div className="menu-sep" role="separator" />}
+          {!compact && onTrack && (
             <button type="button" role="menuitemcheckbox" aria-checked={!!tracked} onClick={pick(onTrack)} data-testid="session-track">
               在 Focus 中置顶
             </button>
           )}
           {!session.archivedAt && (
-            <button type="button" role="menuitem" className="menu-danger" title="归档会话：变成只读，从它开出的分支一起归档；之后可以恢复" disabled={busy} onClick={pick(onArchive)} data-testid="session-archive">
-              归档会话
-            </button>
+            onArchive ? (
+              <button type="button" role="menuitem" className="menu-danger" title="归档会话：变成只读，从它开出的分支一起归档；之后可以恢复" disabled={busy} onClick={pick(onArchive)} data-testid="session-archive">
+                归档会话
+              </button>
+            ) : compact && archiveOff ? (
+              <span className="menu-note" data-testid="session-archive-off">
+                {archiveOff}
+              </span>
+            ) : null
           )}
         </PopMenu>
       )}

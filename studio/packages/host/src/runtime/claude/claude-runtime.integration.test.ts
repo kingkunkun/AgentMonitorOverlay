@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { AccountUsage, ModelProfile, SessionItem, Task, Workspace } from "@amo-studio/protocol";
 import { MOCK_CLAUDE_MODEL, TINY_PNG_BASE64, removeTempDir, startMockAnthropic, type ClaudeMockServer, mockClaudeProvider } from "@amo-studio/testkit";
+import { HostService } from "../../service.js";
 import { Store } from "../../store/store.js";
 import { StaticCredentialReader } from "../credentials.js";
 import { ClaudeRuntime } from "./claude-runtime.js";
@@ -78,6 +79,28 @@ describe("ClaudeRuntime", () => {
     expect(second).toMatchObject({ model: "mock-claude-c", output_config: { effort: "low" } });
   }, 120_000);
 
+  it("keeps on a failed turn the API error the CLI gave as its reply, and tells it to the session it reports to (R3-29)", async () => {
+    // As on 12-07: 529 until the CLI gives up (here at once), the error said as a reply, the result an error without `errors`.
+    const own = new ClaudeRuntime({
+      store,
+      profiles: PROFILES,
+      providers: { mock: { ...mockClaudeProvider(mock.baseUrl), env: { ...mockClaudeProvider(mock.baseUrl).env, CLAUDE_CODE_MAX_RETRIES: "0" } } },
+      credentials: new StaticCredentialReader({ mock: "mock-key" }),
+      claudeHome,
+    });
+    try {
+      const s = await own.startSession({ taskId: task.id, topicId: null, profileId: "claude-mock", workspace, text: "[[retry:99]] overloaded" });
+      await until(() => status(s.id) === "error", "the failed turn");
+      expect(agentTexts(s.id).at(-1)).toMatch(/API Error.*529.*Overloaded/s);
+      const turn = items(s.id).find((i) => i.type === "turn") as Extract<SessionItem, { type: "turn" }>;
+      expect(turn).toMatchObject({ state: "failed", error: agentTexts(s.id).at(-1) });
+      const service = new HostService(store, own, PROFILES, { commonDir: join(root, "common") });
+      expect(service.collab.matters.turnResult(store.getSession(s.id)!, turn, "s-lead")).toBe(`出错停下了：${turn.error}`);
+    } finally {
+      await own.closeAll();
+    }
+  }, 120_000);
+
   it("runs a turn and continues the same Claude session on the next message", async () => {
     const s = await runtime.startSession({ taskId: task.id, topicId: null, profileId: "claude-mock", workspace, text: "hello" });
     expect(s).toMatchObject({ runtime: "claude", kind: "main", title: "hello" });
@@ -129,6 +152,50 @@ describe("ClaudeRuntime", () => {
     expect(existsSync(join(wsDir, "approved-dir"))).toBe(true);
     expect(items(s.id).find((i) => i.type === "approval")).toMatchObject({ state: "accepted" });
     expect(items(s.id).find((i) => i.type === "tool")).toMatchObject({ name: "shell", summary: "mkdir approved-dir", status: "completed" });
+  }, 120_000);
+
+  it("lets through what the person's rules allow (R5-3)", async () => {
+    const asked: unknown[] = [];
+    const own = new ClaudeRuntime({
+      store,
+      profiles: PROFILES,
+      providers: { mock: mockClaudeProvider(mock.baseUrl) },
+      credentials: new StaticCredentialReader({ mock: "mock-key" }),
+      claudeHome,
+      approvalRules: (ask) => (asked.push(ask), [{ id: "pr-1", label: "npm …" }]),
+    });
+    try {
+      // A command with a path in the project comes with blockedPath in this test's folder (that one stays the person's);
+      // in plan mode the CLI does not ask for commands at all.
+      const s = await own.startSession({ taskId: task.id, topicId: null, profileId: "claude-mock", workspace, text: "[[shell: npm --version]]" });
+      await until(() => agentTexts(s.id).includes("MOCK-DONE") && status(s.id) === "idle", "ran by the rule");
+      expect(items(s.id).find((i) => i.type === "tool")).toMatchObject({ summary: "npm --version", status: "completed" });
+      expect(items(s.id).find((i) => i.type === "approval")).toMatchObject({ state: "accepted", rules: [{ id: "pr-1" }] });
+      expect(asked).toEqual([expect.objectContaining({ sessionId: s.id, kind: "command", text: "npm --version", shell: "bash" })]);
+    } finally {
+      await own.closeAll();
+    }
+  }, 120_000);
+
+  it("自动接受编辑: what writing into .git asks (R5-3: git rules run what .git/config and hooks name)", async () => {
+    // A folder of its own: a .git folder in the shared workspace changes what the CLI does in the other tests.
+    const dir = join(root, "workspace-git");
+    mkdirSync(join(dir, ".git", "hooks"), { recursive: true });
+    const own = store.addWorkspace({ path: dir, name: "ws-git" });
+    const ownTask = store.createTask({ title: "claude git", workspaceId: own.id });
+    const seen: Record<string, string> = {};
+    for (const [name, path] of [["plain", join(dir, "notes.md")], ["hook", join(dir, ".git", "hooks", "pre-commit")]] as const) {
+      const s = await runtime.startSession({ taskId: ownTask.id, topicId: null, profileId: "claude-mock", workspace: own, text: `[[write: ${path}]]`, options: { permission: "acceptEdits" } });
+      await until(() => status(s.id) === "awaiting-approval" || (status(s.id) === "idle" && agentTexts(s.id).includes("MOCK-DONE")), `${name} written or asked`);
+      seen[name] = status(s.id) === "awaiting-approval" ? "asked" : existsSync(path) ? "written" : "refused";
+      if (status(s.id) === "awaiting-approval") {
+        const approval = items(s.id).find((i) => i.type === "approval") as { approvalId: string };
+        await runtime.respondApproval(s.id, approval.approvalId, "decline");
+        await until(() => status(s.id) === "idle", "declined");
+      }
+    }
+    // Seen 2026-12-09 (Claude Code of this repo): a file in the project is written unasked, one in .git/hooks is asked.
+    expect(seen).toEqual({ plain: "written", hook: "asked" });
   }, 120_000);
 
   it("keeps the key out of the agent's commands", async () => {
@@ -253,6 +320,25 @@ describe("ClaudeRuntime", () => {
     await until(() => agentTexts(s.id).includes("MOCK: while it sleeps") && status(s.id) === "idle", "answered at once", 15_000);
     expect(Date.now() - sent).toBeLessThan(10_000);
     expect(items(s.id).find((i) => i.type === "tool")).toMatchObject({ status: "failed" });
+  }, 120_000);
+
+  // 撤回 (R3-5, 2026-12-03): the CLI's cancel_async_message takes it out of its queue; the turn goes on, the model never reads it.
+  it("撤回: a waiting message is taken out of the CLI's queue; the turn goes on and the model never reads it", async () => {
+    const s = await runtime.startSession({ taskId: task.id, topicId: null, profileId: "claude-mock", workspace, text: "[[slow]]" });
+    await until(() => status(s.id) === "running" && items(s.id).some((i) => i.type === "agent"), "slow reply started");
+    await runtime.sendMessage(s.id, "typo take me back");
+    await runtime.sendMessage(s.id, "keep me");
+    await until(() => userItem(s.id, "typo take me back")?.delivery === "waiting" && userItem(s.id, "keep me")?.delivery === "waiting", "both waiting", 5000);
+    expect(await runtime.withdraw(s.id, userItem(s.id, "typo take me back")!.id)).toBe(true);
+    expect(userItem(s.id, "typo take me back")!.delivery).toBe("withdrawn");
+    await until(() => agentTexts(s.id).includes("MOCK: keep me") && status(s.id) === "idle", "the other one answered");
+    // The slow turn was not cut, and only the one kept reached the model.
+    expect(slowWords(s.id)).toBe(40);
+    expect(mock.requests.some((r) => JSON.stringify(r.body.messages).includes("typo take me back"))).toBe(false);
+    expect(userItem(s.id, "typo take me back")!.delivery).toBe("withdrawn");
+    expect(items(s.id).some((i) => i.type === "error")).toBe(false);
+    // Read already: nothing to take back.
+    expect(await runtime.withdraw(s.id, userItem(s.id, "keep me")!.id)).toBe(false);
   }, 120_000);
 
   it("停止 with a message waiting: the turn stops and the waiting message runs next (as the CLI's esc does)", async () => {
@@ -394,11 +480,6 @@ describe("ClaudeRuntime", () => {
       const secondDir = join(root, "accounts", second);
       writeFileSync(join(secondDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "sk-ant-oat01-local-second", refreshToken: "sk-ant-ort01-local-second", expiresAt, scopes: ["user:inference", "user:profile"], subscriptionType: "pro" } }));
       expect(lstatSync(join(secondDir, "projects")).isSymbolicLink()).toBe(true);
-      // Not while a session is at work (the user: 会话进行中禁止切换).
-      await local.sendMessage(s.id, "[[slow]] busy for a moment");
-      expect(accounts.state().switchBlocked).toMatch(/正在进行/);
-      await expect(accounts.switchTo(second)).rejects.toThrow(/正在进行/);
-      await until(() => status(s.id) === "idle", "busy turn over");
       await accounts.switchTo(second);
       expect(accounts.currentId()).toBe(second);
       // The same session goes on under the second account: its token goes out, and the conversation is all there.

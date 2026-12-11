@@ -12,6 +12,10 @@ import { OrchestratorEditor } from "../chat/OrchestratorEditor.js";
 import { PresetChips } from "../newtask/PresetChips.js";
 import { useSettings } from "../settings/useSettings.js";
 import { McpPick, mcpToSend, useMcpOffer } from "../mcp/McpPick.js";
+import { ASK_FIRST_HINT, ASK_FIRST_LABEL } from "../collab/release.js";
+import type { NewSessionRemote } from "../sessionpick/SessionSetup.js";
+
+export type { NewSessionRemote };
 
 // 新会话 (2026-11-17, the user: 统一迭代一下 task 下 session 的新会话，也用弹窗的形式吧，不在左侧了，然后创建时允许编辑名称，像常规新任务
 // 一样选择模型、各种内容以及 mcp 选项。控制端 task 内开 session 也做成这样): a dialog instead of the form in the session list.
@@ -19,19 +23,8 @@ import { McpPick, mcpToSend, useMcpOffer } from "../mcp/McpPick.js";
 // drawer), effort, Fast, permissions, 预设, MCP. A remote task's copy uses the same dialog: the models and MCP are those the
 // computer it runs on offers (its 远程设置), its effort and permissions are that computer's; only where the choices come
 // from and where the session goes differ.
-
-export interface NewSessionRemote {
-  /** The computer the task runs on. */
-  name: string;
-  /** This computer's ids of the models it allows; the first is its default. */
-  allowed: readonly string[];
-  /** Why no session can start now (offline, revoked…). */
-  blocked: string | null;
-  /** It lists its MCP (an older Studio does not: greyed, saying what to update to). */
-  mcp: boolean;
-  /** It takes the session's name (an older Studio names it itself). */
-  sessionTitle: boolean;
-}
+// 2026-11-26 (plans/cowork.md「通用的选会话 / 新建会话窗口」): the fields are sessionpick/SessionSetup.tsx, shared with the
+// 协作 dialogs; this one is the task page's version — no 「建在哪」, the session goes into this task.
 
 export function NewSessionDialog({ link, task, profiles, remote, busy, onClose, onStart }: { link: HostLink; task: Task; profiles: readonly ModelProfile[]; remote?: NewSessionRemote; busy: boolean; onClose(): void; onStart(input: NewSessionInput): void }) {
   const [title, setTitle] = useState("");
@@ -41,6 +34,7 @@ export function NewSessionDialog({ link, task, profiles, remote, busy, onClose, 
   const [drawer, setDrawer] = useState(false);
   const [morePerms, setMorePerms] = useState(false);
   const [mcpWant, setMcpWant] = useState<Record<string, boolean>>({});
+  const [askFirst, setAskFirst] = useState(false);
   const settings = useSettings(link);
   // A model hidden in 设置 → 模型 meanwhile gives way to the default (问题 #14); a remote one no longer allowed there, to its first.
   useEffect(() => {
@@ -89,7 +83,7 @@ export function NewSessionDialog({ link, task, profiles, remote, busy, onClose, 
       rememberProfile(pick.profileId);
       rememberPick(pick);
     }
-    onStart({ profileId: pick.profileId, ...(title.trim() && !titleOff ? { title: title.trim() } : {}), ...(text.trim() ? { text: text.trim() } : {}), ...(Object.keys(opts).length ? { options: opts } : {}) });
+    onStart({ profileId: pick.profileId, ...(title.trim() && !titleOff ? { title: title.trim() } : {}), ...(text.trim() ? { text: text.trim() } : {}), ...(Object.keys(opts).length ? { options: opts } : {}), ...(askFirst && !remote ? { askFirst: true } : {}) });
   }
 
   return (
@@ -199,6 +193,15 @@ export function NewSessionDialog({ link, task, profiles, remote, busy, onClose, 
         <span className="fork-label">MCP</span>
         <McpPick {...(remote ? { where: remote.name } : {})} state={mcp} want={mcpWant} onWant={setMcpWant} old={!mcpOk} disabled={busy || !!remote?.blocked} />
       </div>
+      {!remote && (
+        <div className="fork-field">
+          <span className="fork-label">留言</span>
+          <label className="new-session-ask" title={ASK_FIRST_HINT}>
+            <input type="checkbox" checked={askFirst} onChange={(e) => setAskFirst(e.target.checked)} data-testid="new-session-ask-first" />
+            {ASK_FIRST_LABEL}
+          </label>
+        </div>
+      )}
       {!remote && settings?.presets?.length ? (
         <PresetChips presets={settings.presets} profiles={profiles} pick={pick} options={options} onPick={(next, keep) => choose(next, keep)} />
       ) : null}

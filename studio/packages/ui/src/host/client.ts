@@ -47,6 +47,9 @@ declare global {
       /** The 便签 program (2026-10-30): text and pictures together. */
       copyRich?(input: { text: string; images: Uint8Array[] }): Promise<void>;
       setMinWidth?(px: number): void;
+      /** Viewer windows in Studio (R4-20): 关掉其他查看器; whether this one has comments that would be lost with it. */
+      closeOtherViewers?(): Promise<{ closed: number; kept: number }>;
+      viewerNotes?(on: boolean): void;
       /** The AMO Reviewer program alone (2026-10-29): its 主题, which its main process sets for all its windows. */
       theme?(): Promise<"light" | "dark" | "system">;
       setTheme?(theme: "light" | "dark" | "system"): Promise<void>;
@@ -61,6 +64,8 @@ declare global {
         setMoving?(on: boolean): void;
         /** Focus window: 拖拽调整大小 on or off (2026-11-06); while on the window may activate. */
         setSizing?(on: boolean): void;
+        /** Focus window: a field in it was pressed (true) or left (R4-30); meanwhile the window has the keyboard. */
+        setTyping?(on: boolean): void;
         /** Focus window: a drag of the resize grip starts, moves or ends (the main process follows the pointer). */
         resize?(phase: "start" | "move" | "end"): void;
         /** Focus window: the parts of the window that take clicks (2026-10-15); the rest lets them through. */
@@ -111,6 +116,8 @@ declare global {
       canvasMiniTop?(on?: boolean): Promise<boolean>;
       /** 计划窗口 (2026-11-09): a session's plan (its latest, or the version `itemId`) in a window of its own. */
       openPlan?(target: { sessionId: string; itemId?: string }): Promise<void>;
+      /** 开启协作窗口 (2026-11-26): an AI's cowork_start draft in a window of its own. */
+      openCoworkStart?(target: { id: string }): Promise<void>;
       /** 会话弹窗 (2026-11-16): a card of 脉络's building in a window of its own (tracks/rounds.ts). */
       round?: {
         open(target: { taskId: string; sessionId: string; towerFor: string; itemId?: string; title?: string }): Promise<void>;
@@ -121,8 +128,11 @@ declare global {
         onChat(cb: (target: unknown) => void): () => void;
         pin(): Promise<boolean>;
         state(): Promise<{ pinned: boolean }>;
-        toChat(itemId?: string): Promise<void>;
+        /** `offset`: how far the row's top was from the window's view top (px), for the workbench to put it there too. */
+        toChat(itemId?: string, offset?: number): Promise<void>;
       };
+      /** 工作台窗口 (R3-6, 2026-12-03): amo.window.* in the shell (desk/windows/shell.ts wraps it); absent in older preloads. */
+      deskWin?: import("../desk/windows/shell.js").DeskWinShell;
       /** One window drag's summary, for logs/resize-trace.log (Electron). */
       trace?(summary: unknown): void;
       windowControls?: {
@@ -170,7 +180,13 @@ export async function discoverHost(): Promise<HostLink | null> {
 }
 
 export class HostApiError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) {
+  /** `detail`: the raw words behind `message` when the Host sent them (R5-11), for a 详情 folded under it. */
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly detail?: string,
+  ) {
     super(message);
     this.name = "HostApiError";
   }
@@ -203,7 +219,7 @@ export async function request<T>(link: HostLink, method: string, path: string, b
     ...(body === undefined ? {} : { body: raw ? body : JSON.stringify(body) }),
   });
   const data = (await res.json().catch(() => undefined)) as (T & Partial<HostErrorBody>) | undefined;
-  if (!res.ok) throw new HostApiError(res.status, data?.error?.code ?? "internal", data?.error?.message ?? (res.statusText || `HTTP ${res.status}`));
+  if (!res.ok) throw new HostApiError(res.status, data?.error?.code ?? "internal", data?.error?.message ?? (res.statusText || `HTTP ${res.status}`), data?.error?.detail);
   if (data === undefined) throw new HostApiError(res.status, "internal", "回应读不出来（不是 JSON）");
   return data;
 }

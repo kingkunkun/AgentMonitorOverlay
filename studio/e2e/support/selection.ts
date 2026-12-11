@@ -1,9 +1,13 @@
 /// <reference lib="dom" />
 import type { Locator, Page } from "@playwright/test";
 
-/** Selects `text` inside `scope` (first match, may span inline elements) and right-clicks on the selection. */
+/** Selects `text` inside `scope` (first match, may span inline elements) and right-clicks on the selection (scrolled into view first: a real click needs it on screen). */
 export async function selectAndRightClick(page: Page, scope: Locator, text: string): Promise<void> {
-  const box = await select(scope, text);
+  // The menu closes on a scroll, and the end of a turn scrolls the conversation: its row first, then past that scroll
+  // (R4-18: the reply shows sooner since a commit no longer waits for the disk, and the click came before the end).
+  await page.getByTestId("turn-fork").first().waitFor();
+  await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => r())))));
+  const box = await select(scope, text, true);
   await page.mouse.click(box.x, box.y, { button: "right" });
 }
 
@@ -16,8 +20,8 @@ export async function selectAndRelease(scope: Locator, text: string): Promise<vo
   });
 }
 
-async function select(scope: Locator, text: string): Promise<{ x: number; y: number }> {
-  return scope.evaluate((root, wanted) => {
+async function select(scope: Locator, text: string, inView = false): Promise<{ x: number; y: number }> {
+  return scope.evaluate(async (root, [wanted, inView]) => {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     const nodes: Text[] = [];
     let all = "";
@@ -45,7 +49,13 @@ async function select(scope: Locator, text: string): Promise<{ x: number; y: num
     const sel = window.getSelection()!;
     sel.removeAllRanges();
     sel.addRange(range);
+    const off = (b: DOMRect) => b.top < 0 || b.bottom > window.innerHeight;
+    if (inView && off(range.getBoundingClientRect())) {
+      (s.node.parentElement ?? root).scrollIntoView({ block: "center" });
+      // Past the scroll events: a menu opened by the click closes on a scroll.
+      for (let i = 0; i < 3; i++) await new Promise(requestAnimationFrame);
+    }
     const r = range.getBoundingClientRect();
     return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-  }, text);
+  }, [text, inView] as const);
 }

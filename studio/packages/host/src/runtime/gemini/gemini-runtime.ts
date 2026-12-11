@@ -3,7 +3,7 @@ import { isAbsolute } from "node:path";
 import { CARBON_NEON_ORCHESTRATOR, inTurn, orchestratorDefaults, type AccountUsage, type ApprovalDecision, type Attachment, type ModelOption, type ModelProfile, type OrchestratorOptions, type ProfileChoices, type Session, type SessionOptions, type TurnState, type TurnUsage } from "@amo-studio/protocol";
 import { newId, type Store } from "../../store/store.js";
 import { withoutHostEnv, shellHelpEnv } from "../agent-env.js";
-import { AcpConnection, AcpError } from "../dsh/acp.js";
+import { AcpConnection, AcpError } from "../acp.js";
 import { RuntimeBase, STOP_GRACE_MS, type AttachSessionInput, type SendMode, type SendOptions, type SessionRuntimeApi } from "../runtime.js";
 import { withDelivery } from "../items.js";
 import { AGY_LOGIN, ANTIGRAVITY_PROFILE, geminiCommand, GEMINI_LOGIN, geminiMissing, type GeminiCommand } from "./install.js";
@@ -651,15 +651,21 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
 
   async archive(id: string): Promise<Session[]> {
     const changed = this.archiveTree(id);
-    for (const s of changed) {
+    await this.putAway(changed);
+    return changed;
+  }
+
+  async putAway(sessions: readonly Session[]): Promise<void> {
+    for (const s of sessions) {
       this.discardQueue(s.id);
       const current = this.pending.get(s.id);
       await this.interrupt(s.id);
       await this.live.get(s.id)?.conn.close(250);
       await current?.done;
     }
-    return changed;
   }
+
+  async takeBack(): Promise<void> {}
 
   async unarchive(id: string): Promise<Session[]> { return this.unarchiveTree(id); }
   async rename(id: string, title: string): Promise<Session> { return this.updateSession(id, { title }); }

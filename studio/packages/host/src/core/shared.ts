@@ -25,6 +25,13 @@ export const SUBSESSION_NOTES_KEY = "settings:subsession-notes";
 /** 项目分组: the left column's project groups. */
 export const PROJECT_GROUPS_KEY = "settings:project-groups";
 export const TOPIC_GROUPS_KEY = "settings:topic-groups";
+/** 任务列表 (2026-12-01, plans/done/task-list.md): the 看板 tab shown, 快捷标签, 钉住的任务, 自动命名. */
+export const SHOW_BOARD_KEY = "settings:show-board";
+/** The left column's 专题, 小队 and 项目, in order (R5-10): JSON list of NavSection. */
+export const NAV_SECTIONS_KEY = "settings:nav-sections";
+export const QUICK_FILTERS_KEY = "settings:quick-filters";
+export const PINNED_TASKS_KEY = "settings:pinned-tasks";
+export const AUTO_TITLE_KEY = "settings:auto-title";
 export const MAX_PRESETS = 30;
 
 /**
@@ -74,13 +81,26 @@ export function sessionOptions(v: unknown): SessionOptions {
     const mcp = Object.fromEntries(Object.entries(o.mcp).filter(([, v]) => typeof v === "boolean")) as Record<string, boolean>;
     if (Object.keys(mcp).length) out.mcp = mcp;
   }
+  // AMO MCP 瘦身 (2026-11-26): group ids as given; mcp/groups.ts ignores ones it does not know (session_start checks them).
+  if (o.tools && typeof o.tools === "object" && !Array.isArray(o.tools)) {
+    const t = o.tools as Record<string, unknown>;
+    const ids = (v: unknown): string[] | undefined => (Array.isArray(v) ? [...new Set(v.filter((x): x is string => typeof x === "string" && /^[a-z]{1,30}$/.test(x)))].slice(0, 30) : undefined);
+    const only = ids(t.only);
+    const add = ids(t.add);
+    if (only || add?.length) out.tools = { ...(only ? { only } : {}), ...(add?.length ? { add } : {}) };
+  }
   return out;
 }
 
 // Application layer behind the Host API. HTTP handlers stay thin and call into this.
 
 export class HostError extends Error {
-  constructor(readonly code: HostErrorCode, message: string) {
+  /** `detail`: the raw words behind `message` (a tool's own error), for a 详情 the person can open (R5-11). */
+  constructor(
+    readonly code: HostErrorCode,
+    message: string,
+    readonly detail?: string,
+  ) {
     super(message);
     this.name = "HostError";
   }
@@ -113,3 +133,9 @@ export function boundedText(value: unknown, field: string, max: number): string 
  * 2026-11-03 (a computer that never had old AMO had no way to set it; 设置 → 模型 → DeepSeek).
  */
 export const WRITABLE_CREDENTIALS = new Set<string>(["deepseek-v4"]);
+
+/**
+ * 叫醒条件 (R3-4 A3, 2026-12-03, plans/desk-squads.md): a session reporting back only at a handoff (handoff_submit) or
+ * when stuck — kept beside its reportTo; absent: each turn, as before.
+ */
+export const REPORT_WHEN_KEY = "report-when:";

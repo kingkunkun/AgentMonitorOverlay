@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
-import { REMOTE_FORK_SINCE, REMOTE_SEND_NOW_SINCE, type RemoteState, type Session, type SessionItem, type StateSnapshot, type Task } from "@amo-studio/protocol";
+import { REMOTE_FORK_SINCE, REMOTE_SEND_NOW_SINCE, REMOTE_WITHDRAW_SINCE, type RemoteState, type Session, type SessionItem, type StateSnapshot, type Task } from "@amo-studio/protocol";
 import { removeTempDir } from "@amo-studio/testkit";
 import { launchStudio, screenshot, studioRoot, type Studio } from "../support/studio.js";
 
@@ -136,9 +136,16 @@ test("B forks a remote task's session from its first turn: made on A, shown on B
   const claudeRow = rows.filter({ hasText: "Claude 会话" });
   await claudeRow.click({ timeout: 30_000 });
   await expect(page.getByTestId("msg-agent").last()).toContainText("MOCK", { timeout: 30_000 });
+  // Each [[slow]] goes in once A's turn before it is over: its reply shows a moment before the turn ends, and a [[slow]]
+  // sent then waited behind it — 「running」 was that turn's, and two messages waited (R3-9, 2026-12-04: 4 of 28 runs
+  // with 4 workers).
+  const claudeStatus = async () => (await a.api<StateSnapshot>("GET", "/api/state")).sessions.find((s) => s.id === claude.id)?.status;
+  await expect.poll(claudeStatus, { timeout: 30_000 }).toBe("idle");
   await composer.fill("[[slow]]");
   await composer.press("Enter");
-  await expect.poll(async () => (await a.api<StateSnapshot>("GET", "/api/state")).sessions.find((s) => s.id === claude.id)?.status, { timeout: 30_000 }).toBe("running");
+  await expect.poll(claudeStatus, { timeout: 30_000 }).toBe("running");
+  // The composer says when A's model reads it, not 插话 (R4-36).
+  await expect(page.locator(".composer-hint")).toHaveText("工具调用后或本轮结束后读到 · Ctrl+Enter 立即发送");
   await composer.fill("插一句");
   await composer.press("Enter");
   const waiting = page.getByTestId("msg-delivery");
@@ -150,12 +157,28 @@ test("B forks a remote task's session from its first turn: made on A, shown on B
   await expect(page.getByTestId("msg-delivery")).toHaveCount(0);
   expect((await replies(a, claude.id)).some((t) => t.includes("MOCK: 插一句"))).toBe(true);
 
+  // 撤回 from B (R3-5, 2026-12-03): taken out of A's queue before A's model reads it; B's composer gets the words back.
+  await expect.poll(claudeStatus, { timeout: 30_000 }).toBe("idle");
+  await composer.fill("[[slow]]");
+  await composer.press("Enter");
+  await expect.poll(claudeStatus, { timeout: 30_000 }).toBe("running");
+  await composer.fill("撤回这句");
+  await composer.press("Enter");
+  const typo = page.getByTestId("msg-delivery");
+  await expect(typo).toHaveAttribute("data-delivery", "waiting", { timeout: 30_000 });
+  await typo.getByTestId("withdraw-waiting").click();
+  await expect(typo).toHaveAttribute("data-delivery", "withdrawn", { timeout: 30_000 });
+  await expect(composer).toHaveValue("撤回这句");
+  await composer.fill("");
+  await expect.poll(claudeStatus, { timeout: 30_000 }).toBe("idle");
+  expect((await replies(a, claude.id)).some((t) => t.includes("撤回这句"))).toBe(false);
+
   // An older Studio on A (its snapshot has no fork nor sendNow): B greys 分支 and 立即发送, saying what A has to update
   // to. Made so by taking the marks off B's copy (A says them again only with its next snapshot or task push).
   const db = new DatabaseSync(join(b.dataDir, "studio.db"));
   try {
     const row = db.prepare("SELECT remote FROM tasks WHERE id = ?").get(task.id) as { remote: string };
-    const { fork: _fork, sendNow: _sendNow, ...older } = JSON.parse(row.remote) as Record<string, unknown>;
+    const { fork: _fork, sendNow: _sendNow, kinds: _kinds, ...older } = JSON.parse(row.remote) as Record<string, unknown>;
     db.prepare("UPDATE tasks SET remote = ? WHERE id = ?").run(JSON.stringify(older), task.id);
   } finally {
     db.close();
@@ -180,12 +203,15 @@ test("B forks a remote task's session from its first turn: made on A, shown on B
   await claudeRow.click();
   await composer.fill("[[slow]]");
   await composer.press("Enter");
-  await expect.poll(async () => (await a.api<StateSnapshot>("GET", "/api/state")).sessions.find((s) => s.id === claude.id)?.status, { timeout: 30_000 }).toBe("running");
+  await expect.poll(claudeStatus, { timeout: 30_000 }).toBe("running");
   await composer.fill("再插一句");
   await composer.press("Enter");
-  const greyed = page.getByTestId("msg-delivery");
+  const greyed = page.getByTestId("msg-delivery").last();
   await expect(greyed).toHaveAttribute("data-delivery", "waiting", { timeout: 30_000 });
   await expect(greyed.getByTestId("send-now")).toBeDisabled();
   await expect(greyed.getByTestId("send-now-off")).toHaveText(`A 台式机 上的 Studio 要更新到 ${REMOTE_SEND_NOW_SINCE} 或更新的版本，才能从这台电脑立即发送`);
+  // 撤回 likewise (R3-5): greyed, the reason on hover.
+  await expect(greyed.getByTestId("withdraw-waiting")).toBeDisabled();
+  await expect(greyed.getByTestId("withdraw-waiting")).toHaveAttribute("title", `A 台式机 上的 Studio 要更新到 ${REMOTE_WITHDRAW_SINCE} 或更新的版本，才能从这台电脑撤回消息`);
   await screenshot(b.app, "studio", "remote-send-now-old-peer", page);
 });

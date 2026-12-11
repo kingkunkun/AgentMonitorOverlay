@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { writeFileWhole } from "@amo-studio/account";
 import {
   ATTACHMENT_MIMES,
   DEFAULT_SCRATCHPAD_SHORTCUT,
@@ -80,14 +81,6 @@ const EXT: Record<string, string> = { "image/png": ".png", "image/jpeg": ".jpg",
 const IMAGE_ID = /^att-[0-9a-f-]{36}$/;
 const FILE_ID = /^file-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-/** Writes through a temporary file, so a crash never leaves half a file. */
-function writeAtomic(path: string, text: string): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, text);
-  renameSync(tmp, path);
-}
-
 function readJson(path: string): Record<string, unknown> | null {
   try {
     const o = JSON.parse(readFileSync(path, "utf8")) as unknown;
@@ -161,7 +154,7 @@ export class NotesStore {
     }
     if (patch.importedAt !== undefined) next.importedAt = typeof patch.importedAt === "string" ? patch.importedAt : null;
     if (patch.workFolder !== undefined) next.workFolder = typeof patch.workFolder === "string" && patch.workFolder ? resolve(patch.workFolder) : null;
-    writeAtomic(this.settingsFile, JSON.stringify(next, null, 2));
+    writeFileWhole(this.settingsFile, JSON.stringify(next, null, 2));
     this.settingsCache = next;
     return next;
   }
@@ -204,7 +197,7 @@ export class NotesStore {
 
   private save(doc: StoredScratchpad): Scratchpad {
     const updatedAt = new Date().toISOString();
-    writeAtomic(this.pagesFile, JSON.stringify({ ...doc, updatedAt }, null, 2));
+    writeFileWhole(this.pagesFile, JSON.stringify({ ...doc, updatedAt }, null, 2));
     return visibleScratchpad(doc, updatedAt);
   }
 
@@ -265,7 +258,7 @@ export class NotesStore {
 
   private writeRecords(list: NoteRecordList): NoteRecordList {
     list.records.sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? ""));
-    writeAtomic(this.recordsFile, JSON.stringify({ records: list.records }, null, 2));
+    writeFileWhole(this.recordsFile, JSON.stringify({ records: list.records }, null, 2));
     return list;
   }
 
@@ -279,7 +272,7 @@ export class NotesStore {
     const file = { id, name, size: data.length };
     mkdirSync(this.filesDir, { recursive: true });
     writeFileSync(join(this.filesDir, `${id}.bin`), data, { flag: "wx" });
-    writeAtomic(join(this.filesDir, `${id}.json`), JSON.stringify(file));
+    writeFileWhole(join(this.filesDir, `${id}.json`), JSON.stringify(file));
     return file;
   }
 

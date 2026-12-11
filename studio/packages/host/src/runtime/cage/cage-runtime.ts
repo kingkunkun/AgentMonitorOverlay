@@ -258,9 +258,18 @@ export class CageRuntime extends RuntimeBase implements SessionRuntimeApi {
   }
 
   async archive(sessionId: Id): Promise<Session[]> {
-    if (this.active?.sessionId === sessionId) await this.interrupt(sessionId);
-    return this.archiveTree(sessionId);
+    const changed = this.archiveTree(sessionId);
+    await this.putAway(changed);
+    return changed;
   }
+
+  async putAway(sessions: readonly Session[]): Promise<void> {
+    for (const s of sessions) {
+      if (this.active?.sessionId === s.id) await this.interrupt(s.id);
+    }
+  }
+
+  async takeBack(): Promise<void> {}
 
   async unarchive(sessionId: Id): Promise<Session[]> {
     return this.unarchiveTree(sessionId);

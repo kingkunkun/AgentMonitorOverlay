@@ -1,7 +1,7 @@
 import type { AccountUsage, ModelProfile, UsageWindow } from "@amo-studio/protocol";
 import type { Store } from "../../store/store.js";
 import { CLAUDE_USAGE_LABELS, ClaudeUsageError, fetchClaudeUsage, localAccessToken, type ClaudeUsageExtra } from "./claude-usage.js";
-import { readClaudeLogin } from "./claude-login.js";
+import { readClaudeLogin, settingsHaveKey } from "./claude-login.js";
 import { authStatus, type ClaudeAccounts } from "./accounts.js";
 import { requireClaudeCode } from "./executable.js";
 import { firstLine } from "./tool-use.js";
@@ -33,11 +33,13 @@ export class ClaudeUsageTracker {
     if (readClaudeLogin(this.store) === "local") {
       const homes = this.opts.accounts.homes();
       if (homes.length === 1) return this.accountUsage(profile, homes[0]!, refresh);
-      const entries = await Promise.all(homes.map(async (h) => {
-        const usage = await this.accountUsage(profile, h, refresh);
-        return usage && { ...usage, account: { id: h.id, label: h.label, current: h.current, name: h.name, email: h.email, plan: h.plan } };
-      }));
-      const list = entries.filter((u) => u !== null);
+      const values = await Promise.all(homes.map((h) => this.accountUsage(profile, h, refresh)));
+      // Which one is in use: asked after the reading, a switch may have come meanwhile (R4-9).
+      const current = this.opts.accounts.currentId();
+      const list = homes.flatMap((h, i) => {
+        const usage = values[i];
+        return usage ? [{ ...usage, account: { id: h.id, label: h.label, current: h.id === current, name: h.name, email: h.email, plan: h.plan } }] : [];
+      });
       return [...list.filter((u) => u.account.current), ...list.filter((u) => !u.account.current)];
     }
     const key = `${profile.id}|${this.opts.accounts.currentId()}`;
@@ -84,10 +86,9 @@ export class ClaudeUsageTracker {
         await this.renew(home);
         token = localAccessToken(home.dir);
       }
-      if (!token) {
-        this.account.delete(key);
-        return null;
-      }
+      // R5-14: a key in its settings (a third-party address, an API key) has no subscription to show; not 「没登录」.
+      if (!token && settingsHaveKey(home.dir)) throw new ClaudeUsageError("Claude Code 用的是 settings.json 里的 Key，不是官方账号的登录，没有订阅用量可看");
+      if (!token) throw new ClaudeUsageError(home.current || home.id === "default" ? "没找到本机 Claude Code 的登录：在终端运行 claude 登录一次" : "这个账号还没登录：在 设置 → 模型 → Claude 里登录");
       const extra: ClaudeUsageExtra = { breakdown: null };
       const windows = await fetchClaudeUsage(this.opts.baseUrl(profile) || "https://api.anthropic.com", token, undefined, extra);
       // Claude 多账号的排查 (2026-11-12): where the week's use went (Claude Code, Chats…), into host.log when it changed —
@@ -106,10 +107,11 @@ export class ClaudeUsageTracker {
     return value;
   }
 
-  private async renew(home: { dir: string; explicit: boolean }): Promise<void> {
+  private async renew(home: { id: string; dir: string; explicit: boolean }): Promise<void> {
     const env = Object.fromEntries(Object.entries(process.env).filter(([k, v]) => v !== undefined && !/^(ANTHROPIC_|CLAUDE)/i.test(k))) as Record<string, string>;
     try {
-      await authStatus(requireClaudeCode(), { ...env, ...(home.explicit ? { CLAUDE_CONFIG_DIR: home.dir } : {}), DISABLE_AUTOUPDATER: "1" });
+      const status = await authStatus(requireClaudeCode(), { ...env, ...(home.explicit ? { CLAUDE_CONFIG_DIR: home.dir } : {}), DISABLE_AUTOUPDATER: "1" });
+      if (status) this.opts.accounts.noteStatus(home.id, status.loggedIn);
     } catch {
       // still expired: said so below
     }

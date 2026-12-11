@@ -1,10 +1,11 @@
 import { spawn, execFile } from "node:child_process";
-import { DUTY_CHECKS_MAX, DUTY_DONE_MARK, DUTY_MIN_EVERY, type DutyAction, type DutyCheck, type DutyCheckOne, type DutyItem, type DutyItemInput, type DutyRun, type DutySchedule, type DutyState, type Id, type Session } from "@amo-studio/protocol";
+import { DUTY_CHECKS_MAX, DUTY_DONE_MARK, DUTY_MIN_EVERY, frameOutside, type DutyAction, type DutyCheck, type DutyCheckOne, type DutyItem, type DutyItemInput, type DutyRun, type DutySchedule, type DutyState, type Id, type Session } from "@amo-studio/protocol";
 import { newId } from "../../store/store.js";
 import { HostError, sessionMoving } from "../../core/shared.js";
 import { Feature } from "../../core/feature.js";
 import { withoutHostEnv } from "../../runtime/agent-env.js";
 import { lowerAgentPriority } from "../../runtime/priority.js";
+import { STUDIO } from "../../runtime/runtime.js";
 
 // 值守 (duty, 2026-10-31, plans/issues.md): items that run at set times — every so many seconds, or once a day — and do
 // one thing: start a session with a set prompt (in a task, or a new task each time), run a command line, or run one of
@@ -30,6 +31,8 @@ const CHECK_TIMEOUT_SEC = 120;
 const FOUND_KEPT = 8000;
 const RUNS_PER_ITEM = 5;
 const TICK_MS = 1000;
+/** The groups of AMO tools a 值守 session gets on top of its state's (mcp/groups.ts): its items and the 问题页 it watches. */
+const DUTY_SESSION_GROUPS = ["duty", "issues"];
 /** A subscription window used this much counts as used up. */
 const USED_UP_PERCENT = 95;
 const DEFAULT_TIMEOUT_SEC = 30 * 60;
@@ -523,7 +526,8 @@ export class DutyFeature extends Feature<"sessions" | "tasks"> {
       found = checked.found;
       goOnIn = checked.sessionId;
       sessionTitle = checked.title;
-      prompt = `${a.prompt}\n\n值守检查发现：\n${found}`;
+      // A command's output, issue titles: others' words, in their frame (R4-34). The prompt above is the person's.
+      prompt = `${a.prompt}\n\n值守检查发现：\n${frameOutside(`值守检查「${item.title}」`, found)}`;
     }
     if (a.untilDone) prompt += `\n\n（这是值守项「${item.title}」开的会话。它盯的事处理完、不用再值守时，调 AMO 的 duty_stop 关掉它。）`;
     // Kept once a session has it: a skip for the subscription leaves the finding to the next run.
@@ -541,7 +545,9 @@ export class DutyFeature extends Feature<"sessions" | "tasks"> {
       note = `（${full}，改用 ${this.requireProfile(fallback).label}）`;
     }
     // The chosen model, effort and permissions are the first profile's; the fallback runs with its own defaults.
-    const first = { profileId, text: prompt, ...(profileId === a.profileId && a.options && Object.keys(a.options).length ? { options: a.options } : {}) };
+    // AMO MCP 瘦身 (plans/mcp-size.md, 2026-11-26): a 值守 session gets the 值守 and 问题页 tools on top of its own.
+    const chosen = profileId === a.profileId && a.options && Object.keys(a.options).length ? a.options : {};
+    const first = { profileId, text: prompt, options: { ...chosen, tools: { add: DUTY_SESSION_GROUPS } } };
     if (a.taskId) {
       const task = this.store.getTask(a.taskId);
       if (!task || task.archivedAt) return { ok: false, summary: "要开会话的任务已经归档或删掉了" };
@@ -552,15 +558,15 @@ export class DutyFeature extends Feature<"sessions" | "tasks"> {
       // The person answered on what an older session of this item took: go on there, where the work and its context
       // are (问题 #1's follow-up, the user, 2026-10-31). Only with the item's own model: a fallback starts afresh.
       const older = goOnIn && !note ? this.store.getSession(goOnIn) : undefined;
-      if (older && this.sessions()[older.id] === item.id && older.taskId === task.id && !older.archivedAt && !sessionMoving(older) && older.status !== "error") {
+      if (older && this.sessions()[older.id] === item.id && older.taskId === task.id && !older.archivedAt && !sessionMoving(older) && older.status !== "error" && !this.runtime.lostMemory?.(older.id)) {
         const repliesBefore = this.replies(older.id);
         // Through its inbox (2026-11-04), as every message of Studio's own: it is free (checked above), so it goes now.
         await this.f.sessions.inbox.put(older.id, prompt, { kind: "duty", from: item.title });
         return started({ ok: true, summary: `在「${task.title}」的会话「${older.title || "未命名会话"}」里接着做`, sessionId: older.id, taskId: task.id, repliesBefore });
       }
       const session = other
-        ? await this.f.tasks.startSession({ taskId: task.id, topicId: null }, other, { ...first, text: `（你在项目「${other.name}」的文件夹 ${other.path} 里工作，和任务本身的项目不同。）\n${first.text}` })
-        : await this.f.tasks.addSession(task.id, first);
+        ? await this.f.tasks.startSession({ taskId: task.id, topicId: null }, other, { ...first, text: `（你在项目「${other.name}」的文件夹 ${other.path} 里工作，和任务本身的项目不同。）\n${first.text}` }, STUDIO)
+        : await this.f.tasks.addSession(task.id, first, STUDIO);
       // Shown under the session that set the item up, like one it started with session_start (the user, 2026-10-31:
       // "要使用子session的那种方式，挂在值守父任务上"), and named after what it is for.
       const parent = item.setBy ? this.store.getSession(item.setBy) : undefined;
@@ -572,7 +578,7 @@ export class DutyFeature extends Feature<"sessions" | "tasks"> {
     const stamp = new Date(this.now());
     const pad = (n: number) => String(n).padStart(2, "0");
     const titleText = `${a.taskTitle || item.title} · ${pad(stamp.getMonth() + 1)}-${pad(stamp.getDate())} ${pad(stamp.getHours())}:${pad(stamp.getMinutes())}`;
-    const made = await this.f.tasks.createTask({ title: titleText, ...(a.workspaceId ? { workspaceId: a.workspaceId } : {}), firstSession: first });
+    const made = await this.f.tasks.createTask({ title: titleText, ...(a.workspaceId ? { workspaceId: a.workspaceId } : {}), firstSession: first }, STUDIO);
     if (made.session && sessionTitle) await this.f.sessions.renameSession(made.session.id, sessionTitle).catch(() => undefined);
     return started({ ok: true, summary: `新建任务「${titleText}」${note}`, ...(made.session ? { sessionId: made.session.id } : {}), taskId: made.task.id });
   }

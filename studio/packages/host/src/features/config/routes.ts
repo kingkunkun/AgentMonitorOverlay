@@ -23,7 +23,11 @@ export function configRoutes(service: HostService): Route[] {
     route("DELETE /api/cooperation/phone-accounts/:name", ({ params }) => service.cooperation.deletePhoneAccount(params.name!)),
     route("POST /api/cooperation/transfers/:id", ({ params, body }) => { const b = obj(body); if (typeof b.allow !== "boolean") throw new Error("allow 必须是布尔值"); return service.cooperation.answer(params.id!, b.allow); }),
     route("GET /api/settings", () => service.config.settings()),
-    route("GET /api/usage", ({ query }) => service.config.usage(query.get("refresh") === "1")),
+    route("GET /api/usage", async ({ query }) => {
+      const usage = await service.config.usage(query.get("refresh") === "1");
+      service.accounts.tell();
+      return usage;
+    }),
     route("PUT /api/settings", ({ body }) => service.config.updateSettings(obj(body))),
     route("GET /api/profiles/:id/choices", ({ params }) => service.config.choices(params.id!)),
     route("GET /api/credentials", () => service.config.credentials()),

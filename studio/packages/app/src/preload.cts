@@ -5,6 +5,9 @@ import electron = require("electron");
 /** A bookmarked passage of a reply (书签, 2026-10-19): the workbench scrolls to it and flashes it. */
 type Passage = { itemId: string; start: number; end: number; quote: string };
 
+/** Tests of the floating 主控弹窗 only (desk-windows.ts): no 主控对话 window from this shell. */
+const leadPop = electron.ipcRenderer.sendSync("amo:deskwin-lead-pop") === true;
+
 electron.contextBridge.exposeInMainWorld("amo", {
   host: (): Promise<{ url: string; token: string } | null> => electron.ipcRenderer.invoke("amo:host"),
   pickDirectory: (start?: string | null): Promise<string | null> => electron.ipcRenderer.invoke("amo:pick-directory", start ?? undefined),
@@ -57,6 +60,13 @@ electron.contextBridge.exposeInMainWorld("amo", {
     set: (on: boolean | null): Promise<unknown> => electron.ipcRenderer.invoke("amo:crash-dumps-set", on),
     open: (): Promise<string> => electron.ipcRenderer.invoke("amo:crash-dumps-open"),
   },
+  /** 启动窗口 (R3-11, start-window.ts): the Host's start as it goes, and what the person chose. */
+  start: {
+    onState: (cb: (state: unknown) => void): void => {
+      electron.ipcRenderer.on("amo:start-state", (_event: unknown, state: unknown) => cb(state));
+    },
+    act: (action: string, value?: number): void => electron.ipcRenderer.send("amo:start-act", action, value),
+  },
   /** First-run setup window of the portable build only (the handlers exist only while it is open). */
   setup: {
     info: (): Promise<unknown> => electron.ipcRenderer.invoke("amo:setup-info"),
@@ -83,6 +93,8 @@ electron.contextBridge.exposeInMainWorld("amo", {
     setMoving: (on: boolean): void => electron.ipcRenderer.send("amo:focus-moving", on),
     /** Focus window only: 拖拽调整大小 is on (true) or off; while on the window may activate, so the grip takes presses. */
     setSizing: (on: boolean): void => electron.ipcRenderer.send("amo:focus-sizing", on),
+    /** Focus window only: a field in it was pressed (true) or left; meanwhile the window has the keyboard. */
+    setTyping: (on: boolean): void => electron.ipcRenderer.send("amo:focus-typing", on),
     /** Focus window only: a drag of the resize grip starts, moves or ends; the main process follows the pointer. */
     resize: (phase: "start" | "move" | "end"): void => electron.ipcRenderer.send("amo:focus-resize", phase),
     /** Focus window only: the parts of the window that are Focus (panel, robot, settings); clicks elsewhere go through. */
@@ -131,24 +143,29 @@ electron.contextBridge.exposeInMainWorld("amo", {
     bindTodo: (id: string, link: unknown): Promise<unknown> => electron.ipcRenderer.invoke("amo:notes-todo-link", { id, link }),
   },
   /**
-   * The project's Git Review window (one per project), at a file when `file` is given (stage 13: 用 git diff 看), or a
-   * commit's (one per commit, S13-B).
+   * The project's Git Review window (one per session and project), at a file when `file` is given (stage 13: 用 git diff 看), or a
+   * commit's (one per commit, S13-B). `background` (R4-20): an AI opened it, so it does not come to the front.
    */
-  openReview: (target: { workspaceId: string; sessionId?: string; file?: string; commit?: string }): Promise<void> =>
+  openReview: (target: { workspaceId: string; sessionId?: string; file?: string; commit?: string; background?: boolean }): Promise<void> =>
     electron.ipcRenderer.invoke("amo:open-review", target),
   /** A commit's review window only: show another commit of the same project here. */
   switchReview: (target: { workspaceId: string; commit: string }): Promise<void> => electron.ipcRenderer.invoke("amo:switch-review", target),
-  /** The viewer (查看器, stage 13): a file in the preview window (reused until 固定), at a line or range; or a 查看包. */
-  openViewer: (target: { path: string; pack?: string; item?: string; workspaceId?: string; line?: number; endLine?: number; mode?: "file" | "changes"; sessionId?: string; remote?: string; cwd?: string }): Promise<void> =>
+  /** The viewer (查看器, stage 13): a file in its session's preview window (reused until 固定), at a line or range; or a 查看包. */
+  openViewer: (target: { path: string; pack?: string; item?: string; workspaceId?: string; line?: number; endLine?: number; mode?: "file" | "changes"; sessionId?: string; remote?: string; cwd?: string; background?: boolean }): Promise<void> =>
     electron.ipcRenderer.invoke("amo:open-viewer", target),
   /** Viewer windows only: 固定 this window (the next file opens another), and whether it is. */
   pinViewer: (): Promise<boolean> => electron.ipcRenderer.invoke("amo:viewer-pin"),
-  viewerState: (): Promise<{ pinned: boolean }> => electron.ipcRenderer.invoke("amo:viewer-state"),
+  viewerState: (): Promise<{ pinned: boolean; others: number }> => electron.ipcRenderer.invoke("amo:viewer-state"),
+  /** Viewer windows only (R4-20): 关掉其他查看器, and whether this one has comments that would be lost with it. */
+  closeOtherViewers: (): Promise<{ closed: number; kept: number }> => electron.ipcRenderer.invoke("amo:viewers-close-others"),
+  viewerNotes: (on: boolean): void => electron.ipcRenderer.send("amo:viewer-notes", on),
   /** 画布小窗 (2026-10-27): a topic's canvas in the small window on top; and, there, whether it stays on top. */
   openCanvasMini: (target: { topicId?: string }): Promise<void> => electron.ipcRenderer.invoke("amo:open-canvas-mini", target),
   canvasMiniTop: (on?: boolean): Promise<boolean> => electron.ipcRenderer.invoke("amo:canvas-mini-top", on),
   /** 计划窗口 (2026-11-09): the plan of a session (its latest, or the version `itemId`) in its own window. */
   openPlan: (target: { sessionId: string; itemId?: string }): Promise<void> => electron.ipcRenderer.invoke("amo:open-plan", target),
+  /** 开启协作窗口 (2026-11-26): an AI's cowork_start draft, for the person to change and confirm. */
+  openCoworkStart: (target: { id: string }): Promise<void> => electron.ipcRenderer.invoke("amo:open-cowork-start", target),
   /**
    * 会话弹窗 (2026-11-16): a card of 脉络's building, its session's conversation in a window of its own (the one not
    * pinned is reused). From the workbench: open, close a building's (`all`: pinned ones too), bring one forward, and
@@ -171,7 +188,48 @@ electron.contextBridge.exposeInMainWorld("amo", {
     },
     pin: (): Promise<boolean> => electron.ipcRenderer.invoke("amo:round-pin"),
     state: (): Promise<{ pinned: boolean }> => electron.ipcRenderer.invoke("amo:round-state"),
-    toChat: (itemId?: string): Promise<void> => electron.ipcRenderer.invoke("amo:round-chat", itemId),
+    toChat: (itemId?: string, offset?: number): Promise<void> => electron.ipcRenderer.invoke("amo:round-chat", itemId, offset),
+  },
+  /**
+   * 工作台窗口 (R3-6, 2026-12-03): amo.window.* of the 工作台 page (the workbench) and of the pages in these windows; the
+   * shell knows who asks by the window. Each call answers { ok, value } or { ok, error }. In a window: what it shows
+   * (spec, onSpec) and its head's 钉住 / 置顶 (set). From the workbench: restore, pageGone, off, and the 主控对话 (lead).
+   */
+  deskWin: {
+    open: (spec: unknown): Promise<unknown> => electron.ipcRenderer.invoke("amo:deskwin-open", spec),
+    close: (id?: string | null): Promise<unknown> => electron.ipcRenderer.invoke("amo:deskwin-close", id ?? null),
+    focus: (id: string): Promise<unknown> => electron.ipcRenderer.invoke("amo:deskwin-focus", id),
+    update: (id: string | null, patch: unknown): Promise<unknown> => electron.ipcRenderer.invoke("amo:deskwin-update", id, patch),
+    list: (): Promise<unknown> => electron.ipcRenderer.invoke("amo:deskwin-list"),
+    self: (): Promise<unknown> => electron.ipcRenderer.invoke("amo:deskwin-self"),
+    spec: (): Promise<unknown> => electron.ipcRenderer.invoke("amo:deskwin-spec"),
+    set: (patch: { pin?: boolean; top?: boolean }): Promise<unknown> => electron.ipcRenderer.invoke("amo:deskwin-set", patch),
+    restore: (): Promise<unknown> => electron.ipcRenderer.invoke("amo:deskwin-restore"),
+    pageGone: (): Promise<unknown> => electron.ipcRenderer.invoke("amo:deskwin-page-gone"),
+    off: (): Promise<unknown> => electron.ipcRenderer.invoke("amo:deskwin-off"),
+    /** Batch 3: JSON to another window ("page" = the 工作台 page); the workbench's page says it is there; a session's window_* through the workbench. */
+    send: (to: string, data: unknown): Promise<unknown> => electron.ipcRenderer.invoke("amo:deskwin-send", to, data),
+    pageHere: (): Promise<unknown> => electron.ipcRenderer.invoke("amo:deskwin-page-here"),
+    agent: (input: unknown): Promise<unknown> => electron.ipcRenderer.invoke("amo:deskwin-agent", input),
+    /** The 主控对话 window (batch 2): "toggle" (Ctrl J) or "open", with pin / top as last left. Left out in tests of the floating 主控弹窗. */
+    ...(leadPop ? {} : { lead: (input: { op: "toggle" | "open"; pin?: boolean; top?: boolean }): Promise<unknown> => electron.ipcRenderer.invoke("amo:deskwin-lead", input) }),
+    /** R3-25: AMO's own window on a session, for one without a task. */
+    session: (id: string): Promise<unknown> => electron.ipcRenderer.invoke("amo:deskwin-session", id),
+    onEvent: (cb: (e: unknown) => void): (() => void) => {
+      const listener = (_event: unknown, e: unknown) => cb(e);
+      electron.ipcRenderer.on("amo:deskwin-event", listener);
+      return () => electron.ipcRenderer.removeListener("amo:deskwin-event", listener);
+    },
+    onMessage: (cb: (m: unknown) => void): (() => void) => {
+      const listener = (_event: unknown, m: unknown) => cb(m);
+      electron.ipcRenderer.on("amo:deskwin-message", listener);
+      return () => electron.ipcRenderer.removeListener("amo:deskwin-message", listener);
+    },
+    onSpec: (cb: (spec: unknown) => void): (() => void) => {
+      const listener = (_event: unknown, spec: unknown) => cb(spec);
+      electron.ipcRenderer.on("amo:deskwin-spec", listener);
+      return () => electron.ipcRenderer.removeListener("amo:deskwin-spec", listener);
+    },
   },
   openInWorkbench: (target: { taskId?: string; sessionId?: string; show?: boolean; passage?: Passage; topicId?: string; calloutId?: string; settings?: "remote" }): Promise<void> =>
     electron.ipcRenderer.invoke("amo:open-in-workbench", target),

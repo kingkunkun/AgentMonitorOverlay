@@ -29,6 +29,8 @@ export interface FilePreviewProps {
   column?: number | undefined;
   /** A change to show first (本轮改动); "打开文件" switches to the file as it is now. */
   diff?: FileDiff | undefined;
+  /** Whose viewer window 在查看器中打开 uses (R4-20). */
+  sessionId?: string | null;
   onClose(): void;
   /** More buttons for the header (after 复制路径). */
   extraActions?: ReactNode;
@@ -125,7 +127,7 @@ export function FileContent({
   return <CodeView key={`${loaded.file.path}#${reload}`} text={loaded.file.text} path={file.path} line={line} endLine={endLine} />;
 }
 
-export function FilePreview({ link, file, line, endLine, column, diff, onClose, extraActions }: FilePreviewProps) {
+export function FilePreview({ link, file, line, endLine, column, diff, sessionId, onClose, extraActions }: FilePreviewProps) {
   const vscode = useVsCode(link);
   const panel = useRef<HTMLElement>(null);
   const [ratio, setRatio] = useState(savedRatio);
@@ -245,7 +247,7 @@ export function FilePreview({ link, file, line, endLine, column, diff, onClose, 
           type="button"
           className="btn-ghost small"
           title="在单独的查看器窗口里打开，可以写批注"
-          onClick={() => openViewer({ path: file.path, ...(file.workspaceId ? { workspaceId: file.workspaceId } : {}), ...(mode === "file" && at.line ? { line: at.line } : {}) })}
+          onClick={() => openViewer({ path: file.path, ...(sessionId ? { sessionId } : {}), ...(file.workspaceId ? { workspaceId: file.workspaceId } : {}), ...(mode === "file" && at.line ? { line: at.line } : {}) })}
           data-testid="fp-viewer"
         >
           在查看器中打开

@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { _electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
-import { listenInStudioRange, removeTempDir, startFakePlatformServer, STUDIO_SPARE_PORTS, type FakePlatformServer } from "@amo-studio/testkit";
+import { listenInStudioRange, removeTempDir, startFakePlatformServer, workerPortRange, type FakePlatformServer } from "@amo-studio/testkit";
 import { programLaunch } from "../support/packed.js";
 import { screenshot, studioRoot } from "../support/studio.js";
 
@@ -45,7 +45,7 @@ test.afterEach(async () => {
 function cleanEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !/^(CLAUDE|ANTHROPIC_|AMO_)/.test(k)) env[k] = v;
-  return { ...env, AMO_PLATFORM_TEST: "1", AMO_HOME: join(root, "roaming"), AMO_LOCAL_HOME: join(root, "local"), AMO_NOTES_HOME: join(root, "notes"), AMO_FAKE_TOOL_MARK: join(root, "launched"), AMO_PLATFORM_NPM_REGISTRY: "http://127.0.0.1:9", AMO_PLATFORM_CLAUDE_BASE: "http://127.0.0.1:9" };
+  return { ...env, AMO_PLATFORM_TEST: "1", AMO_HOME: join(root, "roaming"), AMO_LOCAL_HOME: join(root, "local"), AMO_NOTES_HOME: join(root, "notes"), AMO_FAKE_TOOL_MARK: join(root, "launched"), AMO_PLATFORM_NPM_REGISTRY: "http://127.0.0.1:9", AMO_PLATFORM_CLAUDE_BASE: "http://127.0.0.1:9", AMO_PLATFORM_AGY_BASE: "http://127.0.0.1:9" };
 }
 
 /**
@@ -703,6 +703,13 @@ test("环境: what the tools run on, found where Studio looks; 去下载 opens t
   await expect(envStatus("codex")).toHaveText("○ 没装");
   await expect(envStatus("git")).toHaveText("○ 没装");
   await expect(item("git")).toContainText("用在：Review、项目");
+  // The Antigravity CLI (2026-11-24): installed here, from the team server or Google (neither reached in this test).
+  await expect(envStatus("agy")).toHaveText("○ 没装");
+  await expect(item("agy")).toContainText("用在：Studio 里的 Gemini");
+  await expect(page.getByTestId("env-agy-from-official")).toContainText("从 Google 下载 · 约 240 MB");
+  await item("agy").scrollIntoViewIfNeeded();
+  await screenshot(app, "platform", "P50-environment-agy", page);
+  await page.getByRole("heading", { name: "环境" }).scrollIntoViewIfNeeded();
   await screenshot(app, "platform", "P17-environment", page);
 
   // 去下载: the official pages, recorded instead of opened in tests; 复制: the install command.
@@ -924,6 +931,12 @@ test("AMO 中转 from the platform (2026-10-28): listed after Studio as 「AMO �
     await new Promise((r) => setTimeout(r, 1500));
     expect(await look()).toMatchObject({ icon: "platform" });
 
+    // The pids of the 中转 opened above (both ended) are another program's by now, as happens within seconds on a busy
+    // machine (R4-4, 2026-12-07: the status below then had 「· 正在运行」): this test's process stands in for it.
+    const launchedFile = join(root, "roaming", "launched.json");
+    const { relay: opened } = JSON.parse(readFileSync(launchedFile, "utf8")) as { relay: Array<{ exe: string }> };
+    writeFileSync(launchedFile, JSON.stringify({ relay: [{ ...opened[0], pid: process.pid }] }));
+
     // A new shell published: updated here like the others (a relay from the platform never replaces its own files).
     own.publish("relay", "0.9.1", relayTool("0.9.1"), { name: "AMO Relay", exe: "run.cmd", notes: "- 外壳的一处修正" });
     await refresh(page);
@@ -1054,8 +1067,9 @@ const server = http.createServer((req, res) => {
     send(404, { error: { code: "not_found", message: "no route" } });
   });
 });
-// A free port of the spare range as listenInStudioRange takes one (this runs as its own process, without testkit).
-const [lo, count] = [${STUDIO_SPARE_PORTS[0]}, ${STUDIO_SPARE_PORTS[1] - STUDIO_SPARE_PORTS[0] + 1}];
+// A free port of this worker's part of the spare range as listenInStudioRange takes one (this runs as its own process,
+// without testkit).
+const [lo, count] = [${workerPortRange()[0]}, ${workerPortRange()[1] - workerPortRange()[0] + 1}];
 const first = Math.floor(Math.random() * count);
 let tries = 0;
 server.on("error", (e) => {

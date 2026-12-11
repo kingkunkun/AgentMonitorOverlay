@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import type { AccountUsage, Session, UsageWindow } from "@amo-studio/protocol";
+import type { AccountUsage, SubscriptionAccounts, UsageWindow } from "@amo-studio/protocol";
 import { call, HostApiError, type HostLink } from "../host/client.js";
 import { IconClock } from "../chat/icons.js";
 import { useSettings } from "../settings/useSettings.js";
+import { showModelChannel } from "../settings/model-view.js";
+import { OPEN_SETTINGS_EVENT } from "../mcp/shared.js";
 import { useProfiles } from "../lib/balance.js";
 import { quotaLabel, quotaOf, shownWindows, supportsQuotaFooter } from "../lib/quota.js";
+import { stayingLines, useAccounts, withAccounts } from "../lib/accounts.js";
 import { useDeviceTokens } from "../settings/useDeviceTokens.js";
 import { fmtTokens } from "../settings/statsData.js";
-import { OPEN_SETTINGS_EVENT } from "../mcp/shared.js";
 import { readStored, writeStored, readStoredJson, writeStoredJson } from "../lib/stored.js";
 import { useDeviceTokenVisible } from "../lib/deviceTokenVisible.js";
 
@@ -18,14 +20,26 @@ import { useDeviceTokenVisible } from "../lib/deviceTokenVisible.js";
 // 左下角显示 Codex 个人、Gemini 和已登录的 Claude 订阅。
 // 本机总 Token 的数值默认是 ***，设置 → 界面 里打开后才显示。
 
-// Claude 多账号 (2026-11-03, the user): the Claude subscription shows one entry per account, each with 切换 (refused
-// while a Claude session is at work). 2026-11-13 (the user, 方案 A of out/html/claude-usage-footer.html): folded, the
-// account in use with what is left of it; open, every account as a card — the one in use tinted, without 切换 —, its
-// windows side by side, its name at Claude and plan under the person's own name.
+// 多账号 (R4-9, 2026-12-08, the user chose 额度栏 A of out/accounts; plans/multi-account.md): Claude and Gemini each fold by
+// themselves. Folded, a subscription with several accounts shows as one with a single account, plus 「N 个账号」; open, the
+// account in use is named above its windows, and under them every account is a row (the one in use marked 当前) with what
+// is left of its tightest window: a click switches. A switch takes effect at once; sessions still on the old account are
+// said under the windows. Before: one switch folded every subscription, and each account was a card (2026-11-13).
+
+// 2026-12-03 (the user: claude和gemini多账号重新梳理一下，刷新额度之类的显示有点问题):
+// - 刷新: answers that come back out of order (the 5-minute timer, the button, opening the list) no longer replace a
+//   newer one, and 「正在读取…」 lasts until the last of them is back.
+// - A window whose reset time went by shows 「已重置」 instead of the use read before it, is left out of the folded
+//   line's number, and the list reads again once (open) to have the new window.
+// - An account read long ago says how long ago (the Host keeps its last numbers when a reading fails).
 
 const OPEN_KEY = "amo.usageOpen";
 const STORED_KEY = "amo.usage";
+/** The subscriptions whose accounts are unfolded (their profile ids). */
+const ACCOUNTS_KEY = "amo.usageAccountsOpen";
 const REFRESH_MS = 5 * 60_000;
+/** An account's numbers older than this say how old they are. */
+const STALE_MS = 15 * 60_000;
 
 function readSavedUsage(): AccountUsage[] {
   const v = readStoredJson(STORED_KEY);
@@ -45,18 +59,48 @@ export function resetIn(iso: string, now = new Date()): string {
 /** One entry of the list: a profile, or one of the Claude subscription's accounts. */
 const keyOf = (u: AccountUsage) => (u.account ? `${u.profileId}|${u.account.id}` : u.profileId);
 
-/** Whether a Claude subscription session is at work (switching accounts waits for it; the Host checks too). */
-const claudeBusy = (sessions: readonly Session[]) =>
-  sessions.some((s) => s.runtime === "claude" && s.profileId === "claude-subscription" && !s.archivedAt && s.kind !== "sub" && (s.status === "running" || s.status === "awaiting-approval" || s.status === "awaiting-answer"));
+/** The window's reset time went by since it was read: the use read before it is not the window's any more. */
+export const afterReset = (w: UsageWindow, now: Date) => !!w.resetsAt && Date.parse(w.resetsAt) <= now.getTime();
 
-/** The highest known use of an account (of `windows`, default all of them); null when it told no percentages. */
-export const peak = (u: AccountUsage, windows: readonly UsageWindow[] = u.windows) => {
-  const known = windows.flatMap((w) => (w.usedPercent === null ? [] : [w.usedPercent]));
+/**
+ * The highest known use of an account (of `windows`, default all of them); null when it told no percentages. With
+ * `now`, windows whose reset went by are left out.
+ */
+export const peak = (u: AccountUsage, windows: readonly UsageWindow[] = u.windows, now?: Date) => {
+  const known = windows.flatMap((w) => (w.usedPercent === null || (now && afterReset(w, now)) ? [] : [w.usedPercent]));
   return known.length ? Math.max(...known) : null;
 };
 
 /** "剩 63%"; "剩 —" when the account did not say. */
 const leftText = (used: number | null) => (used === null ? "剩 —" : `剩 ${Math.max(0, 100 - used)}%`);
+
+/** A window in a tip: "5 小时 剩 63% · 1h 34m 后重置". */
+const windowText = (w: UsageWindow, now: Date) => (afterReset(w, now) ? `${w.label} 已重置，等下次读取` : `${w.label} ${leftText(w.usedPercent)}${w.resetsAt ? ` · ${resetIn(w.resetsAt, now)} 后重置` : ""}`);
+
+/** The quota list by subscription: the account in use (or the only entry), and every account when there are several. */
+export function bySubscription(list: readonly AccountUsage[]): Array<{ shown: AccountUsage; accounts: AccountUsage[] }> {
+  const out: Array<{ shown: AccountUsage; accounts: AccountUsage[] }> = [];
+  for (const u of list) {
+    if (out.some((x) => x.shown.profileId === u.profileId)) continue;
+    const accounts = list.filter((x) => x.profileId === u.profileId && x.account);
+    out.push({ shown: accounts.find((x) => x.account!.current) ?? u, accounts: accounts.length > 1 ? accounts : [] });
+  }
+  return out;
+}
+
+/** "32 分钟前读的", "3 小时前读的"; null when read within STALE_MS (or never). */
+export function readAgo(updatedAt: string | null | undefined, now: Date): string | null {
+  if (!updatedAt) return null;
+  const ms = now.getTime() - Date.parse(updatedAt);
+  if (!(ms >= STALE_MS)) return null;
+  const mins = Math.floor(ms / 60_000);
+  return mins < 120 ? `${mins} 分钟前读的` : mins < 48 * 60 ? `${Math.floor(mins / 60)} 小时前读的` : `${Math.floor(mins / (24 * 60))} 天前读的`;
+}
+
+/** Windows read before their reset time that has gone by now (the list reads again for them, once each). */
+export function resetSinceRead(list: readonly AccountUsage[], now: Date): string[] {
+  return list.flatMap((u) => u.windows.flatMap((w) => (afterReset(w, now) && (!u.updatedAt || Date.parse(u.updatedAt) < Date.parse(w.resetsAt!)) ? [`${keyOf(u)}|${w.label}|${w.resetsAt}`] : [])));
+}
 
 /** The time now, again every 30 seconds (the countdowns go to the minute). */
 export function useNow(on: boolean): Date {
@@ -70,42 +114,65 @@ export function useNow(on: boolean): Date {
   return now;
 }
 
-export function UsageFooter({ link, live, sessions = [] }: { link: HostLink; live: boolean; sessions?: readonly Session[] }) {
+export function UsageFooter({ link, live }: { link: HostLink; live: boolean }) {
   const [open, setOpen] = useState(() => readStored(OPEN_KEY) === "1");
+  const [unfolded, setUnfolded] = useState<string[]>(() => {
+    const v = readStoredJson(ACCOUNTS_KEY);
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  });
   const [usage, setUsage] = useState<AccountUsage[]>(readSavedUsage);
-  const [loading, setLoading] = useState(false);
-  const now = useNow(open);
+  // 刷新 still on its way (the button, the timer and opening the list can overlap).
+  const [reading, setReading] = useState(0);
+  const loading = reading > 0;
+  // The last answer used: an older one coming back after it is dropped.
+  const asked = useRef(0);
+  const used = useRef(0);
+  // Windows whose reset went by that the list already read again for (once each).
+  const rereadFor = useRef(new Set<string>());
+  // The folded line leaves out windows reset since; it ticks while folded too.
+  const now = useNow(true);
   const device = useDeviceTokens(link);
   const tokenOn = useDeviceTokenVisible();
   const settings = useSettings(link);
-  const profiles = useProfiles(link);
-  const shown = usage.filter((u) => supportsQuotaFooter(u.profileId, profiles?.find((p) => p.id === u.profileId)?.runtime) && quotaOf(settings, u.profileId).footer)
+  // Which account is in use: the Host's word, as it changes — never the readings' (R4-9).
+  const subs = useAccounts(link);
+  const profiles = useProfiles(link) ?? [];
+  // Which entries are Gemini's accounts (their 切换 goes to agy's accounts).
+  const agyProfiles = new Set(profiles.filter((p) => p.runtime === "agy").map((p) => p.id));
+  const isAgy = (u: AccountUsage) => agyProfiles.has(u.profileId);
+  const shown = withAccounts(usage, subs)
+    .filter((u) => supportsQuotaFooter(u.profileId, profiles.find((p) => p.id === u.profileId)?.runtime) && quotaOf(settings, u.profileId).footer)
     .map((u) => ({ ...u, label: quotaLabel(u.profileId, u.label), windows: shownWindows(settings, u) }));
   const geminiIds = new Set(device.stats?.models.filter((m) => m.runtime === "gemini").map((m) => m.profileId));
   const geminiDays = device.stats?.days.filter((d) => d.source === "gemini-antigravity" || geminiIds.has(d.profileId)) ?? [];
   const geminiTokens = geminiDays.reduce((sum, d) => sum + d.input + d.cached + d.output + d.unclassified, 0);
-  const accounts = shown.filter((u) => u.account);
   const [switching, setSwitching] = useState<string | null>(null);
-  const [switchError, setSwitchError] = useState<string | null>(null);
-  const busy = claudeBusy(sessions);
+  const [switchError, setSwitchError] = useState<{ profileId: string; text: string } | null>(null);
 
   const load = useCallback(
     (refresh: boolean) => {
       if (!link.url) return;
-      setLoading(refresh);
+      const mine = ++asked.current;
+      if (refresh) setReading((n) => n + 1);
       call(link, "GET /api/usage", {}, undefined, refresh ? { refresh: "1" } : {})
         .then((list) => {
+          if (mine < used.current) return;
+          used.current = mine;
           // A plain read without numbers keeps the numbers known from before.
           setUsage((cur) => list.map((u) => (u.windows.length || refresh || u.profileId === "gemini-antigravity" ? u : { ...(cur.find((c) => keyOf(c) === keyOf(u)) ?? u), ...(u.account ? { account: u.account } : {}) })));
           if (refresh) writeStoredJson(STORED_KEY, list);
         })
         .catch(() => undefined)
-        .finally(() => setLoading(false));
+        .finally(() => {
+          if (refresh) setReading((n) => n - 1);
+        });
     },
     [link],
   );
 
-  useEffect(() => load(false), [load]);
+  // An account came or went (here or in another window): its numbers.
+  const known = (subs ?? []).map((s) => s.accounts.map((a) => a.id).sort().join(",")).join("|");
+  useEffect(() => load(false), [load, known]);
   // Open: read the accounts now and every few minutes.
   useEffect(() => {
     if (!open) return;
@@ -119,19 +186,35 @@ export function UsageFooter({ link, live, sessions = [] }: { link: HostLink; liv
     setSwitching(u.account.id);
     setSwitchError(null);
     try {
-      await call(link, "PUT /api/claude-accounts/current", {}, { id: u.account.id });
+      if (isAgy(u)) await call(link, "PUT /api/agy/accounts/current", {}, { id: u.account.id });
+      else await call(link, "PUT /api/claude-accounts/current", {}, { id: u.account.id });
       load(false);
     } catch (err) {
-      setSwitchError(err instanceof HostApiError ? err.message : String(err));
+      setSwitchError({ profileId: u.profileId, text: err instanceof HostApiError ? err.message : String(err) });
     } finally {
       setSwitching(null);
     }
   }
 
+  // Open, and a window's reset went by since it was read: read once more for it (not again for the same window when the
+  // reading still has the old one — agy's last numbers are kept when it cannot read).
+  const due = (open && !loading ? resetSinceRead(shown, now).filter((k) => !rereadFor.current.has(k)) : []).join("\n");
+  useEffect(() => {
+    if (!due) return;
+    for (const k of due.split("\n")) rereadFor.current.add(k);
+    load(true);
+  }, [due, load]);
+
   const toggle = () =>
     setOpen((v) => {
       writeStored(OPEN_KEY, v ? "0" : "1");
       return !v;
+    });
+  const toggleAccounts = (profileId: string) =>
+    setUnfolded((v) => {
+      const next = v.includes(profileId) ? v.filter((x) => x !== profileId) : [...v, profileId];
+      writeStoredJson(ACCOUNTS_KEY, next);
+      return next;
     });
 
   return (
@@ -144,42 +227,33 @@ export function UsageFooter({ link, live, sessions = [] }: { link: HostLink; liv
       {open && (
         <div className="usage-list" data-testid="usage-list">
           {shown.length === 0 && <span className="usage-note">没有要显示的额度。在 设置 → 额度 里选。</span>}
-          {shown.map((u) =>
-            u.account ? (
-              <AccountCard
-                key={keyOf(u)}
-                usage={u}
+          {bySubscription(shown).map(({ shown: u, accounts }) =>
+            accounts.length ? (
+              <Subscription
+                key={u.profileId}
+                shown={u}
+                accounts={accounts}
+                sub={subs?.find((s) => s.profileIds.includes(u.profileId)) ?? null}
                 now={now}
-                action={
-                  <button
-                    type="button"
-                    className="btn-ghost small usage-switch"
-                    disabled={!!switching || busy}
-                    title={busy ? "有 Claude 会话正在进行，等它结束（或停止）后再切换" : `切换到「${u.account.label}」：之后 Claude 订阅的会话都用这个账号`}
-                    onClick={() => void switchTo(u)}
-                    data-testid="usage-switch"
-                  >
-                    {switching === u.account.id ? "切换中…" : "切换"}
-                  </button>
-                }
+                open={unfolded.includes(u.profileId)}
+                switching={switching}
+                error={switchError?.profileId === u.profileId ? switchError.text : null}
+                onToggle={() => toggleAccounts(u.profileId)}
+                onSwitch={(x) => void switchTo(x)}
               />
             ) : (
-              <UsageAccount key={keyOf(u)} usage={u} now={now}>
+              <UsageAccount key={u.profileId} usage={u} now={now} showAge>
                 {u.profileId === "gemini-antigravity" && <div className="usage-win-line" data-testid="gemini-token-usage" title="AG 与本机 Antigravity 已记录的 Gemini Token，含换号前保存的用量；与 Google 账号额度分开。">
                   <span>本机 Gemini Token</span><b className="usage-left">{geminiDays.length ? (tokenOn ? fmtTokens(geminiTokens) : "***") : device.error ?? (device.stats ? "暂无记录" : "读取中…")}</b>
                 </div>}
               </UsageAccount>
             ),
           )}
-          {accounts.length > 1 && busy && <span className="usage-note">有 Claude 会话正在进行，结束（或停止）后才能切换。</span>}
-          {switchError && (
-            <span className="usage-note error" role="alert">
-              {switchError}
-            </span>
-          )}
-          <button type="button" className="link-btn" onClick={() => load(true)} disabled={loading}>
-            {loading ? "正在读取…" : "刷新"}
-          </button>
+          <div className="usage-tools">
+            <button type="button" className="link-btn" onClick={() => load(true)} disabled={loading} title="再读一次各账号的额度（Gemini 的账号要跑 agy，几秒）">
+              {loading ? "正在读取…" : "刷新"}
+            </button>
+          </div>
         </div>
       )}
       <button type="button" className="usage-toggle" aria-expanded={open} onClick={toggle} title={open ? "收起额度与用量" : "展开额度与用量"}>
@@ -188,8 +262,8 @@ export function UsageFooter({ link, live, sessions = [] }: { link: HostLink; liv
         <span className="usage-peaks">
           {shown.filter((u) => !u.account || u.account.current).map((u) => {
             // What is left of the tightest window (2026-11-13, the user: 折叠后显示当前账号余量); every window in the tip.
-            const p = peak(u);
-            const tip = [u.account ? `${u.label} · ${u.account.label}` : u.label, ...u.windows.map((w) => `${w.label} ${leftText(w.usedPercent)}${w.resetsAt ? ` · ${resetIn(w.resetsAt)} 后重置` : ""}`)].join("\n");
+            const p = peak(u, u.windows, now);
+            const tip = [u.account ? `${u.label} · ${u.account.label}` : u.label, ...u.windows.map((w) => windowText(w, now))].join("\n");
             return (
               <span key={keyOf(u)} className={p !== null && p >= 80 ? "hot" : undefined} title={tip} data-testid="usage-peak">
                 {u.label} {p === null ? "—" : `${p >= 80 ? "! " : ""}${leftText(p)}`}
@@ -203,98 +277,150 @@ export function UsageFooter({ link, live, sessions = [] }: { link: HostLink; liv
 }
 
 /**
- * One of the Claude subscription's accounts in the open list (方案 A, 2026-11-13): the person's name for it and, under
- * it, its name and plan at Claude; its windows side by side — the bar, what is left, when it resets. The one in use is
- * tinted and says so instead of `action` (切换).
+ * A subscription with several accounts (额度栏 A): as one account shows, plus 「N 个账号」; open, the account in use named,
+ * and a row per account to switch with. `sub` null: a Host older than this window (no sign-in states, no staying sessions).
  */
-function AccountCard({ usage: u, now, action }: { usage: AccountUsage; now: Date; action: ReactNode }) {
+function Subscription({ shown: u, accounts, sub, now, open, switching, error, onToggle, onSwitch }: { shown: AccountUsage; accounts: AccountUsage[]; sub: SubscriptionAccounts | null; now: Date; open: boolean; switching: string | null; error: string | null; onToggle(): void; onSwitch(u: AccountUsage): void }) {
   const a = u.account!;
-  const who = [a.name && a.name !== a.label ? a.name : null, a.plan].filter(Boolean).join(" · ");
+  const who = (x: NonNullable<AccountUsage["account"]>) => [...new Set([x.label, x.name, x.email, x.plan].filter(Boolean))].join(" · ");
+  const row = (id: string) => sub?.accounts.find((r) => r.id === id);
+  // The rows keep their places over a switch (withAccounts puts the one in use first).
+  const rows = sub ? sub.accounts.flatMap((r) => accounts.find((x) => x.account!.id === r.id) ?? []) : accounts;
+  const needsSignIn = (id: string) => row(id)?.signIn === "signed-out" || row(id)?.signIn === "unusable";
   return (
-    <div className={a.current ? "usage-card current" : "usage-card"} data-testid="usage-account" data-account={a.id} data-current={a.current ? "1" : "0"}>
-      <div className="usage-card-head">
-        <b className="usage-card-name" title={a.email ? `${a.label} · ${a.email}` : a.label}>
-          {a.label}
-        </b>
-        {a.current ? <span className="usage-card-tag">✓ 正在使用</span> : action}
-      </div>
-      {who && (
-        <span className="usage-card-who" title={[a.name, a.email, a.plan].filter(Boolean).join(" · ")} data-testid="usage-account-who">
-          {who}
-        </span>
-      )}
-      {u.windows.length > 0 && (
-        <div className="usage-card-grid" style={{ gridTemplateColumns: `repeat(${u.windows.length}, minmax(0, 1fr))` }}>
-          {u.windows.map((w) => {
-            const used = w.usedPercent;
-            const hot = used !== null && used >= 80;
+    <div className="usage-sub" data-testid="usage-sub" data-profile={u.profileId} data-open={open ? "1" : "0"}>
+      <UsageAccount
+        usage={u}
+        now={now}
+        showAge
+        head={
+          <button type="button" className="usage-sub-toggle" aria-expanded={open} onClick={onToggle} title={open ? "收起账号" : `正在用：${a.label}。展开可以切换账号`} data-testid="usage-sub-toggle">
+            {open ? "收起 ▾" : `${accounts.length} 个账号 ▸`}
+          </button>
+        }
+        who={
+          open && (
+            <div className="usage-sub-who" title={who(a)} data-testid="usage-sub-who">
+              <span className="usage-now">当前</span>
+              <b>{a.label}</b>
+            </div>
+          )
+        }
+      >
+        {stayingLines(sub?.staying ?? [], (id) => row(id)?.label ?? "旧账号").map((line) => (
+          <span key={line} className="usage-note wait" data-testid="usage-staying">
+            ◐ {line}
+          </span>
+        ))}
+        {error && (
+          <span className="usage-note error" role="alert">
+            {error}
+          </span>
+        )}
+      </UsageAccount>
+      {open && (
+        <div className="usage-opts" role="group" aria-label={`切换 ${u.label} 账号`}>
+          <span className="usage-opts-head">切换账号</span>
+          {rows.map((x) => {
+            const acct = x.account!;
+            const signIn = needsSignIn(acct.id);
+            const p = peak(x, x.windows, now);
+            const hot = p !== null && p >= 80;
+            const tip = [who(acct), ...x.windows.map((w) => windowText(w, now)), ...(x.note ? [x.note] : []), signIn ? "点一下去 设置 → 模型 登录" : ""].filter(Boolean).join("\n");
             return (
-              <div key={w.label} className="usage-cell" data-testid="usage-window">
-                <span className="usage-cell-label" title={w.label}>
-                  {w.label}
+              <button
+                key={acct.id}
+                type="button"
+                className={acct.current ? "usage-opt current" : "usage-opt"}
+                aria-current={acct.current || undefined}
+                disabled={!!switching && !acct.current}
+                title={tip}
+                onClick={() => (signIn ? openAccountSettings(x.profileId) : acct.current ? undefined : onSwitch(x))}
+                data-testid="usage-opt"
+                data-account={acct.id}
+                data-current={acct.current ? "1" : "0"}
+              >
+                <span className="usage-opt-mark" aria-hidden="true">
+                  {acct.current ? "●" : "○"}
                 </span>
-                <div className="usage-bar" aria-label={used === null ? `${w.label} 用量未知` : `${w.label} 已用 ${used}%`}>
-                  {used !== null && <span className={hot ? "hot" : undefined} style={{ width: `${Math.min(100, used)}%` }} />}
-                </div>
-                <span className={hot ? "usage-cell-left hot" : "usage-cell-left"} title={used === null ? "账号没有告诉用了多少" : `已用 ${used}%`}>
-                  {hot ? "! " : ""}
-                  {leftText(used)}
-                </span>
-                {w.resetsAt && (
-                  <span className="usage-cell-reset" title={`${new Date(w.resetsAt).toLocaleString()} 重置`} data-testid="usage-reset">
-                    {resetIn(w.resetsAt, now)}
-                  </span>
-                )}
-              </div>
+                <span className="usage-opt-name">{acct.label}</span>
+                {signIn ? <span className="usage-opt-left hot">{row(acct.id)?.signIn === "unusable" ? "! 用不了" : "! 没登录"}</span> : <span className={hot ? "usage-opt-left hot" : "usage-opt-left"}>{`${hot ? "! " : ""}${leftText(p)}`}</span>}
+                <span className="usage-opt-act">{acct.current ? <span className="usage-now">当前</span> : signIn ? "去登录" : switching === acct.id ? "切换中" : "切换"}</span>
+              </button>
             );
           })}
         </div>
       )}
-      {u.note && <span className="usage-note">{u.note}</span>}
     </div>
   );
 }
 
-/** One subscription account in the open list: its windows (what is left, when it resets); `action`: 切换. Also the 远程 line's (RemoteBanner). */
-export function UsageAccount({ usage: u, now, action, children }: { usage: AccountUsage; now: Date; action?: ReactNode; children?: ReactNode }) {
-  const other = !!u.account && !u.account.current;
+/** 设置 → 模型, on the subscription's channel (its accounts are there). */
+function openAccountSettings(profileId: string) {
+  showModelChannel(profileId);
+  window.dispatchEvent(new CustomEvent(OPEN_SETTINGS_EVENT, { detail: "models" }));
+}
+
+/** A window whose reset went by: what was read before it. */
+const resetTitle = (w: UsageWindow) => `${w.resetsAt ? new Date(w.resetsAt).toLocaleString() : ""} 已重置；之前读到${w.usedPercent === null ? "的用量未知" : `已用 ${w.usedPercent}%`}，等下次读取更新`;
+
+/** "32 分钟前读的" under an account read long ago (readAgo). */
+function AgeNote({ usage: u, now }: { usage: AccountUsage; now: Date }) {
+  const ago = readAgo(u.updatedAt, now);
+  return ago ? (
+    <span className="usage-note" title={u.updatedAt ? `${new Date(u.updatedAt).toLocaleString()} 读的` : undefined} data-testid="usage-age">
+      {ago}
+    </span>
+  ) : null;
+}
+
+/**
+ * One subscription in the open list: its windows (what is left, when it resets). Also the 远程 line's (RemoteBanner, which
+ * says how old its numbers are itself). `showAge`: 「N 分钟前读的」 when read long ago; `head` beside the name, `who` above
+ * the windows and `children` under them: 多账号's (Subscription).
+ */
+export function UsageAccount({ usage: u, now, showAge, head, who, children }: { usage: AccountUsage; now: Date; showAge?: boolean; head?: ReactNode; who?: ReactNode; children?: ReactNode }) {
   return (
-    <div className={other ? "usage-acct other" : "usage-acct"} data-testid="usage-account" data-account={u.account?.id} data-current={u.account ? (u.account.current ? "1" : "0") : undefined}>
-      <b className="usage-acct-name" title={u.account ? `${u.label} · ${u.account.label}` : u.label}>
-        {other ? u.account!.label : u.label}
-      </b>
+    <div className="usage-acct" data-testid="usage-account" data-account={u.account?.id} data-current={u.account ? (u.account.current ? "1" : "0") : undefined}>
+      <div className="usage-acct-head">
+        <b className="usage-acct-name" title={u.account ? `${u.label} · ${u.account.label}` : u.label}>
+          {u.label}
+        </b>
+        {head}
+      </div>
       <div className="usage-acct-body">
-        {u.account && (
-          <div className="usage-win-line usage-acct-who">
-            <span className="usage-acct-label" title={u.account.label}>
-              {u.account.current ? `✓ 正在使用 · ${u.account.label}` : "○ 未使用"}
-            </span>
-            {action}
-          </div>
-        )}
+        {who}
         {u.windows.map((w) => {
-          const used = w.usedPercent;
+          const reset = afterReset(w, now);
+          const used = reset ? null : w.usedPercent;
           return (
             <div key={w.label} className="usage-win" data-testid="usage-window">
               <div className="usage-win-line">
                 <span>{w.label}</span>
-                <span className="usage-left" title={used === null ? "账号没有告诉用了多少" : `已用 ${used}%`}>
-                  {used === null ? "剩 —" : `剩 ${Math.max(0, 100 - used)}%`}
-                </span>
-                {w.resetsAt && (
+                {reset ? (
+                  <span className="usage-left" title={resetTitle(w)}>
+                    已重置
+                  </span>
+                ) : (
+                  <span className="usage-left" title={used === null ? "账号没有告诉用了多少" : `已用 ${used}%`}>
+                    {used === null ? "剩 —" : `剩 ${Math.max(0, 100 - used)}%`}
+                  </span>
+                )}
+                {w.resetsAt && !reset && (
                   <span className="usage-reset" title={`${new Date(w.resetsAt).toLocaleString()} 重置`} data-testid="usage-reset">
                     <IconClock />
                     {resetIn(w.resetsAt, now)}
                   </span>
                 )}
               </div>
-              <div className="usage-bar" aria-label={used === null ? `${w.label} 用量未知` : `${w.label} 已用 ${used}%`}>
+              <div className="usage-bar" aria-label={reset ? `${w.label} 已重置` : used === null ? `${w.label} 用量未知` : `${w.label} 已用 ${used}%`}>
                 {used !== null && <span className={used >= 80 ? "hot" : undefined} style={{ width: `${Math.min(100, used)}%` }} />}
               </div>
             </div>
           );
         })}
         {u.note && <span className="usage-note">{u.note}</span>}
+        {showAge && <AgeNote usage={u} now={now} />}
         {children}
       </div>
     </div>

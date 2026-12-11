@@ -283,17 +283,25 @@ export class CoworkBoard {
     if (typeof card !== "string" || !ID_RE.test(card)) throw new RelayError("bad_request", "卡片编号不对");
     const it = this.item(coworkId, card);
     if (!it) throw new RelayError("not_found", "没有这张卡");
-    const held = this.lockOf(coworkId, card);
+    if (on && it.deleted) throw new RelayError("conflict", "这张卡已经删了");
+    return this.hold(coworkId, name, card, on, (by) => `${by} 正在写这张卡`);
+  }
+
+  /**
+   * Take, renew or let go of a lock by key (a card's id, or a 事项's 「place:<id>」 / 「edit:<id>」, 2026-11-25): the same
+   * map, time-out, sweep and release on disconnect. Held by someone else: 409 saying who (with the lock).
+   */
+  hold(coworkId: string, name: string, key: string, on: boolean, busy: (by: string) => string): BoardLock | null {
+    const held = this.lockOf(coworkId, key);
     if (!on) {
-      if (held?.by === name) this.locks.get(coworkId)?.delete(card);
-      return this.lockOf(coworkId, card);
+      if (held?.by === name) this.locks.get(coworkId)?.delete(key);
+      return this.lockOf(coworkId, key);
     }
-    if (it.deleted) throw new RelayError("conflict", "这张卡已经删了");
-    if (held && held.by !== name) throw new RelayError("conflict", `${held.by} 正在写这张卡`);
+    if (held && held.by !== name) throw new RelayError("conflict", busy(held.by), { lock: held });
     const m = this.locks.get(coworkId) ?? new Map();
-    m.set(card, { by: name, until: this.now() + BOARD_LOCK_MS });
+    m.set(key, { by: name, until: this.now() + BOARD_LOCK_MS });
     this.locks.set(coworkId, m);
-    return this.lockOf(coworkId, card);
+    return this.lockOf(coworkId, key);
   }
 
   /** Locks that ran out (each let go once): the service pushes them. */
@@ -474,10 +482,12 @@ export class CoworkBoard {
     checkSession: (threadId: string) => boolean,
   ): { items: string[]; changes: BoardChange[]; undoOf?: number; conflict?: boolean; big?: Array<BoardBigChange["kind"]> } | null {
     const at = this.now();
+    // A 事项's id: its card is drawn by the clients, not kept here (2026-11-25); only people drag it, through the 事项.
+    const notCard = (id: string) => (checkSession(id) ? "事项卡不是白板上存的卡：位置只由人拖（拖事项卡），状态和字段改事项本身" : null);
     const live = (id: unknown, what = "这张卡"): BoardItem => {
       if (typeof id !== "string" || !ID_RE.test(id)) throw new Reject("bad", "卡片编号不对");
       const it = this.item(coworkId, id);
-      if (!it) throw new Reject("missing", `没有${what}：${id}`);
+      if (!it) throw new Reject("missing", notCard(id) ?? `没有${what}：${id}`);
       if (it.deleted) throw new Reject("deleted", `${what}已经删了（可以在「最近删除」里找回）`);
       return it;
     };
@@ -591,7 +601,7 @@ export class CoworkBoard {
       case "delete": {
         if (typeof o.id !== "string" || !ID_RE.test(o.id)) throw new Reject("bad", "卡片编号不对");
         const it = this.item(coworkId, o.id);
-        if (!it) throw new Reject("missing", `没有这张卡：${o.id}`);
+        if (!it) throw new Reject("missing", notCard(String(o.id)) ?? `没有这张卡：${o.id}`);
         if (it.deleted) return null;
         const lock = lockedFor(it.id);
         if (lock) throw new Reject("locked", `${lock.by} 正在写这张卡，等他写完再删`, lock.by);
@@ -603,7 +613,7 @@ export class CoworkBoard {
       case "restore": {
         if (typeof o.id !== "string" || !ID_RE.test(o.id)) throw new Reject("bad", "卡片编号不对");
         const it = this.item(coworkId, o.id);
-        if (!it) throw new Reject("missing", `没有这张卡：${o.id}`);
+        if (!it) throw new Reject("missing", notCard(String(o.id)) ?? `没有这张卡：${o.id}`);
         if (!it.deleted) return null;
         Object.assign(it, { deleted: false, deletedBy: null, deletedAt: null });
         stamp(it);

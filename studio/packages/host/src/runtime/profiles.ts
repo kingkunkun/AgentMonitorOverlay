@@ -53,7 +53,14 @@ export const BUILTIN_PROFILES: readonly ModelProfile[] = [
   { id: "dsh-deepseek", label: "DeepSeek", runtime: "dsh", provider: "deepseek-official", model: null, credentialId: "deepseek-v4" },
   { id: "gemini-antigravity", label: "Gemini", runtime: "gemini", provider: null, model: null },
   { id: "gemini-default", label: "Gemini CLI（旧版）", runtime: "gemini", provider: null, model: null },
+  // Gemini on Google's Antigravity CLI (2026-11-24, plans/agy.md), on the person's own Google sign-in in agy; shown as
+  // 「Antigravity · Gemini」. Always there since 2026-12-09 (R5-18; before, only behind its 测试功能): without agy it is
+  // listed as unavailable, as DSH and Claude are (host-process.ts, agyUnavailable).
+  { id: "agy-gemini", label: "Gemini", runtime: "agy", provider: "google", model: null },
 ];
+
+/** The built-in Gemini profile. */
+export const AGY_PROFILE_ID = "agy-gemini";
 
 /** Built-in profiles whose site tells the balance (设置 → 模型, 左下角额度). */
 export const BUILTIN_BALANCES: Record<string, { baseUrl: string; config: BalanceConfig }> = {

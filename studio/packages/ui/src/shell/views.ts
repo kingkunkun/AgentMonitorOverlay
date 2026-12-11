@@ -10,25 +10,34 @@ import type { ReadPlace } from "../task/readPlace.js";
 // `nav` changes when Focus asks for a session, so an already open task page re-opens on that session.
 // `back`: the page the new-task or task page was opened from, where its "←" returns (the board when absent).
 export type View =
+  /** 任务列表 (2026-12-01): the home page. */
+  | { kind: "list" }
   | { kind: "board" }
   | { kind: "company"; tab: "rooms" | "agents" | "org" | "work"; roomId?: string; agentId?: string }
   /** `callout`: a question on the canvas to open (from Focus, 画布审阅 2026-10-27); `nav` changes with each ask. */
   | { kind: "canvas"; callout?: string; nav?: number }
   /** 全景 (设置 → 测试功能, 2026-11-01): the topic in scope as a tilted map, one lane per task. */
   | { kind: "panorama" }
-  /** `remote` (远程创建, 2026-10-29): opened in 「在别的设备上」 with that device picked. */
-  | { kind: "new"; topicId?: string; back?: View; remote?: { account: string; device: string } }
+  /** 工作台 (设置 → 测试功能, 2026-12-02, plans/desk.md): the 工作台主控's page and conversation. */
+  | { kind: "desk" }
+  /** 小队页 (R4-2, 2026-12-07): `sessionId` the one whose conversation shows, else the 领队; "" when there is none yet. */
+  | { kind: "squad"; squadId: string; sessionId?: string; nav?: number; passage?: Passage; scroll?: ReadPlace }
+  /** `remote` (远程创建, 2026-10-29): opened in 「在别的设备上」 with that device picked. `desk`: opened in its 「工作台」 tab. `squad`: with 「小队」 picked. */
+  | { kind: "new"; topicId?: string; back?: View; remote?: { account: string; device: string }; desk?: boolean; squad?: boolean }
   /**
    * `created`: opened right after the task was made (its session list starts folded). `passage`: a bookmarked passage
    * of `sessionId` to scroll to and flash (书签). `scroll`: where its conversation was read (后退 back to it).
    */
   | { kind: "task"; taskId: string; sessionId?: string; nav?: number; back?: View; created?: boolean; passage?: Passage; scroll?: ReadPlace };
 
-const BACK_LABEL: Partial<Record<View["kind"], string>> = { board: "看板", canvas: "画布", panorama: "全景", company: "Agent 工作台" };
+const BACK_LABEL: Partial<Record<View["kind"], string>> = { list: "列表", board: "看板", canvas: "画布", panorama: "全景", desk: "工作台", squad: "小队", company: "Agent 工作台" };
 
-/** Where a page's "←" goes and what it says: the page it came from when that is the board, a canvas or 全景, else the board. */
+/** The home page (the timeline board). */
+export const HOME: View = { kind: "board" };
+
+/** Where a page's "←" goes and what it says: the page it came from when that is a known view, else the board. */
 export function backTo(back: View | undefined): { view: View; label: string } {
-  return back && BACK_LABEL[back.kind] ? { view: back, label: BACK_LABEL[back.kind]! } : { view: { kind: "board" }, label: "看板" };
+  return back && BACK_LABEL[back.kind] ? { view: back, label: BACK_LABEL[back.kind]! } : { view: HOME, label: "看板" };
 }
 
 /**
@@ -37,7 +46,7 @@ export function backTo(back: View | undefined): { view: View; label: string } {
  */
 export function withOrigin(next: View, current: View): View {
   if ((next.kind !== "task" && next.kind !== "new") || next.back) return next;
-  const origin = current.kind === "board" || current.kind === "canvas" || current.kind === "panorama" || current.kind === "company" ? current : current.kind === "task" || current.kind === "new" ? current.back : undefined;
+  const origin = current.kind === "list" || current.kind === "board" || current.kind === "canvas" || current.kind === "panorama" || current.kind === "desk" || current.kind === "squad" || current.kind === "company" ? current : current.kind === "task" || current.kind === "new" ? current.back : undefined;
   return origin ? { ...next, back: origin } : next;
 }
 
@@ -62,6 +71,8 @@ export interface ViewContext {
   /** Features being tried out that are turned on (设置 → 测试功能). */
   experimental: readonly ExperimentalFeature[];
   setView(view: View): void;
+  /** The page is the one in front; false only for a kept one (ViewDef.keep) while another page is. */
+  front: boolean;
 }
 
 export interface ViewDef<K extends View["kind"] = View["kind"]> {
@@ -71,7 +82,19 @@ export interface ViewDef<K extends View["kind"] = View["kind"]> {
   /** The feature being tried out it belongs to: there only while that is turned on (设置 → 测试功能). */
   experimental?: ExperimentalFeature;
   /** A tab in the top bar: the view it opens in this scope, or null when it does not apply there. */
-  tab?: { label: string; open(scope: Scope): View | null; /** Other views during which the tab shows as current. */ alsoFor?: View["kind"][] };
+  tab?: {
+    label: string;
+    open(scope: Scope): View | null;
+    /** Other views during which the tab shows as current. */
+    alsoFor?: View["kind"][];
+    /** A number beside the label (待我处理: what waits), none when 0. */
+    count?(data: AppData): number;
+  };
+  /**
+   * Once opened it stays mounted, hidden behind the other pages, until its feature is turned off (工作台, R3-21 A, the
+   * user 12-05: 开过就一直留着): coming back shows it at once, as it was left. Its `ctx.front` says whether it is in front.
+   */
+  keep?: true;
   render(view: Extract<View, { kind: K }>, ctx: ViewContext): ReactNode;
 }
 

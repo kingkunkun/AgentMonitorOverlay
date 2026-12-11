@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode, type SetStateAction } from "react";
+import { ApprovalRulesContext, useApprovalRulesApi } from "../chat/ApprovalRules.js";
 import { readSessionDraft, SESSION_DRAFTS_KEY, writeSessionDraft } from "./sessionDraft.js";
 import type { Annotation, ApprovalDecision, DecisionRequest, ModelProfile, Session, SessionItem, SessionPreset, SlashCommand, SubsessionNote, SubsessionSetup, Task, Workspace } from "@amo-studio/protocol";
 import { call, copyText, HostApiError, type HostLink } from "../host/client.js";
@@ -12,7 +13,10 @@ import type { TranslationTarget } from "@amo-studio/protocol";
 import { ReplyNav } from "./ReplyNav.js";
 import { navHistory } from "../shell/navHistory.js";
 import { FindBar } from "../gitreview/FindBar.js";
-import { Transcript, type DeliveryAction } from "../chat/Transcript.js";
+import { AlsoReadContext, DrawnAsContext, Transcript, type DeliveryAction } from "../chat/Transcript.js";
+import { LeadFeed, type LeadTalkView } from "../squads/LeadFeed.js";
+import { toldId } from "../squads/leadTalk.js";
+import { ToldCard } from "../squads/LeadWords.js";
 import { SubagentStatusContext } from "../chat/ProcessRows.js";
 import { useScrollOnSend, useTranscriptView } from "../chat/prefs.js";
 import { IconArrowDown, IconArrowUp, IconStop } from "../chat/icons.js";
@@ -36,11 +40,13 @@ import { WakeBar } from "../chat/WakeBar.js";
 import { ContextHint } from "../chat/ContextHint.js";
 import { QuestionSeatContext } from "../chat/questions/QuestionRecord.js";
 import { AnnotationBubble, contentRect, SelectionBar, type BubbleTarget, type ContentRect } from "../review/AnnotationBubble.js";
+import { ActionMenu } from "../lib/ActionMenu.js";
 import { annotationAt, annotationRect, flashAnnotation, highlightsSupported, useAnnotationHighlights } from "../review/highlights.js";
 import { READ_HERE_EVENT } from "../lib/scrollPin.js";
 import { checkDrawnAfterSend } from "../chat/drawnCheck.js";
-import { readPlaceOf, restoreReadPlace, type ReadPlace } from "./readPlace.js";
-import { unansweredPrompt } from "./takeBack.js";
+import { keepInView, readPlaceOf, restoreReadPlace, staysInView, type ReadPlace } from "./readPlace.js";
+import { typedText, unansweredPrompt } from "./takeBack.js";
+import type { OrStartOver } from "./useStartOver.js";
 import type { AnnotationRefs } from "../review/annotationRefs.js";
 import { pendingQuestion } from "../chat/questions/flow.js";
 import { SlashMenu, useSlashCommands } from "../chat/cli/SlashMenu.js";
@@ -52,6 +58,7 @@ import { awaitsPerson, useMarkSessionSeen, useSessionSeen } from "../lib/session
 import { cameFromFocus, forgetFocusJump } from "../lib/focusJump.js";
 import { TurnStartHint, useTurnStartHint } from "./TurnStartHint.js";
 import { useAnnotationMarks } from "./annotationMarks.js";
+import { composerCan, runningWords } from "./sessionCan.js";
 import { AnnotationRefChips, ComposerStats, composerPlaceholder } from "./ThreadParts.js";
 import { useReviewProgress, type ReviewView } from "../chat/ReviewProgress.js";
 
@@ -94,13 +101,18 @@ interface ThreadProps {
   onContinued?(session: Session): void;
   /** `attachments`: ids of uploaded images sent along; `now`: 立即发送 (Ctrl+Enter while it works, 2026-11-02). */
   /** `subsessions`: the 子会话设定 the message names (2026-11-05). */
-  onSend(text: string, attachments: string[], now?: boolean, subsessions?: SubsessionSetup[]): Promise<boolean>;
+  /** `asking`: a question to the person came up before it can go (R4-16): they may take their time. */
+  onSend(text: string, attachments: string[], now?: boolean, subsessions?: SubsessionSetup[], asking?: () => void): Promise<boolean>;
+  orStartOver: OrStartOver;
   onInterrupt(): void;
-  /** 立即发送 a waiting message / 重新发送 one never read (the buttons under it). */
-  onDelivery?(itemId: string, action: DeliveryAction): void;
+  /** 立即发送 a waiting message / 重新发送 one never read / 撤回 a waiting one (the buttons under it); true once done. */
+  onDelivery?(itemId: string, action: DeliveryAction): Promise<boolean> | void;
+  /** 撤回 under the person's waiting messages (R3-5): not for Codex; greyed with `withdrawOff` on an older remote computer. */
+  canWithdraw?: boolean;
+  withdrawOff?: string;
   /** 分支 from a turn (the icon under its reply); absent where the session cannot be forked. */
   onFork?(turnId: string): void;
-  /** 远程分支 (2026-11-12): a copy's runtime on the other computer, and why its 分支 is greyed (Transcript's). */
+  /** The runtime it really runs on (a copy's, on the other computer; absent: not known); why a copy's 分支 is greyed (远程分支 2026-11-12, Transcript's). */
   forkRuntime?: Session["runtime"];
   forkOff?: string;
   /** 立即发送 greyed on a remote task's copy, and why (2026-11-12; Transcript's). */
@@ -121,7 +133,7 @@ interface ThreadProps {
   shortView?: boolean;
   /** Annotating in place (the bubble by the selection): resolve true once saved. */
   onSaveAnnotation(anchor: SelectionAnchor, note: string): Promise<boolean>;
-  /** 书签 (2026-10-19) on the selection bar: the selected passage under the session's topic. */
+  /** 书签 (2026-10-19): 加书签 on a right click on the selection (only there since 2026-12-02, no longer on the bar): the selected passage under the session's topic. */
   onBookmark?(anchor: SelectionAnchor): void;
   /** 后退 back to this session: where it had been read (readPlace), restored once its messages are in. */
   initialScroll?: ReadPlace;
@@ -133,6 +145,15 @@ interface ThreadProps {
   onError?(text: string): void;
   /** Open decisions of this session (AMO decision_request), answered in the question popup. */
   decisions?: readonly DecisionRequest[];
+  /** Over the composer, with `decisions` among what it lists (a 领队's, squads/LeadDock): they do not pop up over the conversation then. */
+  askDock?: ReactNode;
+  /** Over the composer, after the questions: the 知会 (collab/Notices). */
+  notices?: ReactNode;
+  /** A 领队's: its 队员's turns are in 小队动态 over the conversation (squads/LeadFeed), unless 全部按时间看. */
+  leadTalk?: LeadTalkView | null;
+  onSquadJump?(sessionId: string): void;
+  /** Under the last turn (a 领队's 小结, squads/LeadWords). */
+  afterChat?: ReactNode;
   /**
    * 远程 (step 2): the session is a copy of one on another computer. `blocked`: why nothing can be sent or answered now
    * (that computer is away: the draft stays, the send button greys); `revoked`: the grant is gone, read only.
@@ -141,8 +162,14 @@ interface ThreadProps {
 }
 
 
+const NO_DECISIONS: readonly DecisionRequest[] = [];
+
 /** Conversation of one session plus its composer. */
-export function Thread({ link, presets, session, firstMessage, profile, profiles = [], subsessionNotes = [], tasks = [], sessions = [], projects, items, annotations, annotationRefs, model, busy, onApprove, onJump, onContinued, onSend, onInterrupt, onDelivery, onFork, forkRuntime, forkOff, sendNowOff, typingHold = false, reviewProgress = false, cover, composerAway, shortView = false, onSaveAnnotation, onEditAnnotation, onDeleteAnnotation, onBookmark, initialScroll, atPassage = false, onError, decisions = [], remote }: ThreadProps) {
+export function Thread({ link, orStartOver, presets, session, firstMessage, profile, profiles = [], subsessionNotes = [], tasks = [], sessions = [], projects, items, annotations, annotationRefs, model, busy, onApprove, onJump, onContinued, onSend, onInterrupt, onDelivery, canWithdraw = false, withdrawOff, onFork, forkRuntime, forkOff, sendNowOff, typingHold = false, reviewProgress = false, cover, composerAway, shortView = false, onSaveAnnotation, onEditAnnotation, onDeleteAnnotation, onBookmark, initialScroll, atPassage = false, onError, decisions: asksHere = [], askDock, notices, leadTalk = null, onSquadJump, afterChat, remote }: ThreadProps) {
+  const decisions = askDock ? NO_DECISIONS : asksHere;
+  const split = leadTalk && !leadTalk.all ? leadTalk.talk : null;
+  const told = leadTalk?.squad.lead.told;
+  const toldCards = useMemo(() => new Map((told ?? []).map((t): [string, ReactNode] => [toldId(t), <ToldCard key={t.key} told={t} leadId={session?.id ?? ""} />])), [told?.map((t) => `${t.key} ${t.at}`).join("|"), session?.id]); // eslint-disable-line react-hooks/exhaustive-deps -- by content
   const scroller = useRef<HTMLDivElement>(null);
   const composerInput = useRef<HTMLTextAreaElement>(null);
   const stick = useRef(true);
@@ -304,7 +331,7 @@ export function Thread({ link, presets, session, firstMessage, profile, profiles
   // its highlighted passage).
   const [bar, setBar] = useState<{ anchor: SelectionAnchor; at: ContentRect } | null>(null);
   const [bubble, setBubble] = useState<BubbleTarget | null>(null);
-  const [selectionMenu, setSelectionMenu] = useState<{ id: string | null; text: string; x: number; y: number } | null>(null);
+  const [selectionMenu, setSelectionMenu] = useState<{ id: string | null; text: string; anchor: SelectionAnchor | null; x: number; y: number } | null>(null);
   const [translation, setTranslation] = useState<{ id: string | null; source: string; target: TranslationTarget } | null>(null);
   const readTranslation = (source: string, target = readingTarget(source)) => {
     setBar(null); setSelectionMenu(null); setTranslation({ id: sessionId, source, target });
@@ -323,14 +350,18 @@ export function Thread({ link, presets, session, firstMessage, profile, profiles
     return r.width || r.height ? contentRect(el, r) : null;
   };
   const inBubble = (t: EventTarget | null) => t instanceof Element && !!t.closest(".anno-bubble, .sel-bar");
+  /** Whether a point (client coordinates) is on the selected text: on one of its lines, a few pixels' slack. */
+  const onSelection = (x: number, y: number) => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false;
+    return [...sel.getRangeAt(0).getClientRects()].some((r) => x >= r.left - 4 && x <= r.right + 4 && y >= r.top - 2 && y <= r.bottom + 2);
+  };
 
   const sources = new Map(items.filter((i) => i.type === "agent").map((i) => [i.id, (i as { markdown: string }).markdown]));
   // Painted: the unsent ones, and sent ones the next message refers to again; each gets its 追问N mark.
   const shownAnnotations = annotations.filter((a) => !a.sentAt || annotationRefs?.has(a.id));
   useAnnotationHighlights(scroller, shownAnnotations, sources);
   const marks = useAnnotationMarks(scroller, shownAnnotations, annotations);
-  const quoteToDraft = (quote: string) =>
-    setDraft((d) => `${d.trim() ? `${d.trimEnd()}\n\n` : ""}${quote.split("\n").map((l) => `> ${l}`).join("\n")}\n\n`);
 
   // Keep following the bottom while new output arrives, unless the person scrolled up to read. Content also grows
   // without new items (a group opening, a running command's output), so watch its size as well.
@@ -338,7 +369,7 @@ export function Thread({ link, presets, session, firstMessage, profile, profiles
     const el = scroller.current;
     if (el && stick.current) el.scrollTop = el.scrollHeight;
   };
-  useLayoutEffect(toBottom, [items, session?.status]);
+  useLayoutEffect(toBottom, [items, leadTalk?.shown, !!afterChat, session?.status]);
   // 后退 back here: where it had been read, not the end; once the messages are in.
   const restoreTo = useRef(initialScroll);
   // …and the first "a new session: follow its end" below is not for this one.
@@ -351,6 +382,25 @@ export function Thread({ link, presets, session, firstMessage, profile, profiles
     restoreTo.current = undefined;
     setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 40);
   }, [items]);
+  // Between a 领队's chat and 全部按时间看: at the end it stays at the end, else what is read stays where it is.
+  const switching = useRef<{ at: { key: string; top: number } | null } | null>(null);
+  const leadView = leadTalk && {
+    ...leadTalk,
+    setAll: (all: boolean) => {
+      const el = scroller.current;
+      if (el && all !== leadTalk.all) switching.current = { at: stick.current ? null : staysInView(el, all ? null : leadTalk.talk.hidden) };
+      leadTalk.setAll(all);
+    },
+  };
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    const to = switching.current;
+    switching.current = null;
+    if (!el || !to || (to.at && keepInView(el, to.at))) return;
+    stick.current = true;
+    setAtBottom(true);
+    toBottom();
+  }, [leadTalk?.all]);
   // Where it is read, noted for 后退 once a frame while it scrolls.
   const noting = useRef(0);
   useEffect(() => () => cancelAnimationFrame(noting.current), []);
@@ -401,10 +451,13 @@ export function Thread({ link, presets, session, firstMessage, profile, profiles
 
   // A Claude subagent has no conversation of its own; it is followed from its parent session. So is a DSH one
   // (2026-11-06): Studio shows it from DSH's log; messages to it go through its parent (DSH's send_message).
-  const claudeSub = (session?.runtime === "claude" || session?.runtime === "dsh") && session.kind === "sub";
+  const can = composerCan(session, session?.runtime === "remote" ? forkRuntime : session?.runtime);
+  const claudeSub = can.quietSub;
   // 远程 (step 2): a copy of another computer's session — its subagents follow their parent there too, a revoked one is
   // only read, and while that computer is away nothing goes out (what is typed stays).
   const isRemote = session?.runtime === "remote";
+  // 审批规则 (R5-3): on this computer only; a copy's requests are answered by the rules of the computer it runs on.
+  const approvalRules = useApprovalRulesApi(link, session?.id ?? null, isRemote);
   const remoteSub = isRemote && session.kind === "sub";
   const blocked = isRemote ? (remote?.blocked ?? null) : null;
   // The copy's own computer (远程选 MCP, 2026-11-17: the composer's MCP is that one's).
@@ -434,14 +487,14 @@ export function Thread({ link, presets, session, firstMessage, profile, profiles
   useMarkSessionSeen(session);
   // Codex steers the running turn at once; Claude reads it after the next tool call, or as the next turn; DSH only
   // after the turn (stage 17: one prompt at a time).
-  const queues = session?.runtime === "claude" || session?.runtime === "dsh";
+  const running = runningWords(can.reads);
   const placeholder = remoteSub
     ? "子 agent 不能单独接收消息，请在父会话里继续。"
     : blocked
       ? `${blocked}${readOnly ? "" : "（可以先写好）"}`
-      : composerPlaceholder({ readOnly, claudeSub, isRevising, planReview: !!planReview, planWindow: !!openPlan, generating, queues, waitsForTurn: session?.runtime === "dsh" });
+      : composerPlaceholder({ readOnly, claudeSub, isRevising, planReview: !!planReview, planWindow: !!openPlan, generating, running: running.placeholder });
   const stats = useMemo(() => sessionStats(items), [items]);
-  const sendLabel = generating ? (queues ? "排队" : "插话") : "发送";
+  const sendLabel = generating ? running.send : "发送";
   // 立即发送 (2026-11-02): Claude and Codex (a remote copy's computer says what it can); DSH waits for the turn's end.
   const sendsNow = generating && !readOnly && !planReview && !isRevising;
   // 问题 #16 (2026-11-03): 停止 and 立即发送 ask the model to stop, and it can take a few seconds to (a command or a reply
@@ -457,10 +510,24 @@ export function Thread({ link, presets, session, firstMessage, profile, profiles
   // Kept the same between keystrokes, as the Transcript is drawn again only when its props change (2026-10-20).
   const halt = useRef(askHalt);
   halt.current = askHalt;
+  const itemsNow = useRef(items);
+  itemsNow.current = items;
+  const draftTo = useRef(setDraft);
+  draftTo.current = setDraft;
   const deliver = useCallback(
     (itemId: string, action: DeliveryAction) => {
       if (action === "now") halt.current("now");
-      onDelivery?.(itemId, action);
+      const done = onDelivery?.(itemId, action);
+      if (action !== "withdraw" || !done) return done;
+      // 撤回 (R3-5, 2026-12-03, the user: 敲错了能拿回来): the words go back into the composer, ahead of what is there, as 停止's.
+      const it = itemsNow.current.find((x) => x.id === itemId);
+      const back = it?.type === "user" ? typedText(it.text) : "";
+      return done.then((ok) => {
+        if (ok && back) draftTo.current((d) => (d.trim() ? `${back}
+
+${d}` : back));
+        return ok;
+      });
     },
     [onDelivery],
   );
@@ -479,7 +546,7 @@ export function Thread({ link, presets, session, firstMessage, profile, profiles
   }
 
   /** Runs a `/` command: Studio's own here (open the Review window), the rest through the Host. */
-  async function runCommand(command: SlashCommand, args: string): Promise<boolean> {
+  async function runCommand(command: SlashCommand, args: string, asking?: () => void): Promise<boolean> {
     if (!session) return false;
     if (command.local === "open-review") {
       openReview({ workspaceId: session.workspaceId, sessionId: session.id });
@@ -487,8 +554,7 @@ export function Thread({ link, presets, session, firstMessage, profile, profiles
     }
     jumpToEnd();
     try {
-      await call(link, "POST /api/sessions/:id/commands", { id: session.id }, { name: command.name, ...(args ? { args } : {}) });
-      return true;
+      return !!(await orStartOver((over) => call(link, "POST /api/sessions/:id/commands", { id: session.id }, { name: command.name, ...(args ? { args } : {}), ...over }), asking));
     } catch (err) {
       onError?.(err instanceof HostApiError ? err.message : String(err));
       return false;
@@ -498,6 +564,13 @@ export function Thread({ link, presets, session, firstMessage, profile, profiles
   async function send(now = false) {
     const text = draft.trim();
     if (!canSend) return;
+    // While the person is asked, their words are back in the composer; sent after all, they leave it.
+    let asked = false;
+    const asking = () => {
+      asked = true;
+      setDraft((d) => (d.trim() ? d : text));
+    };
+    const sentAfterAll = () => asked && setDraft((d) => (d === text ? "" : d));
     if (isRevising) {
       setDraft("");
       if (!(await revise(text))) setDraft((d) => (d.trim() ? d : text));
@@ -511,7 +584,8 @@ export function Thread({ link, presets, session, firstMessage, profile, profiles
         return;
       }
       setDraft("");
-      if (!(await runCommand(command.command, command.args))) setDraft((d) => (d.trim() ? d : text));
+      if (await runCommand(command.command, command.args, asking)) sentAfterAll();
+      else setDraft((d) => (d.trim() ? d : text));
       return;
     }
     // Clear at once so the next message can be typed while this one is on its way; put it back if sending failed
@@ -537,13 +611,20 @@ export function Thread({ link, presets, session, firstMessage, profile, profiles
       setDraft((d) => (d.trim() ? d : text));
       onError?.(`发出去 ${SEND_GIVE_UP_MS / 1000} 秒了，Host 还没回应：文字放回了输入框。先看一眼对话里有没有这条，没有再发。`);
     }, SEND_GIVE_UP_MS);
-    const ok = await onSend(message, ids, givesWay, setups);
+    const ok = await onSend(message, ids, givesWay, setups, () => {
+      clearTimeout(slow);
+      clearTimeout(giveUp);
+      setSending((cur) => (cur === sid ? null : cur));
+      asking();
+    });
     settled = true;
     clearTimeout(slow);
     clearTimeout(giveUp);
     setSending((cur) => (cur === sid ? null : cur));
-    if (ok) attach.release(sent);
-    else {
+    if (ok) {
+      attach.release(sent);
+      sentAfterAll();
+    } else {
       if (givesWay) setHaltAsked((cur) => (cur?.kind === "now" ? null : cur));
       if (!gaveUp) setDraft((d) => (d.trim() ? d : text));
       attach.restore(sent);
@@ -616,6 +697,7 @@ ${d}` : back));
       )}
       <div className="thread-wrap" data-dragging={dragging || undefined} {...dropTarget}>
         <SessionDecisions decisions={decisions} openId={!readOnly && !nativeQuestionOpen ? decision?.id ?? null : null} onOpen={readOnly ? undefined : openDecision} />
+        {leadView && <LeadFeed key={leadView.squad.lead.sessionId} link={link} view={leadView} sessions={sessions} onJump={onSquadJump ?? onJump} />}
         <ReplyNav scroller={scroller} itemCount={items.length} />
         {/* Ctrl+F finds in the conversation on the page (folded steps are not searched); not while the building covers it. */}
         <FindBar active={!!session && !cover} container={scroller} within=".thread-inner" />
@@ -642,10 +724,12 @@ ${d}` : back));
             if (e.button === 0 && !inBubble(e.target)) setBar(null);
           }}
           onContextMenu={(e) => {
+            if (inBubble(e.target)) return;
             const text = selectedChatText(e.currentTarget, e.target);
-            if (!text) return;
+            const anchor = onBookmark && onSelection(e.clientX, e.clientY) ? readSelection(sources) : null;
+            if (!text && !anchor) return;
             e.preventDefault(); e.stopPropagation(); setBar(null);
-            setSelectionMenu({ id: sessionId, text, x: e.clientX, y: e.clientY });
+            setSelectionMenu({ id: sessionId, text: text || anchor!.quote, anchor, x: e.clientX, y: e.clientY });
           }}
           onMouseUp={(e) => {
             if (inBubble(e.target) || e.button !== 0) return;
@@ -707,9 +791,16 @@ ${d}` : back));
             <AttachLink.Provider value={link}>
               <QuestionSeatContext.Provider value={seat}>
                 {/* A remote session's approvals grey while its computer is away (or the grant is gone): they are checked again there. */}
+                <ApprovalRulesContext.Provider value={approvalRules}>
                 <SubagentStatusContext.Provider value={subagentStatus}>
-                  <Transcript session={session} items={items} annotations={annotations} model={model} busy={busy || !!blocked} view={view} onApprove={onApprove} onJump={onJump} keepTurn={initialScroll?.key} {...(onDelivery && !readOnly && !blocked ? { onDelivery: deliver, ...(sendNowOff ? { sendNowOff } : {}) } : {})} givingWay={halting === "now"} waitsForSubagents={waitsForSubagents} {...(onFork && !readOnly && !blocked ? { onFork, ...(forkRuntime ? { forkRuntime } : {}), ...(forkOff ? { forkOff } : {}) } : {})} {...(review ? { review } : {})} />
+                  <AlsoReadContext.Provider value={split?.also ?? null}>
+                  <DrawnAsContext.Provider value={toldCards}>
+                  <Transcript session={session} items={leadTalk?.shown ?? items} {...(split ? { elsewhere: "领队正在处理队员的消息，在上面的「小队动态」里" } : {})} annotations={annotations} model={model} busy={busy || !!blocked} view={view} onApprove={onApprove} onJump={onJump} keepTurn={switching.current?.at?.key ?? initialScroll?.key} {...(onDelivery && !readOnly && !blocked ? { onDelivery: deliver, canWithdraw, ...(sendNowOff ? { sendNowOff } : {}), ...(withdrawOff ? { withdrawOff } : {}) } : {})} givingWay={halting === "now"} waitsForSubagents={waitsForSubagents} {...(onFork && !readOnly && !blocked ? { onFork, ...(forkRuntime ? { forkRuntime } : {}), ...(forkOff ? { forkOff } : {}) } : {})} {...(review ? { review } : {})} />
+                  </DrawnAsContext.Provider>
+                  </AlsoReadContext.Provider>
+                  {afterChat}
                 </SubagentStatusContext.Provider>
+                </ApprovalRulesContext.Provider>
               </QuestionSeatContext.Provider>
             </AttachLink.Provider>
           </div>
@@ -719,25 +810,11 @@ ${d}` : back));
               onTranslate={() => readTranslation(bar.anchor.quote)}
               scroller={scroller}
               at={bar.at}
-              canQuote={!readOnly}
               onAnnotate={() => {
                 setBubble({ kind: "new", anchor: bar.anchor, at: bar.at });
                 setBar(null);
               }}
-              onQuote={() => {
-                quoteToDraft(bar.anchor.quote);
-                setBar(null);
-              }}
               onCopy={() => void copyText(bar.anchor.quote)}
-              {...(onBookmark
-                ? {
-                    onBookmark: () => {
-                      onBookmark(bar.anchor);
-                      setBar(null);
-                      window.getSelection()?.removeAllRanges();
-                    },
-                  }
-                : {})}
             />
           )}
           {bubble && (
@@ -763,9 +840,14 @@ ${d}` : back));
             />
           )}
         </div>
-        {selectionMenu && selectionMenu.id === sessionId && <ContextMenu at={selectionMenu} label="选中文字" onClose={() => setSelectionMenu(null)}>
+        {selectionMenu && selectionMenu.id === sessionId && <ContextMenu at={selectionMenu} label="选中文字" onClose={() => setSelectionMenu(null)} testId="selection-menu">
           <button type="button" role="menuitem" onClick={() => readTranslation(selectionMenu.text)}>翻译成{targetLabel(readingTarget(selectionMenu.text))}</button>
           <button type="button" role="menuitem" onClick={() => { void copyText(selectionMenu.text); setSelectionMenu(null); }}>复制原文</button>
+          {onBookmark && selectionMenu.anchor && (
+            <button type="button" role="menuitem" title="把选中的这段加到这个专题的书签" onClick={() => { onBookmark(selectionMenu.anchor!); setSelectionMenu(null); window.getSelection()?.removeAllRanges(); }}>
+              加书签
+            </button>
+          )}
         </ContextMenu>}
         {translation && translation.id === sessionId && <TranslationDialog link={link} source={translation.source} initialTarget={translation.target} onClose={() => setTranslation(null)} />}
         {turnStart.shown && <TurnStartHint raised={!atBottom} onJump={turnStart.jump} />}
@@ -822,6 +904,8 @@ ${d}` : back));
               onCancelRevise={() => setRevising(null)}
             />
           )}
+          {!readOnly && askDock}
+          {!readOnly && notices}
           <BackgroundTasks link={link} sessionId={session.id} items={items} readOnly={readOnly || isRemote} onError={(text) => onError?.(text)} />
           {!readOnly && !isRemote && <WakeBar link={link} session={session} />}
           {!readOnly && !isRemote && <ContextHint link={link} session={session} context={stats.context} items={items} busy={generating || compacting} onCompact={() => void runCommand(COMPACT, "")} />}
@@ -882,7 +966,7 @@ ${d}` : back));
                 className="composer-hint"
                 {...(blocked ? { "data-testid": "remote-blocked" } : {})}
                 {...(sending && sending === session?.id && !blocked && !attachHold ? { title: `Host 还没回应这条消息；${SEND_GIVE_UP_MS / 1000} 秒内还没有，文字会放回输入框` } : halting && !blocked && !attachHold ? { title: "模型手上的命令或回复收住可能要几秒，这一轮结束前会一直显示" } : {})}
-              >{blocked || attachHold || (sending && sending === session?.id ? "正在发送…" : "") || (halting === "stop" ? "正在停止…" : halting === "now" ? "正在打断，停下后马上发出…" : "") || (generating && !readOnly && !planReview ? (session?.runtime === "dsh" ? "本轮结束后发出 · Ctrl+Enter 立即发送" : `${sendsNow ? "" : "生成中："}${queues ? "工具调用后或本轮结束后读到" : "发送会插入到当前回合"}${sendsNow ? " · Ctrl+Enter 立即发送" : ""}`) : "")}</span>
+              >{blocked || attachHold || (sending && sending === session?.id ? "正在发送…" : "") || (halting === "stop" ? "正在停止…" : halting === "now" ? "正在打断，停下后马上发出…" : "") || (generating && !readOnly && !planReview ? `${sendsNow ? "" : "生成中："}${running.hint}${sendsNow ? " · Ctrl+Enter 立即发送" : ""}` : "")}</span>
             <div className="chat-bar codex-chat-bar">
               <DraftTranslation key={session.id} link={link} input={composerInput} text={draft} disabled={readOnly || !!sending} onReplace={setDraft} />
               <HashPresetButton link={link} onPick={(text) => setDraft(`${text}${draft.trim() ? `\n\n${draft}` : ""}`)} />
@@ -929,7 +1013,7 @@ ${d}` : back));
                   onClick={() => void send()}
                   disabled={!canSend}
                   aria-label={isRevising ? "发送修改意见" : sendLabel}
-                  title={isRevising ? "把修改意见发给 Claude" : generating ? `${queues ? "排队发送" : "插话发送"}${sendsNow ? "（Ctrl+Enter 立即发送：打断当前这一步）" : ""}` : "发送消息"}
+                  title={isRevising ? "把修改意见发给 Claude" : generating ? `${running.send === "发送" ? "发送" : `${running.send}发送`}${sendsNow ? "（Ctrl+Enter 立即发送：打断当前这一步）" : ""}` : "发送消息"}
                 >
                   <IconArrowUp />
                 </button>
@@ -938,7 +1022,7 @@ ${d}` : back));
             </div>
           </div>
           )}
-          <ComposerStats stats={stats} canCompact={!readOnly && session?.runtime !== "dsh" && !isRemote} busy={generating || compacting} compacting={compacting} onCompact={() => void runCommand(COMPACT, "")} />
+          <ComposerStats stats={stats} canCompact={!readOnly && can.compact} busy={generating || compacting} compacting={compacting} onCompact={() => void runCommand(COMPACT, "")} />
         </div>
       )}
       </div>

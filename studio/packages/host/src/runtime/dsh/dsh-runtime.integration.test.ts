@@ -2,14 +2,17 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { CredentialStatus, DshStatus, ModelProfile, ProfileChoices, Session, SessionItem, StateSnapshot, Task, Workspace } from "@amo-studio/protocol";
+import { splitRoleUpdate, type CredentialStatus, type DshStatus, type HostEvent, type ModelProfile, type ProfileChoices, type Session, type SessionItem, type StateSnapshot, type Task, type Workspace } from "@amo-studio/protocol";
 import { fakeAcpAgent, removeTempDir, TINY_PNG_BASE64 } from "@amo-studio/testkit";
 import { startHost, type RunningHost } from "../../host-process.js";
 import { FakeServers } from "../codex/fake-servers.test-support.js";
 import { StaticCredentialReader } from "../credentials.js";
 import type { FolderAccess } from "./folder-access.js";
-import { AcpError } from "./acp.js";
+import { AcpError } from "../acp.js";
 import { failingMcpOf } from "./dsh-runtime.js";
+import { noteLoaded } from "../../mcp/groups.js";
+import { writeCoworkCards } from "../../core/cowork.js";
+import { GIT_NOTE } from "../../features/permissions/match.js";
 
 // DSH sessions (stage 17) through a whole Host, with the scripted ACP agent standing in for `dsh --profile acp`.
 
@@ -153,6 +156,7 @@ describe("DSH runtime", () => {
     const list = await items(host, s.id);
     expect(list.map((i) => i.type)).toEqual(["user", "turn", "reasoning", "agent"]);
     expect(replies(list)).toEqual(["MOCK-DSH: 你好 [[context: 4321]]"]);
+    expect(list[0]).toMatchObject({ by: { kind: "person" } });
     expect(list.find((i) => i.type === "turn")).toMatchObject({ state: "completed", usage: { context: 4321, contextWindow: 1_000_000 } });
     // Tokens and speed from DSH's own log (ACP has only the context size): 400 output tokens over 2 s.
     await until(() => items(host, s.id), (l) => l.some((i) => i.type === "turn" && !!i.decode));
@@ -161,6 +165,23 @@ describe("DSH runtime", () => {
     await call(host, "POST", `/api/sessions/${s.id}/messages`, { text: "[[env]]" });
     await until(() => items(host, s.id), (l) => replies(l).length === 2);
     expect(replies(await items(host, s.id))[1]).toMatch(/^ENV permission=workspace-write key=yes home=yes /);
+  });
+
+  it("lets through what the person's rules allow; a card waiting for the same is let through when the rule is saved (R5-3)", async () => {
+    const host = await boot();
+    const s = await start(host, "[[ask: git status]]");
+    await until(() => status(host, s.id), (v) => v === "awaiting-approval");
+    const waiting = (await items(host, s.id)).find((i) => i.type === "approval");
+    const proposal = await call<{ parts: Array<{ choices: Array<{ kind: string; text: string }> }> }>(host, "GET", `/api/sessions/${s.id}/approvals/${waiting?.type === "approval" ? waiting.approvalId : ""}/proposal`);
+    expect(proposal.parts).toEqual([{ raw: "git status", choices: [{ kind: "prefix", text: "git status", note: GIT_NOTE }, { kind: "exact", text: "git status", note: GIT_NOTE }] }]);
+    await call(host, "POST", "/api/permissions/rules", { rules: [{ effect: "allow", kind: "prefix", text: "git status", project: null }], approval: { sessionId: s.id, approvalId: waiting?.type === "approval" ? waiting.approvalId : "" } });
+    await idle(host, s.id);
+    await call(host, "POST", `/api/sessions/${s.id}/messages`, { text: "[[ask: git status --short]]" });
+    await until(() => items(host, s.id), (l) => replies(l).length === 2);
+    const approvals = (await items(host, s.id)).filter((i) => i.type === "approval");
+    expect(approvals).toMatchObject([{ state: "accepted" }, { state: "accepted", rules: [{ label: "git status …" }] }]);
+    expect(replies(await items(host, s.id))).toEqual(["DONE git status", "DONE git status --short"]);
+    expect((await call<{ rules: Array<{ used: number }> }>(host, "GET", "/api/permissions")).rules).toMatchObject([{ used: 1 }]);
   });
 
   it("asks before a command leaves the sandbox; allowed it runs, declined it does not", async () => {
@@ -186,10 +207,18 @@ describe("DSH runtime", () => {
 
   it("makes what a DSH goal does by itself after the prompt turns of their own: running meanwhile, one per round, each ended after its reply (问题 #13)", async () => {
     const host = await boot({ dshAutoQuietMs: 400 });
+    // The status at the moment round 1's reply came in (R4-4, 2026-12-07): asked for afterwards, over HTTP, it was idle
+    // again when the machine was busy — the goal ends 400 ms after its last reply.
+    const { store } = host.service;
+    let atRound1: string | undefined;
+    host.service.on("event", (e: HostEvent) => {
+      if (atRound1 || (e.type !== "item.appended" && e.type !== "item.updated" && e.type !== "item.delta")) return;
+      const id = e.type === "item.delta" ? e.sessionId : e.item.sessionId;
+      if (replies(store.listItems(id)).includes("ROUND 1 DONE")) atRound1 = store.getSession(id)!.status;
+    });
     const s = await start(host, "做到底 [[goal: 2]]");
-    await until(() => items(host, s.id), (l) => replies(l).includes("ROUND 1 DONE"));
-    expect(await status(host, s.id)).toBe("running");
     await until(() => items(host, s.id), (l) => replies(l).includes("ROUND 2 DONE"));
+    expect(atRound1).toBe("running");
     await idle(host, s.id);
     const list = await items(host, s.id);
     const turns = list.filter((i) => i.type === "turn");
@@ -219,7 +248,8 @@ describe("DSH runtime", () => {
     await idle(host, s.id);
     list = await items(host, s.id);
     expect(list.filter((i) => i.type === "turn").map((t) => (t.type === "turn" ? t.state : ""))).toEqual(["completed", "interrupted", "completed", "completed", "completed"]);
-  });
+    // About 4 s alone (2026-12-07): over the 5 s default on a busy machine.
+  }, 20_000);
 
   it("queues a message sent while a turn runs (waiting); 停止 ends the turn and the message goes on as the next (2026-11-04)", async () => {
     const host = await boot();
@@ -258,6 +288,53 @@ describe("DSH runtime", () => {
     await until(() => items(host, s.id), (l) => replies(l).length === 2);
     expect(replies(await items(host, s.id))[1]).toContain("NO TOOL canvas_place");
   });
+
+  it("leaves a role card DSH would not take out of the instructions and sends it with a message (R3-30)", async () => {
+    const host = await boot();
+    const s = await start(host, "[[mcp: task_get]]");
+    await idle(host, s.id);
+    const long = `${"规则一条。".repeat(2_200)}卡的最后一句。`;
+    writeCoworkCards(host.service.store, { [s.id]: [{ coworkId: "c1", title: "长", role: "主控", card: long, pending: 0 }] });
+    await call(host, "POST", `/api/sessions/${s.id}/messages`, { text: "[[mcp: task_get]]" });
+    const second = replies(await until(() => items(host, s.id), (l) => replies(l).length === 2))[1]!;
+    expect(second).toContain("完整的一份随消息给你");
+    expect(second).not.toContain("卡的最后一句。");
+    await idle(host, s.id);
+    const sent = async (text: string) => {
+      const n = replies(await items(host, s.id)).length;
+      await call(host, "POST", `/api/sessions/${s.id}/messages`, { text });
+      const list = await until(() => items(host, s.id), (l) => replies(l).length > n);
+      await idle(host, s.id);
+      return splitRoleUpdate(list.filter((i): i is Extract<SessionItem, { type: "user" }> => i.type === "user").at(-1)!.text).update;
+    };
+    expect(await sent("接着做")).toContain("这是你完整的角色卡");
+    expect(await sent("再来")).toBeNull();
+  });
+
+  it("lists AMO's tools by the session's groups; out of date, the idle process is closed and the next message resumes it in one that lists them anew (AMO MCP 瘦身, 2026-11-26)", async () => {
+    const host = await boot();
+    const s = await start(host, "[[mcp: team_members]]");
+    await idle(host, s.id);
+    // A task session without a topic is not given the 中转 tools: amo_tools is how it gets them.
+    expect(replies(await items(host, s.id))[0]).toMatch(/NO TOOL team_members \(tools: .*amo_tools/);
+    const pid = async (n: number) => {
+      await call(host, "POST", `/api/sessions/${s.id}/messages`, { text: "[[pid]]" });
+      const list = await until(() => items(host, s.id), (l) => replies(l).length === n);
+      return replies(list)[n - 1]!;
+    };
+    const first = await pid(2);
+    expect(first).toMatch(/^PID \d+$/);
+    // Up to date: the same process.
+    expect(await pid(3)).toBe(first);
+    noteLoaded(host.service, s.id, ["team"]);
+    const second = await pid(4);
+    expect(second).not.toBe(first);
+    await call(host, "POST", `/api/sessions/${s.id}/messages`, { text: "[[mcp: team_members]]" });
+    const after = await until(() => items(host, s.id), (l) => replies(l).length === 5);
+    expect(replies(after)[4]).toContain("MCP RESULT");
+    // Brought along once: the process stays.
+    expect(await pid(6)).toBe(second);
+  }, 60_000);
 
   it("gives the session's other MCP servers (Studio's and the person's), and a change from its next message", async () => {
     // The person's Claude Code config, in a dir of the test's own (the Host never reads the real ~/.claude.json here).
@@ -602,14 +679,16 @@ describe("DSH runtime", () => {
   it("session_start with write in a folder not set up says so to the agent; set up, it does not (2026-10-23)", async () => {
     const fake = fakeFolders({ ok: true, labelled: false });
     const host = await boot({ dshFolderAccess: fake.folderAccess });
-    const session = await start(host, `[[mcp: session_start {"text":"你好","permission":"write"}]]`);
+    // report: false (2026-11-25, session_start reports by default now): the fake child echoes its first message, which
+    // names this session by its title — the `[[mcp: session_start …]]` line — and its report would start one more.
+    const session = await start(host, `[[mcp: session_start {"text":"你好","permission":"write","report":false}]]`);
     await idle(host, session.id);
     expect(replies(await items(host, session.id)).join("\n")).toMatch(/"sandbox":\s*"这个项目还没为 DSH/);
     await call(host, "POST", `/api/dsh/folders/${session.workspaceId}/fix`);
     await until(() => call<{ state: string }>(host, "GET", `/api/dsh/folders/${session.workspaceId}`), (f) => f.state === "ready");
     // Full control was there already: only the label and the exes.
     expect(fake.done.map((d) => d.split(" ")[0])).toEqual(["label", "exes"]);
-    await call(host, "POST", `/api/sessions/${session.id}/messages`, { text: `[[mcp: session_start {"text":"再开一个","permission":"write"}]]` });
+    await call(host, "POST", `/api/sessions/${session.id}/messages`, { text: `[[mcp: session_start {"text":"再开一个","permission":"write","report":false}]]` });
     await idle(host, session.id);
     const last = replies(await items(host, session.id)).at(-1)!;
     expect(last).toMatch(/sessionId/);
@@ -647,6 +726,20 @@ describe("DSH runtime", () => {
     await expect(call(host, "POST", "/api/tasks", { title: "没登录", workspaceId: s.workspaceId, firstSession: { profileId: "dsh-deepseek", text: "hi" } })).rejects.toThrow(/桌面版还没有登录 DeepSeek 账号/);
   });
 
+  it("keeps the models a check found under the sign-in it started on: switched to the account while it ran, the account's are still found (R3-9, 2026-12-04)", async () => {
+    const appHome = join(root, "desktop-home");
+    mkdirSync(appHome);
+    writeFileSync(join(appHome, ".credentials.yaml"), "version: 1\nrecords:\n  deepseek-account-platform/default:\n    kind: grant\n");
+    process.env.DSH_HOME = appHome;
+    const host = await boot();
+    // A key is saved: the first check runs on the key; 设置 switches to the account before DSH answers it.
+    const onKey = call<ProfileChoices>(host, "GET", "/api/profiles/dsh-deepseek/choices");
+    await call<DshStatus>(host, "PUT", "/api/dsh", { auth: "account" });
+    expect((await onKey).models.map((m) => m.id)).not.toContain("deepseek-account/deepseek-flash");
+    const choices = await call<ProfileChoices>(host, "GET", "/api/profiles/dsh-deepseek/choices");
+    expect(choices.models.map((m) => m.id)).toEqual(["deepseek-account/deepseek-flash", "deepseek-account/deepseek-v4-pro"]);
+  });
+
   it("an API key typed in 设置 is saved and given to DSH; 「API Key」 without one says so (2026-11-03)", async () => {
     process.env.DSH_HOME = join(root, "no-desktop-app");
     const host = await boot({ credentials: new StaticCredentialReader({}) });
@@ -661,6 +754,26 @@ describe("DSH runtime", () => {
     const { session } = await task("[[endpoint]]");
     await until(() => items(host, session.id), (l) => replies(l).length === 1);
     expect(replies(await items(host, session.id))[0]).toMatch(/^ENDPOINT base= key=sk-typed model=\["deepseek-official","deepseek-v4-flash"\]$/);
+  });
+
+  it("撤回 a waiting message (R3-5, 2026-12-03): it leaves Studio's queue, the others go on after the turn; once read it cannot be taken back", async () => {
+    const host = await boot();
+    const s = await start(host, "[[slow]]");
+    await until(() => items(host, s.id), (l) => l.some((i) => i.type === "tool"));
+    await call(host, "POST", `/api/sessions/${s.id}/messages`, { text: "打错了" });
+    await call(host, "POST", `/api/sessions/${s.id}/messages`, { text: "留下我" });
+    const typo = userRow(await items(host, s.id), "打错了")!;
+    expect(typo.delivery).toBe("waiting");
+    await call(host, "POST", `/api/sessions/${s.id}/items/${typo.id}/withdraw`);
+    expect(userRow(await items(host, s.id), "打错了")?.delivery).toBe("withdrawn");
+    expect(await status(host, s.id)).toBe("running");
+    await call(host, "POST", `/api/sessions/${s.id}/interrupt`);
+    await until(() => items(host, s.id), (l) => replies(l).includes("MOCK-DSH: 留下我"));
+    await idle(host, s.id);
+    const list = await items(host, s.id);
+    expect(replies(list).some((r) => r.includes("打错了"))).toBe(false);
+    expect(userRow(list, "打错了")?.delivery).toBe("withdrawn");
+    await expect(call(host, "POST", `/api/sessions/${s.id}/items/${userRow(list, "留下我")!.id}/withdraw`)).rejects.toThrow(/409.*撤不回/);
   });
 
   it("立即发送 and Ctrl+Enter: the running turn gives way and the waiting message goes at once (2026-11-04)", async () => {

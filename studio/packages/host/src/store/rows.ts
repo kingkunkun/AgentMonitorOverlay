@@ -32,7 +32,8 @@ export function toTask(r: Row): Task {
     ...(typeof r.description === "string" && r.description ? { description: r.description } : {}),
     ...(typeof r.first_message === "string" && r.first_message ? { firstMessage: r.first_message } : {}),
     ...(Number(r.lead) === 1 ? { lead: true } : {}),
-    ...(Number(r.relay_auto) === 1 ? { relayAuto: true } : {}),
+    // relay_auto (1 不用确认, 2 先问) is no longer read: 先问 is the session's since 2026-11-25 (Store.takeOldRelayAuto).
+    ...(typeof r.lead_session === "string" && r.lead_session ? { leadSessionId: r.lead_session } : {}),
     ...parseRemote(r.remote),
     createdAt: str(r.created_at),
     updatedAt: str(r.updated_at),
@@ -75,6 +76,7 @@ export function toSession(r: Row): Session {
     id: str(r.id),
     taskId: strOrNull(r.task_id),
     topicId: strOrNull(r.topic_id),
+    ...(r.squad_id ? { squadId: str(r.squad_id) } : {}),
     parentId: strOrNull(r.parent_id),
     kind: str(r.kind) as Session["kind"],
     ...(r.started_by ? { startedBy: str(r.started_by) } : {}),
@@ -94,6 +96,7 @@ export function toSession(r: Row): Session {
     archivedAt: strOrNull(r.archived_at),
     endedAt: strOrNull(r.ended_at),
     ...(typeof r.rank === "number" ? { rank: r.rank } : {}),
+    ...(Number(r.ask_first) === 1 ? { askFirst: true } : {}),
   };
 }
 
@@ -132,6 +135,14 @@ function parseOptions(v: unknown): SessionOptions {
     if (o.mcp && typeof o.mcp === "object" && !Array.isArray(o.mcp)) {
       const mcp = Object.fromEntries(Object.entries(o.mcp as Record<string, unknown>).filter(([, x]) => typeof x === "boolean")) as Record<string, boolean>;
       if (Object.keys(mcp).length) out.mcp = mcp;
+    }
+    // AMO MCP 瘦身 (2026-11-26): the groups of AMO tools it was started with (mcp/groups.ts).
+    if (o.tools && typeof o.tools === "object" && !Array.isArray(o.tools)) {
+      const t = o.tools as Record<string, unknown>;
+      const ids = (x: unknown) => (Array.isArray(x) ? x.filter((g): g is string => typeof g === "string") : undefined);
+      const only = ids(t.only);
+      const add = ids(t.add);
+      if (only || add) out.tools = { ...(only ? { only } : {}), ...(add ? { add } : {}) };
     }
     return out;
   } catch {

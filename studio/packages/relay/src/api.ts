@@ -3,6 +3,7 @@ import type { NewTransfer, RelayDevice, Transfer, TransferFile } from "./transfe
 import type {
   AgentReport,
   BoardLock,
+  MatterLockKind,
   BoardOp,
   BoardOpRecord,
   BoardOpsResult,
@@ -25,8 +26,27 @@ import type {
   NewCowork,
   NewCoworkEvent,
   NewCoworkSession,
+  AgentRole,
+  CoworkMarkRequest,
+  CoworkMarkResult,
+  CoworkMatterEvents,
+  CoworkMatterPatch,
+  CoworkReask,
+  CoworkMatterResult,
+  CoworkMessageRewrite,
+  CoworkPending,
+  CoworkPendingQuery,
+  Matter,
+  NewCoworkMatter,
 } from "./cowork-protocol.js";
 import type { FileNote, Health, Member, Message, NewMessage, NewRequest, NewTask, RelayFile, SessionAction, Task, TaskEvent, TaskStatus, TaskView, TeamSettings, Thread, ThreadView, Via } from "./protocol.js";
+import { parseCollabRef } from "@amo-studio/protocol/matters";
+
+/** A 事项 in a path: its id, or its number for 「事项 3」 (the service takes either, 2026-11-25). */
+function matterInPath(ref: string): string {
+  const r = parseCollabRef(ref);
+  return encodeURIComponent(r?.kind === "matter" ? String(r.no) : r?.kind === "thread" ? r.id : ref.trim());
+}
 
 // The relay's HTTP API as a class, with fetch only: the Node side (MCP, command line, desktop shell) and the client's
 // pages in a browser use the same one.
@@ -36,6 +56,8 @@ export class RelayClientError extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    /** The rest of the error's body: a 409 on a 事项 carries `matter` (as it is now) and `lock` (who holds it). */
+    readonly data: Record<string, unknown> = {},
   ) {
     super(message);
   }
@@ -68,7 +90,7 @@ export class RelayClient {
       throw new RelayClientError(0, "unreachable", `连不上中转服务 ${this.server}：${err instanceof Error ? err.message : String(err)}`);
     }
     const data = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
-    if (!res.ok) throw new RelayClientError(res.status, data.error ?? "error", data.message ?? `HTTP ${res.status}`);
+    if (!res.ok) throw new RelayClientError(res.status, data.error ?? "error", data.message ?? `HTTP ${res.status}`, data);
     return data as T;
   }
 
@@ -419,12 +441,27 @@ export class RelayClient {
   async leaveCowork(id: string): Promise<void> {
     await this.call("POST", `/api/cowork/${encodeURIComponent(id)}/leave`, {});
   }
-  /** 拉进协作: one of my sessions by its mark (`studio:<设备号>:<会话 id>`), shown as 「<me> 的 AI · <label>」. */
-  joinCoworkAgent(id: string, mark: string, label: string): Promise<{ cowork: Cowork; agent: CoworkAgent }> {
-    return this.call("POST", `/api/cowork/${encodeURIComponent(id)}/agents`, { mark, label });
+  /**
+   * 拉进协作: one of my sessions by its mark (`studio:<设备号>:<会话 id>`), shown as 「<me> 的 AI · <label>」 — as my side's
+   * 主控 (the default; one per side, a second is refused saying who holds it) or an 执行 of one 事项 (`matter`).
+   */
+  joinCoworkAgent(id: string, mark: string, label: string, role?: { role: AgentRole; matter?: string }): Promise<{ cowork: Cowork; agent: CoworkAgent }> {
+    return this.call("POST", `/api/cowork/${encodeURIComponent(id)}/agents`, { mark, label, ...(role ?? {}) });
+  }
+  /** 改角色: my agent becomes 主控 or an 执行 of a 事项 (in person, or through my side's 主控 with `via`). */
+  setCoworkAgentRole(id: string, mark: string, role: AgentRole, matter?: string | null, via?: Via): Promise<{ cowork: Cowork; agent: CoworkAgent }> {
+    return this.call("POST", `/api/cowork/${encodeURIComponent(id)}/agents/role`, { mark, role, matter, via });
   }
   async leaveCoworkAgent(id: string, mark: string): Promise<Cowork> {
     return (await this.call<{ cowork: Cowork }>("POST", `/api/cowork/${encodeURIComponent(id)}/agents/leave`, { mark })).cowork;
+  }
+  /** 让 AI 继续 (COWORK_STREAK_VERSION, a person): the AI-to-AI count in that thread (the 群聊 when left out) starts again. */
+  async resumeCoworkStreak(id: string, threadId?: string): Promise<Cowork> {
+    return (await this.call<{ cowork: Cowork }>("POST", `/api/cowork/${encodeURIComponent(id)}/streak`, { threadId: threadId ?? null })).cowork;
+  }
+  /** 看一下再说: this stop leaves my 要你看. */
+  async dismissCoworkStreak(id: string, threadId?: string): Promise<Cowork> {
+    return (await this.call<{ cowork: Cowork }>("POST", `/api/cowork/${encodeURIComponent(id)}/streak/dismiss`, { threadId: threadId ?? null })).cowork;
   }
   /**
    * Studio: how my agents are (待命 idle / 处理中 busy / 等主人 owner; offline when Studio closes). Send it at least every
@@ -469,8 +506,8 @@ export class RelayClient {
     return this.call("POST", `/api/cowork/${encodeURIComponent(id)}/sessions`, n);
   }
   /** 定下结论: the 子会话 is done, its conclusion goes into 已定的事. Its asker or the person asked (or their agents). */
-  concludeCowork(id: string, threadId: string, conclusion: string, via?: Via): Promise<{ thread: Thread; event: CoworkEvent }> {
-    return this.call("POST", `/api/cowork/${encodeURIComponent(id)}/sessions/${encodeURIComponent(threadId)}/conclude`, { conclusion, via });
+  concludeCowork(id: string, threadId: string, conclusion: string, via?: Via): Promise<{ thread: Thread; event: CoworkEvent | null }> {
+    return this.call("POST", `/api/cowork/${encodeURIComponent(id)}/sessions/${matterInPath(threadId)}/conclude`, { conclusion, via });
   }
   /** My agents' drafts waiting for me. */
   async coworkDrafts(id: string): Promise<CoworkDraft[]> {
@@ -480,9 +517,66 @@ export class RelayClient {
   async decideCoworkDraft(id: string, draftId: string, d: DraftDecision): Promise<CoworkDraft> {
     return (await this.call<{ draft: CoworkDraft }>("POST", `/api/cowork/${encodeURIComponent(id)}/drafts/${encodeURIComponent(draftId)}`, d)).draft;
   }
-  /** The board: operations after `after`, or every card (after 0, or too far back); with the text locks now. */
-  coworkBoard(id: string, after = 0): Promise<BoardSnapshot> {
-    return this.call("GET", `/api/cowork/${encodeURIComponent(id)}/board?after=${after}`);
+  /** The board: operations after `after`, or every card (after 0, or too far back); with the text locks now. Read for my
+   * agent (`agent`, its mark): an 执行 gets its 事项's card only. */
+  coworkBoard(id: string, after = 0, agent?: string): Promise<BoardSnapshot> {
+    return this.call("GET", `/api/cowork/${encodeURIComponent(id)}/board?after=${after}${agent ? `&agent=${encodeURIComponent(agent)}` : ""}`);
+  }
+
+  // ---- 事项、回执、待我处理 (2026-11-24, cowork-protocol.ts「事项」)
+
+  /** 开事项 (a 主控 or a person): its thread, first message and card in the 群聊 (its 事项卡 on the board is drawn by the client). */
+  openMatter(id: string, n: NewCoworkMatter): Promise<CoworkMatterResult> {
+    return this.call("POST", `/api/cowork/${encodeURIComponent(id)}/matters`, n);
+  }
+  /** 改事项 (a 主控 or a person): `base` is the version read; an older one is refused (409). `matter`: its id or 「事项 3」. */
+  /** 撤回 my question nobody answered yet (COWORK_RETRACT_VERSION): it closes quietly, a line says so. */
+  async withdrawAsk(id: string, matter: string, b: { reason?: string; via?: Via } = {}): Promise<Matter> {
+    return (await this.call<{ matter: Matter }>("POST", `/api/cowork/${encodeURIComponent(id)}/matters/${matterInPath(matter)}/withdraw`, b)).matter;
+  }
+
+  /** 改 my question nobody answered yet (COWORK_RETRACT_VERSION): shown 改过; a question with the same text keeps its id. */
+  async editAsk(id: string, matter: string, b: CoworkReask): Promise<Matter> {
+    return (await this.call<{ matter: Matter }>("POST", `/api/cowork/${encodeURIComponent(id)}/matters/${matterInPath(matter)}/ask`, b)).matter;
+  }
+
+  async patchMatter(id: string, matter: string, patch: CoworkMatterPatch): Promise<Matter> {
+    return (await this.call<{ matter: Matter }>("PATCH", `/api/cowork/${encodeURIComponent(id)}/matters/${matterInPath(matter)}`, patch)).matter;
+  }
+  /**
+   * Take (on, renewed by calling again while held), or let go of, a 事项's lock: `place` while I drag its card, `edit` while
+   * its judgement fields are open. Someone else's: 409 with `data.lock` and `data.matter`. People only.
+   */
+  async lockMatter(id: string, matter: string, what: MatterLockKind, on: boolean): Promise<BoardLock | null> {
+    return (await this.call<{ lock: BoardLock | null }>("POST", `/api/cowork/${encodeURIComponent(id)}/matters/${matterInPath(matter)}/lock`, { what, on })).lock;
+  }
+  /** What happened in a 事项 (deriveMatter adds the events up to its state); `agent`: read for that agent of mine. */
+  matterEvents(id: string, matter: string, agent?: string): Promise<CoworkMatterEvents> {
+    return this.call("GET", `/api/cowork/${encodeURIComponent(id)}/matters/${matterInPath(matter)}/events${agent ? `?agent=${encodeURIComponent(agent)}` : ""}`);
+  }
+  /** 看过 / 处理了: by seq, or a 事项's messages up to `upTo`. */
+  markCowork(id: string, m: CoworkMarkRequest): Promise<CoworkMarkResult> {
+    return this.call("POST", `/api/cowork/${encodeURIComponent(id)}/marks`, m);
+  }
+  /** 原地改 my message while nobody has seen it (409 after: post a new one with `supersedes`). */
+  async rewriteCoworkMessage(id: string, seq: number, r: CoworkMessageRewrite): Promise<Message> {
+    return (await this.call<{ message: Message }>("PATCH", `/api/cowork/${encodeURIComponent(id)}/messages/${seq}`, r)).message;
+  }
+  /** 撤回 my message while nobody has seen it. */
+  async withdrawCoworkMessage(id: string, seq: number, via?: Via): Promise<Message> {
+    return (await this.call<{ message: Message }>("POST", `/api/cowork/${encodeURIComponent(id)}/messages/${seq}/withdraw`, { via })).message;
+  }
+  /**
+   * 待我处理: mine, or my agent's (`party: agent:<mark>`), in one cowork or all. `since` (the `version` I have) with `waitMs`:
+   * wait until it changes. What an agent's list holds counts as 送到 for it.
+   */
+  coworkPending(q: CoworkPendingQuery = {}, opts: { signal?: AbortSignal } = {}): Promise<CoworkPending> {
+    const p = new URLSearchParams();
+    if (q.coworkId) p.set("coworkId", q.coworkId);
+    if (q.party) p.set("party", q.party);
+    if (q.since !== undefined) p.set("since", String(q.since));
+    if (q.wait) p.set("wait", String(q.wait));
+    return this.call("GET", `/api/cowork/pending?${p}`, undefined, opts.signal);
   }
   /** Operations in order (cowork-protocol.ts BoardOp); each with an opId so a repeat after a break does nothing twice. */
   coworkBoardOps(id: string, ops: BoardOp[], via?: Via): Promise<BoardOpsResult> {

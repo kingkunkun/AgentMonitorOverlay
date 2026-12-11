@@ -1,15 +1,17 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import type { ApprovalRules } from "../../core/approval-rules.js";
 import { join } from "node:path";
-import { inTurn, type AccountUsage, type ApprovalDecision, type Attachment, type DshCheck, type FolderAccessStatus, type Id, type ModelOption, type ModelProfile, type ProfileChoices, type QuestionReply, type Session, type SessionOptions, type UserDelivery, type Workspace, type McpApply, type McpServerSpec } from "@amo-studio/protocol";
+import { inTurn, titleFromText, type AccountUsage, type ApprovalDecision, type Attachment, type DshCheck, type FolderAccessStatus, type Id, type ModelOption, type ModelProfile, type ProfileChoices, type QuestionReply, type Session, type SessionOptions, type UserDelivery, type Workspace, type McpApply, type McpServerSpec, type MessageSender } from "@amo-studio/protocol";
 import type { Store } from "../../store/store.js";
 import { newId } from "../../store/store.js";
 import { MCP_SESSION_HEADER, type McpIdentities } from "../../mcp/identity.js";
 import { DSH_DEFAULT_PERMISSION, DSH_PERMISSIONS, dshPermissionMode } from "../choices.js";
 import type { CredentialReader } from "../credentials.js";
+import type { CliRecord } from "../../core/purging.js";
 import { RuntimeBase, STOP_GRACE_MS, type AttachSessionInput, type SendMode, type SendOptions, type SessionRuntimeApi } from "../runtime.js";
 import { withDelivery } from "../items.js";
-import { AcpConnection, AcpError } from "./acp.js";
-import { allTurnStats, dshLogText, dshTurnStats, type DshTurnStats } from "./session-log.js";
+import { AcpConnection, AcpError } from "../acp.js";
+import { allTurnStats, dshLogText, dshTurnStats, forgetDshSession, type DshTurnStats } from "./session-log.js";
 import {
   ACP_VERSION,
   DSH_ACP_ARGS,
@@ -72,6 +74,8 @@ export interface DshRuntimeOptions {
   store: Store;
   profiles: readonly ModelProfile[];
   credentials: CredentialReader;
+  /** 审批规则 (R5-3): asked before a command goes to the person (core/approval-rules.ts). */
+  approvalRules?: ApprovalRules;
   /** Third-party DeepSeek channels by provider id (2026-10-19): the address their sessions' DSH talks to. */
   providers?: Record<string, DshProviderDef>;
   /** Studio's DSH folder: `home/` (DSH_HOME), `logs/`, `probe/`. */
@@ -80,7 +84,11 @@ export interface DshRuntimeOptions {
   mcp?: () => { url: string; token: string } | null;
   /** MCP 设置 (2026-11-04): the session's other MCP servers (Studio's and the person's that are on). */
   mcpServers?: McpSource;
+  /** A new session's first message as it goes out (with its role card when that is too long for the instructions, R3-30); `told` once it did. */
+  firstMessage?: (sessionId: Id, text: string) => { text: string; told: () => void };
   identities?: McpIdentities;
+  /** AMO MCP 瘦身 (plans/mcp-size.md): the session's AMO tools are out of date in its process (asked while it is idle; true counts as tried). */
+  amoToolsStale?: (sessionId: Id) => boolean;
   /** 停止 not answered by DSH this long: Studio closes the session's process (default STOP_GRACE_MS). */
   stopGraceMs?: number;
   /** Tests: the agent command instead of node + the clone's CLI (a fake ACP agent). */
@@ -275,11 +283,12 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
 
   // ---- operations -------------------------------------------------------------------------------------------------
 
-  async startSession(input: { taskId: Id | null; topicId: Id | null; profileId: Id; workspace: Workspace; title?: string; text?: string; options?: SessionOptions }): Promise<Session> {
+  async startSession(input: { taskId: Id | null; topicId: Id | null; squadId?: Id; profileId: Id; workspace: Workspace; title?: string; text?: string; by?: MessageSender; options?: SessionOptions }): Promise<Session> {
     const profile = this.profile(input.profileId);
     // A channel's own model when none was picked (DSH's catalog id, `deepseek-official/<model>`).
     const options = { ...(profile.model && !input.options?.model ? { model: profile.model } : {}), ...(input.options ?? {}) };
-    const token = this.options.identities?.issue();
+    // The token stands for the session until it exists: DSH lists AMO's tools inside session/new (McpIdentities.issue).
+    const token = this.options.identities?.issue({ taskId: input.taskId, topicId: input.topicId, squadId: input.squadId, workspaceId: input.workspace.id, kind: "main", runtime: "dsh", tools: options.tools });
     const permission = dshPermissionMode(options.permission);
     const conn = this.spawn(input.workspace.path, profile, permission, `new-${Date.now()}`, options.model);
     const extra = this.extraMcp({ workspaceId: input.workspace.id, ...(options.mcp ? { mcp: options.mcp } : {}) });
@@ -292,10 +301,11 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
       const fit = fitMcp(extra.specs, init.mcp);
       skipped = fit.skipped;
       const created = await withoutFailingMcp(fit, skipped, (list) => conn.request<{ sessionId: string; configOptions?: ConfigOption[] }>("session/new", { cwd: input.workspace.path, mcpServers: [...this.mcpServers(token), ...list] }));
-      this.remember(created.configOptions, profile);
+      this.remember(created.configOptions, profile, conn);
       session = this.createSession({
         taskId: input.taskId,
         topicId: input.topicId,
+        ...(input.squadId ? { squadId: input.squadId } : {}),
         parentId: null,
         kind: "main",
         profileId: profile.id,
@@ -313,7 +323,11 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
     live.mcpKey = extra.key;
     this.tellSkippedMcp(session.id, skipped);
     await this.applyOptions(session.id, live);
-    if (input.text) await this.sendMessage(session.id, input.text);
+    if (input.text) {
+      const first = this.options.firstMessage?.(session.id, input.text);
+      await this.sendMessage(session.id, first?.text ?? input.text, [], { by: input.by });
+      first?.told();
+    }
     return this.store.getSession(session.id)!;
   }
 
@@ -325,10 +339,10 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
   }
 
   async attachSession(sessionId: Id, input: AttachSessionInput): Promise<Session> {
-    this.requireSession(sessionId);
+    const current = this.requireSession(sessionId);
     const profile = this.profile(input.profileId);
     const options = { ...(profile.model && !input.options?.model ? { model: profile.model } : {}), ...(input.options ?? {}) };
-    const token = this.options.identities?.issue();
+    const token = this.options.identities?.issue({ taskId: current.taskId, topicId: current.topicId, ...(current.squadId ? { squadId: current.squadId } : {}), workspaceId: input.workspace.id, kind: current.kind === "fork" ? "fork" : "main", runtime: "dsh", tools: options.tools });
     const permission = dshPermissionMode(options.permission);
     const conn = this.spawn(input.workspace.path, profile, permission, `switch-${Date.now()}`, options.model);
     const extra = this.extraMcp({ workspaceId: input.workspace.id, ...(options.mcp ? { mcp: options.mcp } : {}) });
@@ -341,7 +355,7 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
       const fit = fitMcp(extra.specs, init.mcp);
       skipped = fit.skipped;
       created = await withoutFailingMcp(fit, skipped, (list) => conn.request<{ sessionId: string; configOptions?: ConfigOption[] }>("session/new", { cwd: input.workspace.path, mcpServers: [...this.mcpServers(token), ...list] }));
-      this.remember(created.configOptions, profile);
+      this.remember(created.configOptions, profile, conn);
       await this.detachSession(sessionId);
     } catch (err) {
       conn.kill();
@@ -367,10 +381,10 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
     const session = this.writable(sessionId);
     // Read the images first: a missing file fails the send before anything is shown or queued.
     const blocks = imageBlocks(images);
-    if (!session.title) this.updateSession(sessionId, { title: (text || "图片").slice(0, 60) });
+    if (!session.title) this.updateSession(sessionId, { title: titleFromText(text) || "图片" });
     const shown = images.map((a) => ({ id: a.id, path: a.path }));
     return this.deliver(session, blocks, text, options, (mode, live, delivery) => {
-      const item = { type: "user" as const, text, ...(shown.length ? { images: shown } : {}), ...(delivery ? { delivery } : {}) };
+      const item = { type: "user" as const, text, ...(shown.length ? { images: shown } : {}), ...(delivery ? { delivery } : {}), ...(options.by ? { by: options.by } : {}) };
       // Queued: shown in the running turn (as Claude's queued messages are), so that turn still reads as running.
       return this.appendItem(sessionId, item, mode === "queue" ? { method: "user/queued", ...live.transcript.turnRef() } : { method: "user" }).id;
     });
@@ -383,6 +397,11 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
    */
   private async deliver(session: Session, blocks: ImageBlock[], text: string, options: SendOptions, item: (mode: SendMode, live: Live, delivery: UserDelivery | undefined) => Id): Promise<{ mode: SendMode }> {
     const sessionId = session.id;
+    // AMO MCP 瘦身 (plans/mcp-size.md, 2026-11-26): an ACP agent lists AMO's tools when its process connects, and not
+    // again (tried 11-25 with DSH): an idle process whose list is out of date is closed, and this message resumes the
+    // session in a new one (session/resume), which lists them anew. A running turn keeps its own until the next.
+    const was = this.live.get(sessionId);
+    if (was && !was.inflight && !was.auto && this.options.amoToolsStale?.(sessionId)) await this.release(sessionId);
     let live = await this.ensureLive(session);
     if (blocks.length) live = await this.takesImages(session, live);
     if (live.inflight) {
@@ -408,6 +427,20 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
     if (!live?.inflight || !live.queue.some((q) => q.itemId === itemId)) return;
     for (const w of live.waiting.values()) this.settleWaiting(sessionId, live, w, "cancelled");
     live.conn.notify("session/cancel", { sessionId: live.acpId });
+  }
+
+  /**
+   * 撤回 a waiting message (R3-5, 2026-12-03): Studio holds it until the turn ends (DSH never saw it), so it only
+   * leaves the queue. false: not in the queue any more — it went to DSH with the next turn.
+   */
+  async withdraw(sessionId: Id, itemId: Id): Promise<boolean> {
+    this.writable(sessionId);
+    const live = this.live.get(sessionId);
+    const at = live ? live.queue.findIndex((q) => q.itemId === itemId) : -1;
+    if (!live || at < 0) return false;
+    live.queue.splice(at, 1);
+    this.updateItem(itemId, (it) => (it.type === "user" ? withDelivery(it, "withdrawn") : it));
+    return true;
   }
 
   /** 重新发送 a message DSH never read (没送到), or one of Studio's inbox: the same row goes again, with its `images`. */
@@ -545,12 +578,23 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
 
   async archive(sessionId: Id): Promise<Session[]> {
     const changed = this.archiveTree(sessionId);
-    for (const s of changed) await this.release(s.id);
+    await this.putAway(changed);
     return changed;
+  }
+
+  async putAway(sessions: readonly Session[]): Promise<void> {
+    for (const s of sessions) await this.release(s.id);
   }
 
   async unarchive(sessionId: Id): Promise<Session[]> {
     return this.unarchiveTree(sessionId);
+  }
+
+  async takeBack(): Promise<void> {}
+
+  /** DSH has no way to delete a session: its log's folder, and what it keeps read of it, in Studio's own DSH home. */
+  async forget({ ref }: CliRecord): Promise<void> {
+    forgetDshSession(join(this.options.dir, "home"), ref);
   }
 
   async respondApproval(sessionId: Id, approvalId: string, decision: ApprovalDecision): Promise<void> {
@@ -604,7 +648,7 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
       conn = this.spawn(probe, profile, "workspace-write", "check");
       const init = await this.initialize(conn);
       const created = await conn.request<{ sessionId: string; configOptions?: ConfigOption[] }>("session/new", { cwd: probe, mcpServers: [] }, 60_000);
-      this.remember(created.configOptions, profile);
+      this.remember(created.configOptions, profile, conn);
       await conn.request("session/close", { sessionId: created.sessionId }, 30_000).catch(() => undefined);
       return { protocolVersion: init.protocolVersion, models: created.configOptions ? this.modelsOf(profile, created.configOptions).length : 0 };
     } finally {
@@ -663,7 +707,9 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
     if (patch) args.push("--patch", patch);
     const logFile = join(this.options.dir, "logs", `${label}.log`);
     rotateLog(logFile);
-    return new AcpConnection({ command, args, cwd, env, logFile }, (method, params) => this.onRequest(method, params));
+    const conn = new AcpConnection({ command, args, cwd, env, logFile }, (method, params) => this.onRequest(method, params));
+    this.spawnedOn.set(conn, this.optionsKey(profile));
+    return conn;
   }
 
   /**
@@ -699,7 +745,7 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
         skipped = fit.skipped;
         const token = this.options.identities?.tokenFor(session.id);
         const resumed = await withoutFailingMcp(fit, skipped, (list) => conn.request<{ configOptions?: ConfigOption[] }>("session/resume", { sessionId: session.runtimeRef, cwd: workspace.path, mcpServers: [...this.mcpServers(token), ...list] }));
-        this.remember(resumed.configOptions, this.profile(session.profileId));
+        this.remember(resumed.configOptions, this.profile(session.profileId), conn);
       } catch (err) {
         conn.kill();
         throw this.explain(err);
@@ -1083,12 +1129,12 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
       const value = dshModelValue(opts.model, this.cachedOptions(profile));
       const r = await live.conn.request<{ configOptions?: ConfigOption[] }>("session/set_config_option", { sessionId: live.acpId, configId: DSH_MODEL_OPTION, value });
       live.applied.model = opts.model;
-      this.remember(r.configOptions, profile);
+      this.remember(r.configOptions, profile, live.conn);
     }
     if (opts.effort && opts.effort !== live.applied.effort) {
       const r = await live.conn.request<{ configOptions?: ConfigOption[] }>("session/set_config_option", { sessionId: live.acpId, configId: DSH_EFFORT_OPTION, value: opts.effort });
       live.applied.effort = opts.effort;
-      this.remember(r.configOptions, profile);
+      this.remember(r.configOptions, profile, live.conn);
     }
   }
 
@@ -1107,7 +1153,9 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
     let filled = 0;
     for (const s of this.store.listSessions()) {
       if (s.runtime !== "dsh" || !s.runtimeRef) continue;
-      const missing = this.store.findItems(s.id, "turn").filter((t) => t.type === "turn" && t.state !== "running" && !t.decode);
+      // One session per turn of the event loop (R3-11): the Host answers meanwhile.
+      await new Promise((r) => setImmediate(r));
+      const missing =this.store.findItems(s.id, "turn").filter((t) => t.type === "turn" && t.state !== "running" && !t.decode);
       if (!missing.length) continue;
       await new Promise((r) => setTimeout(r, gapMs));
       try {
@@ -1156,6 +1204,12 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
     const allow = (p.options ?? []).find((o) => o.kind === DSH_ALLOW);
     if (allow && dshPermissionMode(this.store.getSession(sessionId)?.options.permission) === "danger-full-access") {
       this.appendItem(sessionId, { type: "approval", approvalId, kind: shown.kind, summary: shown.summary, detail: [shown.detail, "完全访问：Studio 已直接同意"].filter(Boolean).join(" · "), state: "accepted" }, { method, ...(p.toolCall?.toolCallId ? { itemId: p.toolCall.toolCallId } : {}), ...live.transcript.turnRef() });
+      return { outcome: { outcome: "selected", optionId: allow.optionId } };
+    }
+    const command = live.transcript.commandOf(p.toolCall?.toolCallId, p.toolCall);
+    const rules = allow && command ? this.options.approvalRules?.({ sessionId, approvalId, kind: "command", ...command }) : null;
+    if (allow && rules) {
+      this.appendItem(sessionId, { type: "approval", approvalId, kind: shown.kind, summary: shown.summary, ...(shown.detail ? { detail: shown.detail } : {}), state: "accepted", rules }, { method, ...(p.toolCall?.toolCallId ? { itemId: p.toolCall.toolCallId } : {}), ...live.transcript.turnRef() });
       return { outcome: { outcome: "selected", optionId: allow.optionId } };
     }
     return new Promise((resolve) => {
@@ -1218,9 +1272,15 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
   }
 
   /** Keeps what DSH offers, for the pickers; not from a channel with its own catalog (that is not DSH's own list). */
-  private remember(config: ConfigOption[] | undefined, profile: ModelProfile | null): void {
-    if (config?.length && !(profile && this.ownModels(profile))) this.store.setKv(this.optionsKey(profile), JSON.stringify(config));
+  private remember(config: ConfigOption[] | undefined, profile: ModelProfile | null, conn: AcpConnection): void {
+    // Under the sign-in the process was started on, not the one chosen now: 设置 switched from the key to the account
+    // while a probe ran, and the key's models were kept as the account's — none of the account's listed until the next
+    // check (2026-12-04, R3-9: dsh.spec.ts「signs in with the DSH desktop app's account」, 6 of 8 with 4 at once).
+    if (config?.length && !(profile && this.ownModels(profile))) this.store.setKv(this.spawnedOn.get(conn) ?? this.optionsKey(profile), JSON.stringify(config));
   }
+
+  /** The options key (optionsKey) of the sign-in each process was started on. */
+  private readonly spawnedOn = new WeakMap<AcpConnection, string>();
 
   /** Where the options DSH offers are kept: on the desktop app's account they are other models than with a key. */
   private optionsKey(profile: ModelProfile | null): string {

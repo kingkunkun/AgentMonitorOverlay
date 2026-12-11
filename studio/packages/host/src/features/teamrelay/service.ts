@@ -6,7 +6,11 @@ import { RelayClient, RelayClientError, downloadFile, listedOthers, dueForAi, fi
 import { newId } from "../../store/store.js";
 import { HostError, isRemoteCopy } from "../../core/shared.js";
 import { Feature } from "../../core/feature.js";
+import { readTeamSends, TEAM_SENDS_KEY } from "../../core/waits.js";
+import { framedMessages } from "./cowork-text.js";
 import { TeamCowork } from "./cowork.js";
+import { CoworkStarts } from "./cowork-start.js";
+import { CoworkPendingSource } from "./cowork-pending.js";
 
 // 会话里用中转 (2026-10-30, plans/done/relay-in-sessions.md): a session asks someone on the team to confirm something through
 // AMO 中转, as the person (the platform's login), marked as their AI's. Every send waits for the person first — in auto
@@ -15,7 +19,6 @@ import { TeamCowork } from "./cowork.js";
 // `studio:<device>:<session>`): when the session comes back, this computer takes the new part and sends it into that
 // session (its inbox: in once its turn is over), so the conversation goes on by itself.
 
-const SENDS_KEY = "teamrelay.sends";
 const THREADS_KEY = "teamrelay.threads";
 /** How long a decided send stays listed. */
 const DECIDED_SHOWN_MS = 24 * 3600_000;
@@ -43,9 +46,11 @@ function unreadAttention(threads: readonly ThreadView[]): RelayAttention {
   return { connection: "online", unread, target: latest ? `${latest.kind === "cowork" ? "cowork" : "thread"}:${latest.id}` : null };
 }
 
-export class TeamRelayFeature extends Feature<"sessions" | "attachments" | "tasks"> {
+export class TeamRelayFeature extends Feature<"sessions" | "attachments" | "tasks" | "pending" | "collab"> {
   /** 协作 (2026-11-23, cowork.ts): this computer's sessions in coworks, their state, what comes for them, cowork_*. */
   readonly cowork: TeamCowork = new TeamCowork(this.host, this);
+  /** 从对话里拉起协作 (2026-11-26, cowork-start.ts): cowork_start's drafts, the 开启协作 window's confirm and cancel. */
+  readonly coworkStart: CoworkStarts = new CoworkStarts(this.host, this.cowork, this);
   private receiver: AbortController | null = null;
   private attentionSnapshot: { account: Account; data: RelayAttention } | null = null;
   private abort: AbortController | null = null;
@@ -115,11 +120,7 @@ export class TeamRelayFeature extends Feature<"sessions" | "attachments" | "task
   }
 
   private allSends(): TeamSend[] {
-    try {
-      return JSON.parse(this.store.getKv(SENDS_KEY)?.value ?? "[]") as TeamSend[];
-    } catch {
-      return [];
-    }
+    return readTeamSends(this.store);
   }
 
   private requireSend(id: Id): TeamSend {
@@ -130,7 +131,7 @@ export class TeamRelayFeature extends Feature<"sessions" | "attachments" | "task
 
   private saveSend(send: TeamSend): TeamSend {
     const rest = this.allSends().filter((s) => s.id !== send.id);
-    this.store.setKv(SENDS_KEY, JSON.stringify([...rest, send].slice(-200)));
+    this.store.setKv(TEAM_SENDS_KEY, JSON.stringify([...rest, send].slice(-200)));
     this.publish({ type: "teamsend.upserted", send });
     return send;
   }
@@ -356,6 +357,10 @@ export class TeamRelayFeature extends Feature<"sessions" | "attachments" | "task
     this.teamLink.on("account", this.onAccount);
     void this.loop(this.receiver.signal);
     this.cowork.start();
+    // 待我处理's 协作 part (2026-11-24): a source of features/pending, whose patrol reads it every 2 minutes.
+    this.coworkPending ??= new CoworkPendingSource(this.cowork, this.f.pending);
+    this.f.pending.register(this.coworkPending);
+    this.coworkPending.start();
   }
 
   stop(): void {
@@ -366,7 +371,11 @@ export class TeamRelayFeature extends Feature<"sessions" | "attachments" | "task
     this.attentionSnapshot = null;
     this.lastSeq = 0;
     this.cowork.stop();
+    this.coworkPending?.stop();
   }
+
+  /** 待我处理 from the 协作 (cowork-pending.ts); made on start (features/pending comes after this one on the Host). */
+  coworkPending: CoworkPendingSource | null = null;
 
   private async loop(lifetime: AbortSignal): Promise<void> {
     while (!lifetime.aborted) {
@@ -454,7 +463,7 @@ export class TeamRelayFeature extends Feature<"sessions" | "attachments" | "task
         const item = await takeSession(client, me, t.id);
         if (!item) continue;
         // With the session's files (2026-11-13): those the other side sent since this session last wrote are 新.
-        parts.push(await this.withFiles(client, item.thread.id, newRepliesText(item.thread, item, `用 team_session（threadId ${item.thread.id}）`), (f) => f.by !== me && f.at > item.lastWordAt));
+        parts.push(await this.withFiles(client, item.thread.id, [newRepliesText(item.thread, { ...item, fresh: [] }, `用 team_session（threadId ${item.thread.id}）`), ...framedMessages(item.fresh, me, item.asked)].join("\n\n"), (f) => f.by !== me && f.at > item.lastWordAt));
         if (item.thread.request?.state !== "done") replies++;
         threadIds.push(item.thread.id);
         const to = item.thread.request?.to;

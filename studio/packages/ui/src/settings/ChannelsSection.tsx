@@ -21,6 +21,7 @@ const BUILTIN_SUB: Record<string, string> = {
   "dsh-deepseek": "DSH · DeepSeek 官方（桌面版登录的账号或 API Key）",
   "gemini-antigravity": "Antigravity CLI · 支持个人 Google 账号",
   "gemini-default": "Gemini CLI · 企业账号或付费 API",
+  "agy-gemini": "Antigravity · Gemini（agy 登录的 Google 账号）",
 };
 
 /** A third-party channel's scheme, as the list and the page call it. */

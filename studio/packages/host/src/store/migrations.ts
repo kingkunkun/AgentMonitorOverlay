@@ -399,4 +399,97 @@ export const MIGRATIONS: readonly Migration[] = [
   `
   ALTER TABLE sessions ADD COLUMN rank REAL;
   `,
+  // 28: 本机的事项 (2026-11-25, protocol/src/localmail.ts): the Host's 事项 table (scope "task": scope_id is the task, or the
+  // topic of a topic's own session), and mail's 「#seq」, 事项 and sender as columns to look them up by; the task's 任务主控
+  // when the person picked one (Task.leadSessionId).
+  `
+  CREATE TABLE matters (
+    id TEXT PRIMARY KEY,
+    scope_id TEXT NOT NULL,
+    no INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    body TEXT NOT NULL
+  );
+  CREATE UNIQUE INDEX matters_scope_no ON matters(scope_id, no);
+  ALTER TABLE mail ADD COLUMN seq INTEGER;
+  ALTER TABLE mail ADD COLUMN matter TEXT;
+  ALTER TABLE mail ADD COLUMN from_session TEXT;
+  UPDATE mail SET from_session = json_extract(body, '$.fromSessionId');
+  CREATE UNIQUE INDEX mail_seq ON mail(seq) WHERE seq IS NOT NULL;
+  CREATE INDEX mail_matter ON mail(matter, seq);
+  CREATE INDEX mail_from_session ON mail(from_session, created_at);
+  ALTER TABLE tasks ADD COLUMN lead_session TEXT;
+  `,
+  // 29: 先问 on a session (2026-11-25, plans/mail-release.md; Session.askFirst): 1 holds messages from other sessions for
+  // the person. The tasks' relay_auto stays as a column, read once and cleared by matters.ts's migration.
+  `
+  ALTER TABLE sessions ADD COLUMN ask_first INTEGER NOT NULL DEFAULT 0;
+  `,
+  // 30: a session may have no task (R3-25, 2026-12-07, plans/squad-view.md): its owner is a task, a topic, a 小队
+  // (squad_id; the 小队 are kv records, so nothing to reference) or none — at most one, where migration 7 had exactly
+  // one of task and topic. SQLite changes a CHECK only by building the table again. task_notes: a note may be a
+  // session's without a task, and knows its session as a column (a session's last handoff).
+  {
+    foreignKeysOff: true,
+    sql: `
+  CREATE TABLE sessions_v30 (
+    id TEXT PRIMARY KEY,
+    task_id TEXT REFERENCES tasks(id),
+    topic_id TEXT REFERENCES topics(id),
+    squad_id TEXT,
+    parent_id TEXT REFERENCES sessions(id),
+    kind TEXT NOT NULL,
+    runtime TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    writer TEXT NOT NULL,
+    runtime_ref TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    archived_at TEXT,
+    options TEXT NOT NULL DEFAULT '{}',
+    wake TEXT,
+    started_by TEXT,
+    report_to TEXT,
+    ended_at TEXT,
+    fork_of TEXT,
+    rank REAL,
+    ask_first INTEGER NOT NULL DEFAULT 0,
+    CHECK ((task_id IS NOT NULL) + (topic_id IS NOT NULL) + (squad_id IS NOT NULL) <= 1)
+  );
+  INSERT INTO sessions_v30 (id, task_id, topic_id, parent_id, kind, runtime, profile_id, workspace_id, title, status, writer, runtime_ref, created_at, updated_at, archived_at, options, wake, started_by, report_to, ended_at, fork_of, rank, ask_first)
+    SELECT id, task_id, topic_id, parent_id, kind, runtime, profile_id, workspace_id, title, status, writer, runtime_ref, created_at, updated_at, archived_at, options, wake, started_by, report_to, ended_at, fork_of, rank, ask_first FROM sessions;
+  DROP TABLE sessions;
+  ALTER TABLE sessions_v30 RENAME TO sessions;
+  CREATE INDEX sessions_task ON sessions(task_id);
+  CREATE INDEX sessions_topic ON sessions(topic_id);
+  CREATE INDEX sessions_squad ON sessions(squad_id) WHERE squad_id IS NOT NULL;
+  CREATE UNIQUE INDEX sessions_runtime_ref ON sessions(runtime, runtime_ref) WHERE runtime_ref IS NOT NULL;
+
+  CREATE TABLE task_notes_v30 (
+    id TEXT PRIMARY KEY,
+    task_id TEXT REFERENCES tasks(id),
+    session_id TEXT,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  INSERT INTO task_notes_v30 (id, task_id, session_id, body, created_at)
+    SELECT id, task_id, json_extract(body, '$.sessionId'), body, created_at FROM task_notes;
+  DROP TABLE task_notes;
+  ALTER TABLE task_notes_v30 RENAME TO task_notes;
+  CREATE INDEX task_notes_task ON task_notes(task_id, created_at);
+  CREATE INDEX task_notes_session ON task_notes(session_id, created_at);
+  `,
+  },
+  // R5-3 (2026-12-09): 审批规则, and who answered the requests of the last 30 days. IF NOT EXISTS: running it twice
+  // does no harm (the Host's upgrade test runs the last migration again on tables that have it already).
+  `
+  CREATE TABLE IF NOT EXISTS permission_rules (id TEXT PRIMARY KEY, body TEXT NOT NULL, created_at TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS permission_log (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, at TEXT NOT NULL, body TEXT NOT NULL);
+  CREATE INDEX IF NOT EXISTS permission_log_at ON permission_log(at);
+  CREATE INDEX IF NOT EXISTS permission_log_session ON permission_log(session_id);
+  `,
 ];

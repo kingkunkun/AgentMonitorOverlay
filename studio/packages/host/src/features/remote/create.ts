@@ -1,10 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { DEFAULT_REMOTE_SECURITY, isCommon, NO_REMOTE_PROJECTS, REMOTE_KINDS, remoteCreateOpen, remoteStartFor, topicWorkspaceIds, type HostEvent, type Id, type PromptTemplate, type RemoteAllowedProjects, type RemoteCatalog, type RemoteCreateAnswer, type RemoteMcpList, type RemotePush, type RemoteSecurity, type RemoteStart, type Session, type SessionOptions, type Task } from "@amo-studio/protocol";
+import { DEFAULT_REMOTE_SECURITY, isCommon, titleFromText, NO_REMOTE_PROJECTS, REMOTE_KINDS, remoteCreateOpen, remoteStartFor, topicWorkspaceIds, type HostEvent, type Id, type PromptTemplate, type RemoteAllowedProjects, type RemoteCatalog, type RemoteCreateAnswer, type RemoteMcpList, type RemotePush, type RemoteSecurity, type RemoteStart, type Session, type SessionOptions, type Task } from "@amo-studio/protocol";
 import type { DeviceRef } from "@amo-studio/relay";
 import { HostError } from "../../core/shared.js";
 import { mcpForPeer, type RemoteContext, type RemoteGrants } from "./grants.js";
 import type { TaskRequests } from "./requests.js";
 import { claimedText, heldOf, type Claimed } from "./uploads.js";
+import { PERSON } from "../../runtime/runtime.js";
 
 // 远程创建 on A (plans/done/remote-page-and-new-task.md 4.1, 2026-10-29): a paired device creates a task on this computer from
 // its new-task page. The user (10-29): nobody here says yes — 远程设置 limits it instead: 远端允许的项目 (kv
@@ -63,7 +64,7 @@ export async function startGrantedTask(ctx: RemoteContext, grants: RemoteGrants,
   try {
     // 远程 Reviewer (2026-11-02): its first turn is the device's — what the agent opens for the person shows there.
     grants.expectFirst(task.id, to);
-    const session = await host.tasks.addSession(task.id, { profileId: input.profileId, text: input.text, ...(input.attachments?.length ? { attachments: input.attachments } : {}), ...(options ? { options } : {}) });
+    const session = await host.tasks.addSession(task.id, { profileId: input.profileId, text: input.text, ...(input.attachments?.length ? { attachments: input.attachments } : {}), ...(options ? { options } : {}) }, PERSON);
     grants.markTurn(session.id, to);
     return { task, session };
   } catch (err) {
@@ -314,7 +315,7 @@ export class RemoteCreates {
     const projects = own ? this.store.listWorkspaces().filter((w) => !w.archivedAt).map((w) => w.id) : this.liveProjects();
     if (!own && !remoteCreateOpen({ workspaceIds: this.liveProjects(), common: this.allowedProjects().common })) throw new HostError("bad_request", `${name} 还没勾远端允许的项目：在那台电脑的 远程 → 远程设置 里勾`);
     const text = textOf(body.text, "第一句话", TEXT_MAX, true);
-    const title = textOf(body.title, "任务名", TITLE_MAX, false) || text.slice(0, 60);
+    const title = textOf(body.title, "任务名", TITLE_MAX, false) || titleFromText(text);
     let workspaceId: Id | null = null;
     if (body.workspaceId === null || body.workspaceId === undefined || body.workspaceId === "") {
       if (!own && !this.allowedProjects().common) throw new HostError("bad_request", `${name} 不允许远程任务不选项目（公共文件夹）：选一个项目`);

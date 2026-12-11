@@ -1,7 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, openSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { HOST_START_FAILED, type HostStartFailedMessage } from "@amo-studio/protocol";
+import { lookAtHost, type HostLook } from "@amo-studio/locate/studio-host";
+import { HOST_START_FAILED, HOST_START_STEP, HOST_START_STEP_LABELS, HOST_START_STEPS, type HostStartFailedMessage, type HostStartStep, type HostStartStepMessage } from "@amo-studio/protocol";
 
 // Finds a running Host for the data dir, or starts one with Electron's own Node (ELECTRON_RUN_AS_NODE).
 // The Host is a resident process: in normal use it keeps running after the window closes so sessions continue.
@@ -24,22 +25,69 @@ export interface HostLinkOptions {
   attached?: boolean;
   /** Studio's version, handed to a Host this shell starts (its /api/health says it, for the AMO platform). */
   version?: string;
-  timeoutMs?: number;
+  /**
+   * How long without a new step before the start is given up and the Host it started ended (default 90 s; R3-11,
+   * 2026-12-04: it was 20 s for the whole start, which a colleague's Host passed while still busy). null: never by itself —
+   * the 启动窗口 decides with the person and ends it through `signal`.
+   */
+  stallMs?: number | null;
+  /** Each step of the start as it begins: the shell's own (connect, spawn), then the Host's (HOST_START_STEP). */
+  onProgress?(progress: HostStartProgress): void;
+  /** The person gave up (启动窗口's 退出): the Host this start began is ended, and the start fails. */
+  signal?: AbortSignal;
+}
+
+/**
+ * Where a start is. `connect`: looking for a running Host, or waiting for one that runs but does not answer yet (another
+ * Studio started it, or it is busy); `spawn`: a Host process was started and has not said its first step yet.
+ */
+export type HostStartPhase = "connect" | "spawn" | HostStartStep;
+
+export interface HostStartProgress {
+  step: HostStartPhase;
+  /** When this step began (ms since the epoch). */
+  since: number;
+  /** When the start began. */
+  startedAt: number;
+}
+
+/** The person's words for a step (启动窗口, the error). */
+export function startPhaseLabel(step: HostStartPhase): string {
+  if (step === "connect") return "连接后台";
+  if (step === "spawn") return "启动后台进程";
+  return HOST_START_STEP_LABELS[step];
 }
 
 /**
  * The Host did not start. `forPerson` is set when the Host said why in words for the person (e.g. the data was migrated
- * by a newer Studio, 2026-10-28): the shell shows it as it is.
+ * by a newer Studio, 2026-10-28): the shell shows it as it is. `step`: where the start was; `gaveUp`: it was waited for
+ * until no step came for too long, or the person stopped it (`quit`).
  */
 export class HostStartError extends Error {
-  constructor(message: string, readonly forPerson: string | null = null) {
+  constructor(
+    message: string,
+    readonly forPerson: string | null = null,
+    readonly detail: { step?: HostStartPhase; gaveUp?: boolean; quit?: boolean; exitCode?: number } = {},
+  ) {
     super(message);
     this.name = "HostStartError";
   }
 }
 
+/** What the person reads when the Host did not start (启动窗口): the Host's own words, or where it stopped. */
+export function startErrorText(err: HostStartError): string {
+  if (err.forPerson) return err.forPerson;
+  const at = err.detail.step ? `「${startPhaseLabel(err.detail.step)}」这一步` : "启动时";
+  if (err.detail.exitCode !== undefined) return `后台（Host）在${at}退出了（退出码 ${err.detail.exitCode}）。`;
+  if (err.detail.gaveUp) return `后台（Host）在${at}很久没有进展，已经停下它。`;
+  return `后台（Host）没能启动：${err.message}`;
+}
+
 const isStartFailed = (msg: unknown): msg is HostStartFailedMessage =>
   !!msg && typeof msg === "object" && (msg as { type?: unknown }).type === HOST_START_FAILED && typeof (msg as { message?: unknown }).message === "string";
+
+const isStartStep = (msg: unknown): msg is HostStartStepMessage =>
+  !!msg && typeof msg === "object" && (msg as { type?: unknown }).type === HOST_START_STEP && (HOST_START_STEPS as readonly unknown[]).includes((msg as { step?: unknown }).step);
 
 function readJson<T>(file: string): T | null {
   try {
@@ -72,6 +120,16 @@ function alive(pid: number): boolean {
   }
 }
 
+/** The process holding the data dir's Host lock (host-process.ts acquireLock writes its pid), or null. */
+function lockOwner(dataDir: string): number | null {
+  try {
+    const pid = Number(readFileSync(join(dataDir, "host.lock"), "utf8").trim());
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
 function current(dataDir: string): { url: string; token: string; pid: number } | null {
   const info = readJson<{ url: string; pid: number }>(join(dataDir, "host.json"));
   const tokenFile = join(dataDir, "host-token");
@@ -81,9 +139,18 @@ function current(dataDir: string): { url: string; token: string; pid: number } |
 
 export async function connectHost(options: HostLinkOptions): Promise<HostConnection> {
   mkdirSync(options.dataDir, { recursive: true });
+  const startedAt = Date.now();
+  let progress: HostStartProgress = { step: "connect", since: startedAt, startedAt };
+  const advance = (step: HostStartPhase): void => {
+    progress = { step, since: Date.now(), startedAt };
+    options.onProgress?.(progress);
+  };
+  options.onProgress?.(progress);
   const existing = current(options.dataDir);
   if (existing && (await ping(existing.url, existing.token))) return { url: existing.url, token: existing.token, child: null, pid: existing.pid };
+  if (options.signal?.aborted) throw new HostStartError("the person stopped the start", null, { step: progress.step, quit: true });
 
+  advance("spawn");
   const log = openSync(join(options.dataDir, "host.log"), "a");
   const child = spawn(process.execPath, [options.hostBin], {
     env: {
@@ -102,28 +169,55 @@ export async function connectHost(options: HostLinkOptions): Promise<HostConnect
     child.unref();
     child.channel?.unref();
   }
+  // How it ended, when it did not say so itself (R4-11, 2026-12-08: a crash in native code writes nothing). 3: another runs.
+  child.once("exit", (code, signal) => {
+    if (code === 0 || code === 3) return;
+    try {
+      appendFileSync(join(options.dataDir, "host.log"), `${new Date().toLocaleString("sv-SE")} Host pid ${child.pid} ended: ${signal ?? `exit code ${code}`} (seen by the shell)\n`);
+    } catch {
+      // a log only
+    }
+  });
   const refusal: { message: string | null } = { message: null };
   child.on("message", (msg) => {
     if (isStartFailed(msg)) refusal.message = msg.message;
+    else if (isStartStep(msg)) advance(msg.step);
   });
 
-  const deadline = Date.now() + (options.timeoutMs ?? 20_000);
-  while (Date.now() < deadline) {
-    if (child.exitCode !== null) {
-      // Exit code 3: another Host owns the data dir (started concurrently); use it.
-      const other = current(options.dataDir);
-      if (other && (await ping(other.url, other.token))) return { url: other.url, token: other.token, child: null, pid: other.pid };
+  // Waited for as long as it moves on (R3-11, 2026-12-04). A Host whose event loop is held cannot say its next step: the
+  // start stays on the slow one, so the person (or the log) sees which it is.
+  const stallMs = options.stallMs === undefined ? 90_000 : options.stallMs;
+  /** Exit code 3: another Host owns the data dir (another Studio started it at the same time, or it runs but is busy). */
+  let other: { pid: number } | null = null;
+  for (;;) {
+    if (options.signal?.aborted) {
+      child.kill();
+      throw new HostStartError(`the person stopped the start at ${progress.step}`, null, { step: progress.step, quit: true });
+    }
+    if (!other && child.exitCode !== null) {
+      // Waited for while it lives: before 2026-12-04 a busy one (no answer within 1.5 s) failed the start at once.
+      const owner = lockOwner(options.dataDir);
+      if (child.exitCode === 3 && owner && owner !== child.pid && alive(owner)) {
+        other = { pid: owner };
+        advance("connect");
+        continue;
+      }
       // Its message is sent before it exits, but may be read just after the exit is seen.
       for (let i = 0; i < 10 && refusal.message === null; i++) await new Promise((r) => setTimeout(r, 50));
-      if (refusal.message !== null) throw new HostStartError(refusal.message, refusal.message);
-      throw new HostStartError(`Host exited with code ${child.exitCode}; see ${join(options.dataDir, "host.log")}`);
+      if (refusal.message !== null) throw new HostStartError(refusal.message, refusal.message, { step: progress.step });
+      throw new HostStartError(`Host exited with code ${child.exitCode} at ${progress.step}; see ${join(options.dataDir, "host.log")}`, null, { step: progress.step, exitCode: child.exitCode });
     }
     const info = current(options.dataDir);
-    if (info && info.pid === child.pid && (await ping(info.url, info.token))) return { url: info.url, token: info.token, child, pid: info.pid };
+    if (other) {
+      if (info && info.pid === other.pid && (await ping(info.url, info.token))) return { url: info.url, token: info.token, child: null, pid: info.pid };
+      if (!alive(other.pid)) throw new HostStartError(`the Host that owned ${options.dataDir} ended before it answered; see ${join(options.dataDir, "host.log")}`, null, { step: progress.step });
+    } else if (info && info.pid === child.pid && (await ping(info.url, info.token))) return { url: info.url, token: info.token, child, pid: info.pid };
+    if (stallMs !== null && Date.now() - progress.since >= stallMs) {
+      child.kill();
+      throw new HostStartError(`Host did not start: no progress for ${Math.round(stallMs / 1000)} s at ${progress.step}; see ${join(options.dataDir, "host.log")}`, null, { step: progress.step, gaveUp: true });
+    }
     await new Promise((r) => setTimeout(r, 150));
   }
-  child.kill();
-  throw new HostStartError("Host did not start in time");
 }
 
 export interface KeepAliveOptions {
@@ -139,6 +233,16 @@ export interface KeepAliveOptions {
   answerMs?: number;
   /** Tests: whether the Host's process still runs (default: by its pid in host.json). */
   isAlive?(): boolean;
+  /**
+   * Whose the pid is, asked while the Host does not answer but its pid runs (at once, then each `lookMs`, default 60 s): another
+   * program's since (R4-11), the Host is gone and is started again. Not certain: busy, as before. Default: lookAtHost.
+   */
+  look?(): Promise<HostLook>;
+  lookMs?: number;
+  /** It has not answered since `since` though its process runs; called each round. */
+  onBusy?(since: number): void;
+  /** It answers again after that. */
+  onAnswers?(): void;
   /** Restarts allowed within `windowMs`; past that the shell stops trying (something keeps killing it). */
   maxRestarts?: number;
   windowMs?: number;
@@ -165,6 +269,17 @@ export function keepHostAlive(options: KeepAliveOptions): () => void {
     const pid = current(options.link.dataDir)?.pid;
     return typeof pid === "number" && alive(pid);
   });
+  const look = options.look ?? (() => lookAtHost(options.link.dataDir));
+  let looked = 0;
+  /** The pid the Host had is another program's now. */
+  const taken = async (): Promise<boolean> => {
+    if (Date.now() - looked < (options.lookMs ?? 60_000)) return false;
+    looked = Date.now();
+    const seen = await look();
+    if (seen.kind !== "foreign") return false;
+    options.log(`pid ${seen.pid} is another program now (${seen.name ?? "?"}): the Host is gone`);
+    return true;
+  };
   let busySince: number | null = null;
   const max = options.maxRestarts ?? 5;
   const windowMs = options.windowMs ?? 10 * 60_000;
@@ -178,7 +293,11 @@ export function keepHostAlive(options: KeepAliveOptions): () => void {
     try {
       const conn = options.current();
       if (await ping(conn.url, conn.token, answerMs)) {
-        if (busySince !== null) options.log(`Host answers again after ${Math.round((Date.now() - busySince) / 1000)} s`);
+        if (busySince !== null) {
+          options.log(`Host answers again after ${Math.round((Date.now() - busySince) / 1000)} s`);
+          options.onAnswers?.();
+        }
+        looked = 0;
         busySince = null;
         misses = 0;
         return;
@@ -192,11 +311,12 @@ export function keepHostAlive(options: KeepAliveOptions): () => void {
         return;
       }
       if (++misses < needed || stopped) return;
-      if (isAlive()) {
+      if (isAlive() && !(await taken())) {
         if (busySince === null) {
           busySince = Date.now();
           options.log(`Host has not answered ${misses} times in a row but its process runs: busy, left alone`);
         }
+        options.onBusy?.(busySince);
         return;
       }
       const now = Date.now();

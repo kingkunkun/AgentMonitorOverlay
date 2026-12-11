@@ -66,7 +66,7 @@ async function team() {
 describe("协作：成员和权限", () => {
   it("is made with its people; only they see it or change anything in it", async () => {
     const { wang, li, out } = await service();
-    expect((await wang.health()).cowork).toBe(1);
+    expect((await wang.health()).cowork).toBe(7);
     const cw = await wang.createCowork({ title: "射速改版", goal: "射速 10 → 12", repo: "game", branch: "feat/rate", members: ["程序老李"] });
     expect(cw).toMatchObject({ title: "射速改版", goal: "射速 10 → 12", repo: "game", branch: "feat/rate", members: ["策划小王", "程序老李"], options: { aiInitiate: false }, endedAt: null });
     expect((await li.coworks()).map((c) => c.id)).toEqual([cw.id]);
@@ -115,6 +115,17 @@ describe("协作：成员和权限", () => {
     await expect(wang.updateCowork(id, { goal: "再改" })).rejects.toMatchObject({ status: 409 });
     await wang.updateCowork(id, { ended: false });
     expect((await wang.postCowork(id, { body: "还有一件事" })).message?.body).toBe("还有一件事");
+  });
+
+  it("keeps an invite per person brought in (2026-11-26, 从对话里拉起协作): who, the first sentence, why; only for its members", async () => {
+    const { wang, li, zhou } = await service();
+    const cw = await wang.createCowork({ title: "冰冻改版", goal: "冰冻可配", members: ["程序老李", "美术小周"], invites: [{ to: "程序老李", text: "先看一下冰冻的实现，能不能挡子弹", why: "管战斗" }, { to: "美术小周", text: "  " }] });
+    expect(cw.invites).toEqual([{ to: "程序老李", from: "策划小王", text: "先看一下冰冻的实现，能不能挡子弹", why: "管战斗", at: expect.any(Number) }]);
+    expect((await li.cowork(cw.id)).cowork.invites?.map((v) => v.to)).toEqual(["程序老李"]);
+    expect((await zhou.coworks())[0]!.invites).toHaveLength(1);
+    // Without invites: an empty list (this service keeps them), not missing.
+    expect((await wang.createCowork({ title: "空的", members: ["程序老李"] })).invites).toEqual([]);
+    await expect(wang.createCowork({ title: "错的", members: ["程序老李"], invites: [{ to: "美术小周", text: "你也来" }] })).rejects.toMatchObject({ status: 400 });
   });
 });
 
@@ -222,7 +233,7 @@ describe("协作：agent", () => {
       const out = await who.postCowork(id, { body: `第 ${i} 条`, agentMentions: [other], via: ai(self) });
       expect([i, queued(out), out.events?.map((e) => e.kind)]).toEqual([i, i < AGENT_STREAK_MAX ? 1 : 0, i === AGENT_STREAK_MAX ? ["paused"] : []]);
     }
-    await expect.poll(() => of(events, "cowork-event").filter((e) => e.event.kind === "paused").map((e) => [e.event.text, e.event.data?.threadId])).toEqual([[`AI 之间已经连续往来 ${AGENT_STREAK_MAX} 条，等人看一下：有人在这里说一句话，AI 才会再被叫醒`, id]]);
+    await expect.poll(() => of(events, "cowork-event").filter((e) => e.event.kind === "paused").map((e) => [e.event.text, e.event.data?.threadId])).toEqual([[`AI 之间已经连续往来 ${AGENT_STREAK_MAX} 条，没人说话，已暂停：有人在这里说一句话、或点「让 AI 继续」，AI 才会再被叫醒`, id]]);
     // A 子会话 counts on its own: an agent's message there still wakes the agent that started it.
     expect(queued(await wang.postCowork(id, { threadId: sub.thread!.id, body: "不叠", via: ai(WANG_AI) }))).toBe(1);
     // A person's word in the 群聊 starts the count again (an event, like someone joining, does not).
@@ -233,50 +244,19 @@ describe("协作：agent", () => {
   });
 });
 
-describe("协作：AI 的草稿", () => {
-  it("keeps an agent's @ and its new 子会话 for its owner while 「AI 发起 @ 和提问」 is off; only the owner sees and decides", async () => {
+describe("协作：没有草稿了", () => {
+  it("sends an agent's @ and its new 子会话 at once (2026-11-24: 闸门 instead of 「AI 发起 @ 和提问」), whatever an old client sets", async () => {
     const { wang, li, id } = await team();
-    const wangEvents = await listen(wang);
-    const liEvents = await listen(li);
-    // A plain message from an agent goes out; one that @-s someone waits.
-    expect((await wang.postCowork(id, { body: "我先读一下文档", via: ai(WANG_AI) })).message).toBeTruthy();
-    const kept = await wang.postCowork(id, { body: "老李，射速上限你定？", mentions: ["程序老李"], agentMentions: [LI_AI], via: ai(WANG_AI) });
-    expect(kept.draft).toMatchObject({ kind: "post", agent: WANG_AI, owner: "策划小王", state: "pending" });
-    const askKept = await wang.askCowork(id, { to: "程序老李", title: "射速上限", body: "12 行吗？", via: ai(WANG_AI) });
-    expect(askKept.draft).toMatchObject({ kind: "ask", state: "pending" });
-    expect((await li.coworkInbox("studio:")).items).toEqual([]);
-    expect((await wang.cowork(id)).drafts.map((d) => d.kind)).toEqual(["post", "ask"]);
-    expect((await li.cowork(id)).drafts).toEqual([]);
-    expect(await li.coworkDrafts(id)).toEqual([]);
-    await expect.poll(() => of(wangEvents.events, "cowork-draft").length).toBe(2);
-    expect(of(liEvents.events, "cowork-draft")).toEqual([]);
-
-    await expect(li.decideCoworkDraft(id, kept.draft!.id, { action: "send" })).rejects.toMatchObject({ status: 403 });
-    // The agent itself cannot send its own draft.
-    const byAi = await fetch(`${server!.url}/api/cowork/${id}/drafts/${kept.draft!.id}`, { method: "POST", headers: { authorization: `Bearer ${wang.key}`, "content-type": "application/json" }, body: JSON.stringify({ action: "send", via: ai(WANG_AI) }) });
-    expect(byAi.status).toBe(403);
-
-    // 改一下再发: it goes as the agent's, approved and edited, and wakes 老李's agent.
-    const sent = await wang.decideCoworkDraft(id, kept.draft!.id, { action: "send", edit: { body: "老李，射速上限 12 你看行吗？" } });
-    expect(sent).toMatchObject({ state: "sent" });
-    const msg = (await li.messages(id)).messages.find((m) => m.seq === sent.result!.seq)!;
-    expect(msg).toMatchObject({ body: "老李，射速上限 12 你看行吗？", approvedBy: "策划小王", edited: true, agentMentions: [LI_AI], mentions: ["程序老李"], via: { kind: "ai", conv: WANG_AI } });
-    expect((await li.coworkInbox("studio:d_li")).items.map((i) => i.message.seq)).toEqual([msg.seq]);
-    await expect(wang.decideCoworkDraft(id, kept.draft!.id, { action: "drop" })).rejects.toMatchObject({ status: 409 });
-
-    // 发出 the 子会话: every member is in it.
-    const askSent = await wang.decideCoworkDraft(id, askKept.draft!.id, { action: "send" });
-    const sub = (await li.cowork(id)).cowork.sessions.find((s) => s.id === askSent.result!.threadId)!;
-    expect(sub).toMatchObject({ title: "射速上限", from: "策划小王", to: "程序老李", agent: WANG_AI, state: "open" });
-
-    // 不发.
-    const third = await wang.postCowork(id, { body: "@程序老李 还在吗", mentions: ["程序老李"], via: ai(WANG_AI) });
-    expect((await wang.decideCoworkDraft(id, third.draft!.id, { action: "drop" })).state).toBe("dropped");
+    await wang.updateCowork(id, { options: { aiInitiate: false } });
+    const sent = await wang.postCowork(id, { body: "老李，射速上限你定？", mentions: ["程序老李"], agentMentions: [LI_AI], via: ai(WANG_AI) });
+    expect(sent.draft).toBeUndefined();
+    expect(sent.message).toMatchObject({ body: "老李，射速上限你定？", agentMentions: [LI_AI], via: { kind: "ai", conv: WANG_AI } });
+    expect((await li.coworkInbox("studio:d_li")).items.map((i) => i.message.seq)).toEqual([sent.message!.seq]);
+    const asked = await wang.askCowork(id, { to: "程序老李", title: "射速上限", body: "12 行吗？", via: ai(WANG_AI) });
+    expect(asked.draft).toBeUndefined();
+    expect((await li.cowork(id)).cowork.sessions.find((x) => x.id === asked.thread!.id)).toMatchObject({ from: "策划小王", to: "程序老李", agent: WANG_AI, state: "open" });
     expect((await wang.cowork(id)).drafts).toEqual([]);
-
-    // Turned on: an agent's @ goes out at once.
-    await wang.updateCowork(id, { options: { aiInitiate: true } });
-    expect((await wang.postCowork(id, { body: "@程序老李 再确认一下", mentions: ["程序老李"], via: ai(WANG_AI) })).message).toBeTruthy();
+    expect((await wang.cowork(id)).events.filter((e) => e.kind === "option")).toEqual([]);
   });
 });
 
@@ -333,8 +313,11 @@ describe("协作：子会话", () => {
     const wangD = await deliveredTo(wang, "studio:d_wang", tid);
     // The agent concludes instead of writing: its own is answered by that, 小王's agent's is not.
     const { thread } = await li.concludeCowork(id, tid, "暴击不叠加", ai(LI_AI));
-    const concluded = (await li.messages(tid)).messages.at(-1)!;
+    const after = (await li.messages(tid)).messages;
+    const concluded = after.at(-2)!;
     expect(concluded.body).toBe("定下结论：暴击不叠加");
+    // Then the 「事项 1 关了」 line for 小王's side (2026-11-25).
+    expect(after.at(-1)).toMatchObject({ closed: true, body: "事项 1「暴击要不要叠加」关了：暴击不叠加" });
     expect(thread.request?.state).toBe("done");
     // (the reply and 小王's 插话 both woke it)
     expect((await wang.cowork(id)).deliveries.filter((d) => liD.includes(d.id)).map((d) => [d.state, d.replySeq])).toEqual([["replied", concluded.seq], ["replied", concluded.seq]]);

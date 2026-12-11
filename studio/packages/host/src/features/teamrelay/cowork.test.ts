@@ -16,7 +16,7 @@ import { coworkHint } from "../../core/cowork.js";
 // 协作 (2026-11-23, plans/cowork.md 第 4 步), against a relay service on this machine (never the team server): the planner's
 // session is brought into a cowork the coder started; its state is reported; an @ and a reply in a 子会话 it started go into
 // it only once it is free, once, folded as the cowork's; the teamrelay scan leaves 子会话 alone; cowork_* speak as the
-// planner's AI (drafts while 「AI 发起 @ 和提问」 is off); 转到我的会话 hands a 子会话 to a session here.
+// planner's AI (at once: no drafts since 2026-11-24); 转到我的会话 hands a 子会话 to a session here.
 
 const fake: Protector = {
   protect: async (t) => Buffer.from(`enc:${t}`).toString("base64"),
@@ -110,8 +110,9 @@ describe("协作 in Studio", () => {
     expect(j).toMatchObject({ coworkId: c.id, coworkTitle: "射速调整", sessionId: s.id, label: "射速文档", name: "策划小王 的 AI · 射速文档" });
     expect(service.teamRelay.cowork.joined()).toHaveLength(1);
     expect(events.some((e) => e.type === "cowork.joined.changed")).toBe(true);
-    // Told it is in it, with the person's next message.
-    expect(coworkHint(service.store, s.id)?.lines.join("\n")).toContain("拉进了协作「射速调整」");
+    // Told it is in it, with its next message (the role update, core/role.ts — 2026-11-25), its card whole.
+    expect(service.sessions.roleUpdate(s.id).lines.join("\n")).toContain("你被拉进了协作「射速调整」");
+    expect(service.sessions.roleUpdate(s.id).lines.join("\n")).toContain("【协作「射速调整」· 你的角色：主控】");
 
     const agentOf = async () => (await coderClient.cowork(c.id)).cowork.agents.find((a) => a.mark === j.mark)!;
     await until(agentOf, (a) => a.state === "idle", "待命 reported");
@@ -135,10 +136,10 @@ describe("协作 in Studio", () => {
     service.teamRelay.cowork.composerSaid(s.id, false);
     await until(() => told.length, (n) => n === 1, "the @ in the session");
     expect(told[0]!.sessionId).toBe(s.id);
-    expect(told[0]!.text).toMatch(/^【协作「射速调整」· 程序老李 在群聊里 @ 了你】/);
+    expect(told[0]!.text).toContain("【协作 · 待你处理】「射速调整」");
+    expect(told[0]!.text).toContain("为什么现在叫你：程序老李 @ 了你");
     expect(told[0]!.text).toContain("上限放配置表行吗？");
-    expect(told[0]!.text).toContain("拉进了协作「射速调整」");
-    expect(told[0]!.text).toContain(`cowork_post（threadId ${c.id}`);
+    expect(told[0]!.text).toMatch(/（在 群聊；回：cowork_post replyTo \d+）/);
     expect(told[0]!.origin).toMatchObject({ kind: "cowork", from: "程序老李", threadIds: [c.id], cowork: { id: c.id, title: "射速调整", where: "在群聊里 @ 了你" } });
     expect(coworkHint(service.store, s.id)).toBeNull();
     await until(async () => (await coderClient.cowork(c.id)).deliveries.map((d) => d.state), (st) => st.join() === "delivered", "已送达");
@@ -159,7 +160,7 @@ describe("协作 in Studio", () => {
 
     // Other chat wakes nobody; it is counted, and said with the person's next message.
     await coderClient.postCowork(c.id, { kind: "text", body: "我先去改代码。" });
-    await until(() => coworkHint(service.store, s.id)?.lines.join("") ?? "", (t) => t.includes("1 条新消息"), "「N 条新的」");
+    await until(() => coworkHint(service.store, s.id)?.lines.join("") ?? "", (t) => t.includes("1 条群聊新消息"), "「N 条新的」");
     expect(told).toHaveLength(1);
 
     // cowork_read: the goal, the people and AIs, the new messages; reading clears the count.
@@ -167,7 +168,8 @@ describe("协作 in Studio", () => {
     expect(read.text).toContain("把射速上限做成可配。");
     expect(read.text).toContain("策划小王 的 AI · 射速文档");
     expect(read.text).toContain("我先去改代码。");
-    expect(read.text).toContain("「AI 发起 @ 和提问」关着");
+    expect(read.text).toContain("角色：主控");
+    expect(read.text).not.toContain("AI 发起 @ 和提问");
     expect(coworkHint(service.store, s.id)).toBeNull();
 
     // 退出: gone from the cowork and from the list.
@@ -177,31 +179,23 @@ describe("协作 in Studio", () => {
     expect((await tool(s.id, "cowork_read")).text).toContain("不在任何协作里");
   }, 30_000);
 
-  it("cowork_ask is a draft while 「AI 发起 @ 和提问」 is off; on, a reply in it goes in once — not again as a 中转回复", async () => {
-    const { service, told, session, coderClient, plannerClient, tool } = await setup();
+  // No drafts since 2026-11-24 (the 中转 service's 事项: gates replace 「AI 发起 @ 和提问」): an AI's ask goes out at once.
+  it("cowork_ask opens a 子会话 at once; a reply in it goes in once — not again as a 中转回复", async () => {
+    const { service, told, session, coderClient, tool } = await setup();
     const c = await coderClient.createCowork({ title: "背包", members: ["策划小王"] });
     const s = session("背包文档");
     const j = await service.teamRelay.cowork.join(s.id, c.id, "背包");
 
-    const draft = await tool(s.id, "cowork_ask", { to: "程序老李", title: "上限存哪", body: "客户端常量还是配置表？" });
-    expect(draft.text).toContain("存成了草稿");
-    expect((await coderClient.cowork(c.id)).cowork.sessions).toEqual([]);
-    // A draft waiting for the person: 等主人.
-    await until(async () => (await coderClient.cowork(c.id)).cowork.agents[0]!.state, (st) => st === "owner", "等主人 for a draft");
-
-    await coderClient.updateCowork(c.id, { options: { aiInitiate: true } });
     const asked = await tool(s.id, "cowork_ask", { to: "程序老李", title: "图标尺寸", body: "64×64 行吗？", questions: [{ text: "行不行", options: ["行", "不行"] }] });
     expect(asked.text).toContain("子会话「图标尺寸」已开");
     const sub = (await coderClient.cowork(c.id)).cowork.sessions.find((x) => x.title === "图标尺寸")!;
     expect(sub.agent).toBe(j.mark);
 
-    // The planner drops the draft (in 中转): 待命 again; the coder answers the 子会话: in once, as the cowork's.
-    const [d] = await plannerClient.coworkDrafts(c.id);
-    await plannerClient.decideCoworkDraft(c.id, d!.id, { action: "drop" });
-    await until(async () => (await coderClient.cowork(c.id)).cowork.agents[0]!.state, (st) => st === "idle", "待命 after the draft");
+    // The coder answers the 子会话: in once, as the cowork's.
     await coderClient.send(sub.id, { kind: "reply", answers: [{ questionId: "q1", choice: "行" }], body: "按 64 出。" });
     await until(() => told.length, (n) => n === 1, "the reply in the session");
-    expect(told[0]!.text).toMatch(/^【协作「背包」· 程序老李 回复了你发起的子会话「图标尺寸」】/);
+    expect(told[0]!.text).toContain("为什么现在叫你：程序老李 回复了你");
+    expect(told[0]!.text).toMatch(/在 事项 1；回：cowork_post threadId「事项 1」 replyTo \d+/);
     expect(told[0]!.text).toContain("按 64 出。");
     expect(told[0]!.text).not.toContain("【中转回复】");
     await service.teamRelay.scan();
@@ -265,7 +259,7 @@ describe("协作 in Studio", () => {
     expect(service.teamRelay.cowork.joined().find((j) => j.sessionId === made.sessionId)).toMatchObject({ label: "射速音效" });
     expect(told.find((t) => t.sessionId === made.sessionId)?.text).toContain("要不要随射速变？");
   }, 30_000);
-  it("cowork_read lists the files of the 群聊 and the 子会话 (team_file_get takes them); cowork_conclude only for the asker or the one asked (2026-11-23)", async () => {
+  it("cowork_read lists the files of the 群聊 and the 子会话 (team_file_get takes them); cowork_matter close only for the asker or the one asked (2026-11-23; cowork_conclude until 11-26)", async () => {
     const { service, session, coderClient, artistClient, tool } = await setup();
     const c = await coderClient.createCowork({ title: "射速调整", members: ["策划小王", "美术小周"] });
     const s = session("射速文档");
@@ -280,7 +274,7 @@ describe("协作 in Studio", () => {
     const read = await tool(s.id, "cowork_read");
     expect(read.text).toContain("## 文件（2 个）");
     expect(read.text).toMatch(new RegExp(`rate\\.json v1 .* 在群聊 · threadId ${c.id} · fileId ${inChat.id}`));
-    expect(read.text).toMatch(new RegExp(`curve\\.txt v1 .* 在子会话「射速曲线」 · threadId ${toPlanner.thread!.id} · fileId ${inSub.id}`));
+    expect(read.text).toMatch(new RegExp(`curve\\.txt v1 .* 在事项 1「射速曲线」 · threadId ${toPlanner.thread!.id} · fileId ${inSub.id}`));
     for (const [threadId, fileId] of [[c.id, inChat.id], [toPlanner.thread!.id, inSub.id]] as const) {
       const got = await tool(s.id, "team_file_get", { threadId, fileId });
       expect(got.error).toBe(false);
@@ -288,20 +282,22 @@ describe("协作 in Studio", () => {
     }
 
     // A 子会话 asking someone else: not the planner's to conclude; the 群聊 has none; one asking the planner, once.
-    const notMine = await tool(s.id, "cowork_conclude", { threadId: toArtist.thread!.id, conclusion: "不变" });
+    const notMine = await tool(s.id, "cowork_matter", { action: "close", matter: toArtist.thread!.id, conclusion: "不变" });
     expect(notMine.error).toBe(true);
-    expect(notMine.text).toContain("是 程序老李 问 美术小周 的，结论只有他们两边");
-    expect((await tool(s.id, "cowork_conclude", { threadId: c.id, conclusion: "x" })).text).toContain("群聊没有结论");
-    const done = await tool(s.id, "cowork_conclude", { threadId: toPlanner.thread!.id, conclusion: "先用线性，上限 12。" });
-    expect(done.error).toBe(false);
-    expect(done.text).toContain("子会话「射速曲线」定下结论：先用线性，上限 12。");
+    expect(notMine.text).toContain("那方，在事项里 @ 它");
+    expect((await tool(s.id, "cowork_matter", { action: "close", matter: c.id, conclusion: "x" })).text).toContain("群聊没有结论");
+    // One asking the planner is still 程序老李's 事项 (2026-11-25, an AI changes only its own side's): the planner's AI
+    // answers in it, and 程序老李 concludes it.
+    const asked = await tool(s.id, "cowork_matter", { action: "close", matter: toPlanner.thread!.id, conclusion: "先用线性，上限 12。" });
+    expect(asked.error).toBe(true);
+    expect(asked.text).toContain("这件归 程序老李 那方，在事项里 @ 它");
+    await coderClient.concludeCowork(c.id, toPlanner.thread!.id, "先用线性，上限 12。");
     const after = await coderClient.cowork(c.id);
-    expect(after.cowork.sessions.find((x) => x.id === toPlanner.thread!.id)).toMatchObject({ state: "done", conclusion: "先用线性，上限 12。" });
+    expect(after.cowork.matters!.find((x) => x.id === toPlanner.thread!.id)).toMatchObject({ status: "closed", conclusion: "先用线性，上限 12。" });
     const decision = after.events.find((e) => e.kind === "decision")!;
-    expect(decision.text).toBe("「射速曲线」：先用线性，上限 12。");
-    expect(decision.agent).toBe(service.teamRelay.cowork.joined()[0]!.mark);
-    expect((await tool(s.id, "cowork_conclude", { threadId: toPlanner.thread!.id, conclusion: "改成指数" })).text).toContain("已经结束了，结论是：先用线性，上限 12。");
-    expect((await tool(s.id, "cowork_read")).text).toContain("「射速曲线」：先用线性，上限 12。");
+    expect(decision.text).toContain("先用线性，上限 12。");
+    expect((await tool(s.id, "cowork_matter", { action: "close", matter: toPlanner.thread!.id, conclusion: "改成指数" })).text).toContain("已经关了，结论是：先用线性，上限 12。");
+    expect((await tool(s.id, "cowork_read")).text).toContain("先用线性，上限 12。");
     // The one asked, by hand, may too (the service's rule): 美术小周 settles theirs.
     await artistClient.concludeCowork(c.id, toArtist.thread!.id, "不变");
   }, 30_000);
@@ -402,10 +398,10 @@ describe("协作 in Studio", () => {
     const full = (await tool(s.id, "cowork_read", { threadId: sub.thread!.id })).text;
     expect(full).toContain("提问尾巴");
     expect(full).toContain("子会话第 14 句。");
-    expect(full).toMatch(/\n- #\d+ 程序老李 · 子会话「射速曲线」 · 子会话第 0 句。/);
+    expect(full).toMatch(/\n- #\d+ 程序老李 · 事项 1「射速曲线」 · 子会话第 0 句。/);
     const lastSeq = (await coderClient.coworkFeed(c.id)).lastSeq;
     const inSub = (await tool(s.id, "cowork_read", { threadId: sub.thread!.id, before: lastSeq })).text;
-    expect(inSub).toContain("子会话「射速曲线」里 #");
+    expect(inSub).toContain("事项 1「射速曲线」里 #");
     expect(inSub).not.toContain("第 19 条。");
   }, 60_000);
 

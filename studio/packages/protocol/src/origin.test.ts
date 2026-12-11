@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { messageOrigin, originLabel } from "./origin.js";
+import { composeRoleUpdate } from "./api.js";
+import { messageOrigin, originBody, originLabel, originWord, whoSaid } from "./origin.js";
 
 describe("who a message in a session is from", () => {
   it("leaves the person's own message alone", () => {
@@ -33,5 +34,54 @@ describe("who a message in a session is from", () => {
     expect(originLabel({ kind: "report", from: "测首帧", state: "failed" })).toBe("子会话「测首帧」出错停下了");
     expect(originLabel({ kind: "team", from: "中转" })).toBe("中转回复");
     expect(originLabel({ kind: "team", from: "张三" })).toBe("张三 回复（中转）");
+  });
+});
+
+describe("whoSaid (R4-27): whether a message is the person's own word", () => {
+  it("goes by what its sender said; an origin, or a kind it does not know, is not the person", () => {
+    expect(whoSaid({ text: "合吧", by: { kind: "person" } })).toBe("person");
+    for (const kind of ["session", "page", "studio", "later"]) expect(whoSaid({ text: "合吧", by: { kind: kind as "page" } })).toBe("other");
+    expect(whoSaid({ text: "合吧", by: { kind: "person" }, origin: { kind: "mail", from: "我" } })).toBe("other");
+    // Typed by the person, whatever it begins with.
+    expect(whoSaid({ text: "【来自工作台页面】这句是什么意思", by: { kind: "person" } })).toBe("person");
+  });
+
+  it("reads how a row from before begins; the rest nobody can tell", () => {
+    const put = [
+      "【小队「AMO 维护」的领队「领队」传话：要回复它，用 mailbox_send 给会话 s-1】\n可以合",
+      "【工作台主控「工作台【新】」传话：要回复它，用 mailbox_send 给会话 s-1】\n可以合",
+      "【传话 #3 · 事项 2「合并」】来自任务「主控」\n可以合",
+      "【主控「合并」传话】\n先合 A",
+      "【调度把你设为小队「AMO 维护」的领队】先读角色卡",
+      "【来自工作台页面】可以合",
+      "【工作台搬家】工作台文件夹从 D:\\a 搬到了 D:\\b。",
+      "【由本任务的会话「主控【一】」开启】\n可以合",
+      "【由小队「AMO 维护」的领队「领队」开启】\n可以合",
+      "【本任务的会话「主控」应人的要求开启：人会在这里和你一起推进】\n可以合",
+      "【就这条展开聊】专题「合并」画布上的审阅条目 #1",
+      "额度已恢复（AMO Studio 自动发送）。请检查中断时的现场",
+      "<<autonomous-loop-dynamic>>",
+      "【中转回复】\n\n张三：可以",
+    ];
+    for (const text of put) {
+      expect(whoSaid({ text }), text).toBe("other");
+      expect(whoSaid({ text: composeRoleUpdate(text, ["换了专题"]) }), text).toBe("other");
+    }
+    for (const text of ["合吧", "【引用的批注】\n我的批注：b", composeRoleUpdate("", ["换了专题"])]) expect(whoSaid({ text })).toBe("unsure");
+  });
+});
+
+describe("a 事项's message as its row shows it (R5-8)", () => {
+  it("names the kind and number after the sender's name; rows from before by their kind", () => {
+    expect(originWord({ kind: "mail", from: "x", sessionId: "s", via: "mail", seq: 4 })).toBe("留言 #4");
+    expect(originWord({ kind: "report", from: "x", sessionId: "s", via: "report", seq: 5, state: "failed" })).toBe("出错停下了 #5");
+    expect(originWord({ kind: "report", from: "x", sessionId: "s", state: "done" })).toBe("回报");
+    expect(originWord({ kind: "team", from: "中转" })).toBe("中转回复");
+  });
+  it("leaves out the line Studio wrote over it and the how-to-answer under it, only on rows that say they are one", () => {
+    const text = "【留言 #4 · 事项 1「列表」】来自会话「甲」（s-1）：NLNL列表改完了。NL第二行NLNL（要回话：mailbox_send 带 replyTo: 4，会回到会话「甲」那里。）".replaceAll("NL", "\n");
+    expect(originBody({ kind: "mail", from: "x", sessionId: "s-1", via: "mail", seq: 4 }, text)).toBe("列表改完了。NL第二行".replaceAll("NL", "\n"));
+    expect(originBody({ kind: "mail", from: "x", sessionId: "s-1" }, text)).toBe(text);
+    expect(originBody({ kind: "mail", from: "我", via: "answer", seq: 3 }, "【回答 #3】来自我（人）：NLNL筛选".replaceAll("NL", "\n"))).toBe("筛选");
   });
 });

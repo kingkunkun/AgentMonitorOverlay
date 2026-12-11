@@ -116,6 +116,8 @@
 /* 立即发送 (2026-11-02): under a message the model has not read yet (or never will), what it is and what to do. */
 .msg-delivery { display: flex; align-items: center; gap: 8px; font-size: 12px; line-height: 18px; color: var(--chat-caption); }
 .msg-delivery.unsent .msg-delivery-state { color: var(--chat-warn); }
+/* 撤回 (R3-5, 2026-12-03): the person's bubble the model never read, faded so it does not read as said. */
+.msg-user-row:has(> .msg-delivery.withdrawn) > .msg-user { opacity: 0.5; }
 /* 问题 #16: 立即发送 under way — the turn may take a few seconds to give way; the line breathes so it reads as working. */
 .msg-delivery.interrupting .msg-delivery-state { color: var(--chat-brand); animation: msg-delivery-pulse 1.4s ease-in-out infinite; }
 @keyframes msg-delivery-pulse { 50% { opacity: 0.45; } }
@@ -143,6 +145,14 @@
 .msg-origin-head { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 30px; padding: 4px 10px; border: none; background: none; color: var(--chat-label); font: inherit; font-size: 13px; line-height: 20px; text-align: left; cursor: pointer; }
 .msg-origin-head > svg { flex: none; color: var(--chat-dim); }
 .msg-origin-head:hover { background: var(--chat-hover); }
+/* 是哪个队员 (R5-8): the head with a name in it is no button itself; its arrow is, and the name goes to that session. */
+.msg-origin-fold { flex: none; display: inline-flex; align-items: center; padding: 0; border: none; background: none; color: var(--chat-dim); cursor: pointer; }
+.msg-origin-who { flex: none; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0; border: none; background: none; color: var(--primary); font: inherit; font-weight: 600; cursor: pointer; }
+.msg-origin-who:hover { text-decoration: underline; }
+.msg-origin-tag { flex: none; padding: 0 5px; border: 1px solid var(--primary); border-radius: var(--r-m); color: var(--primary); font-size: 11px; line-height: 16px; font-weight: 400; }
+.msg-origin-word { font-weight: 400; color: var(--chat-dim); }
+.msg-origin-what { font-weight: 400; color: var(--chat-dim); }
+.msg-origin-head > .msg-origin-what { flex: none; }
 .msg-origin-mark { flex: none; color: var(--chat-success); font-weight: 600; }
 .msg-origin-mark.failed { color: var(--chat-error); }
 .msg-origin-mark.stopped { color: var(--chat-warn); }
@@ -310,7 +320,7 @@
 .approval-title { font-weight: 600; color: var(--chat-label); }
 .approval-wait { margin-left: auto; font-size: 12px; color: var(--attention); }
 .approval-detail { display: block; padding: 8px 10px; border-radius: var(--r-s); border: 1px solid var(--chat-hairline); background: var(--chat-panel); color: var(--chat-label); font-family: var(--font-code); font-size: 12px; line-height: 19px; white-space: pre-wrap; word-break: break-all; }
-.approval-cwd { font-size: 12px; color: var(--chat-dim); }
+.approval-cwd { font-size: 12px; color: var(--chat-dim); overflow-wrap: anywhere; }
 .approval-actions { display: flex; gap: 8px; }
 .approval-actions button { border-radius: var(--r-btn); }
 
@@ -485,3 +495,21 @@
 .wake-bar .btn-ghost { flex: none; }
 .tree-wake { flex: none; font-size: 11px; color: var(--running-text); white-space: nowrap; }
 .tree-wake[data-kind="limit"] { color: var(--attention); }
+
+/* ---- 审批规则 (R5-3): 「这类以后都允许…」 on a card, and which rule let a row through ------------------------------ */
+
+.approval .rule-open { align-self: flex-start; margin-left: -6px; }
+.rule-offer { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--attention-border); }
+.rule-part { display: flex; flex-direction: column; gap: 6px; }
+.rule-raw { font-family: var(--font-code); font-size: 12px; color: var(--chat-dim); word-break: break-all; }
+.rule-kinds, .rule-scope { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12.5px; color: var(--chat-label); }
+.rule-kinds label, .rule-scope label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.rule-scope select { height: 26px; max-width: 240px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 12.5px; }
+/* A textarea that grows with its text: a workflow script's path is read in full, not cut off (R5-3, 2026-12-09). */
+.rule-text { font-family: var(--font-code); font-size: 12px; height: auto; padding: 6px 10px; line-height: 18px; resize: none; overflow: hidden; white-space: pre-wrap; word-break: break-all; }
+.rule-hint { font-size: 12px; color: var(--chat-dim); }
+.rule-hint.error { color: var(--chat-error); }
+.rule-hint.rule-warn { color: var(--chat-warn); }
+.rule-note { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--chat-dim); }
+.rule-note-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rule-note-line code { font-family: var(--font-code); font-size: 12px; color: var(--chat-label); word-break: break-all; }

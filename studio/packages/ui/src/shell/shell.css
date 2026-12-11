@@ -45,6 +45,8 @@
 .view-tab:hover { color: var(--text); }
 .view-tab[aria-current="page"] { color: var(--text); background: var(--panel); font-weight: 600; box-shadow: 0 1px 0 var(--shadow-soft); }
 .view-tab:disabled { cursor: default; opacity: 0.55; }
+/* 待我处理 (2026-11-25): what waits, beside the label. */
+.view-tab-count { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; margin-left: 5px; padding: 0 4px; box-sizing: border-box; border-radius: 8px; background: var(--attention); color: var(--on-attention); font-size: 10.5px; font-weight: 600; vertical-align: 1px; }
 .spacer { flex: 1; }
 .needs { height: var(--ctl); padding: 0 var(--ctl-px); border-radius: var(--r-btn); border: 1px solid var(--attention-border); background: var(--attention-bg); color: var(--attention); font-size: var(--fs-sm); font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 8px; }
 
@@ -64,7 +66,11 @@
 .add-ws-actions { display: flex; gap: 6px; }
 
 .main-col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.main-stack { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; }
 .main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: auto; }
+/* A kept page behind another (ViewDef.keep): laid out at its size all the while — display: none would give its frame the
+   size 0 (a resize for the page, its scrolling lost) — but not painted, pressed or reached with Tab. */
+.main.kept[data-front="false"] { position: absolute; inset: 0; visibility: hidden; content-visibility: hidden; pointer-events: none; }
 
 /* The row under the title bar (stage 12): the views' tabs, then "+ 新任务" at the right. It does not drag the window. */
 .viewbar { flex: none; display: flex; align-items: center; gap: 12px; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--bg-header); }

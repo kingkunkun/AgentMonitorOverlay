@@ -3,7 +3,7 @@ import { STUDIO_DISPLAY_NAME } from "@amo-studio/protocol";
 import type { Scope } from "../board/Board.js";
 import { scratchpadBridge } from "../scratchpad/bridge.js";
 import { showToast } from "../lib/toast.js";
-import type { AnyViewDef, View } from "./views.js";
+import type { AnyViewDef, AppData, View } from "./views.js";
 import { RemoteIcon } from "./BackButton.js";
 import { WindowControls } from "./WindowControls.js";
 import { CooperationMenu } from "./CooperationMenu.js";
@@ -76,6 +76,7 @@ export function TopBar({
   onMarks,
   nav,
   needs,
+  onNeeds,
   scopeName,
   remote,
   duty,
@@ -92,6 +93,8 @@ export function TopBar({
   /** 书签 (文件标记 before 2026-10-19): the bookmarks window. */
   onMarks?: () => void;
   needs: number;
+  /** 「需要你」 clicked; without it, the list. */
+  onNeeds?(): void;
   scopeName: string;
 }) {
   const scratchpad = scratchpadBridge();
@@ -112,7 +115,7 @@ export function TopBar({
       {cooperationLink && <HashPresetButton link={cooperationLink} />}
       {cooperationLink && <BuildMenu link={cooperationLink} />}
       {needs > 0 && (
-        <button type="button" className="needs" onClick={() => onView({ kind: "board" })} data-testid="needs-you">
+        <button type="button" className="needs" onClick={onNeeds ?? (() => onView({ kind: "board" }))} data-testid="needs-you">
           <span className="dot" style={{ background: "var(--attention)", width: 7, height: 7 }} />
           需要你 {needs}
         </button>
@@ -190,15 +193,21 @@ export function ViewBar({
   view,
   scope,
   onView,
+  lead,
+  data,
   disabled = false,
 }: {
   views: readonly AnyViewDef[];
+  /** For a tab's count (待我处理). */
+  data?: AppData;
   view: View | null;
   scope: Scope;
   onView(view: View): void;
   onNew?: () => void;
   /** 搜索 (stage 14), left of "+ 新任务". */
   search?: ReactNode;
+  /** 工作台's 「主控」 (desk/LeadPop.tsx, 测试功能), right beside "+ 新任务". */
+  lead?: ReactNode;
   disabled?: boolean;
 }) {
   return (
@@ -213,11 +222,20 @@ export function ViewBar({
           return (
             <button key={def.kind} type="button" className="view-tab" aria-current={current ? "page" : undefined} title={def.kind === "board" ? "打开看板（~）" : undefined} onClick={() => onView(target)} disabled={disabled}>
               {def.tab.label}
+              {(() => {
+                const n = data && def.tab.count ? def.tab.count(data) : 0;
+                return n > 0 ? (
+                  <span className="view-tab-count" data-testid={`tab-count-${def.kind}`}>
+                    {n}
+                  </span>
+                ) : null;
+              })()}
             </button>
           );
         })}
       </nav>
       <div className="spacer" />
+      {lead}
     </div>
   );
 }

@@ -8,12 +8,14 @@ import { ChannelDialog } from "./ChannelDialog.js";
 import { QuickModelsSection } from "./QuickModelsSection.js";
 import { TranslationSection } from "./TranslationSection.js";
 import { DshSection } from "./DshSection.js";
+import { AgySection } from "./AgySection.js";
 import { ClaudeCodeSection } from "./ClaudeCodeSection.js";
 import { ClaudeAccountsSection } from "./ClaudeAccountsSection.js";
 import { GeminiSection } from "./GeminiSection.js";
 import { VisibleModelsSection } from "./VisibleModelsSection.js";
 import { NewChatDefaultsSection } from "./NewChatDefaultsSection.js";
 import { useProfiles } from "../lib/balance.js";
+import { lastModelView, type ModelView } from "./model-view.js";
 
 /** What each 「+ … 方案」 adds. */
 const ADD_HINT = {
@@ -30,7 +32,7 @@ const ADD_HINT = {
 /** The built-in Claude subscription channel: it signs in through the person's own Claude Code. */
 const CLAUDE_SUBSCRIPTION = "claude-subscription";
 
-type View = { kind: "channel"; id: string } | { kind: "visible" } | { kind: "new-chat" } | { kind: "quick" } | { kind: "presets" } | { kind: "translation" };
+type View = ModelView | { kind: "visible" } | { kind: "new-chat" } | { kind: "translation" };
 
 /** What was open last: 设置 opens on it again (for this window). */
 let lastView: View | null = null;
@@ -39,7 +41,12 @@ export function ModelsPage({ link, settings, initialView }: { link: HostLink; se
   const [list] = useCredentials(link);
   const profiles = useProfiles(link);
   const [channels, reloadChannels] = useChannels(link);
-  const [view, setViewState] = useState<View | null>(() => initialView ? { kind: initialView } : lastView);
+  const [view, setViewState] = useState<View | null>(() => {
+    const requested = lastModelView.view;
+    lastModelView.view = null;
+    if (initialView) return { kind: initialView };
+    return requested ?? lastView;
+  });
   const setView = (v: View | null) => {
     lastView = v;
     setViewState(v);
@@ -66,7 +73,11 @@ export function ModelsPage({ link, settings, initialView }: { link: HostLink; se
       </>
     ) : profile && !profile.custom && profile.runtime === "dsh" ? (
       <DshSection link={link} credentialId={profile.credentialId} />
-    ) : profile?.runtime === "gemini" ? <GeminiSection link={link} profileId={profile.id} /> : undefined;
+    ) : profile?.runtime === "gemini" ? (
+      <GeminiSection link={link} profileId={profile.id} />
+    ) : profile?.runtime === "agy" ? (
+      <AgySection link={link} />
+    ) : undefined;
 
   const select = (v: View) => {
     setView(v);

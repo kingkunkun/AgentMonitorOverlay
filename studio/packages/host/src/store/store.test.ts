@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { Session, SessionItem } from "@amo-studio/protocol";
 import { removeTempDir } from "@amo-studio/testkit";
 import { MIGRATIONS } from "./migrations.js";
-import { Store, StoreTooNewError } from "./store.js";
+import { Store, StoreTooNewError, UNFINISHED_ITEM } from "./store.js";
 
 const open: Store[] = [];
 const dirs: string[] = [];
@@ -44,11 +44,11 @@ describe("Store", () => {
   it("applies migrations once", () => {
     const path = tempDbPath();
     const first = makeStore(path);
-    expect(first.schemaVersion()).toBe(30);
+    expect(first.schemaVersion()).toBe(MIGRATIONS.length);
     first.db.prepare("INSERT INTO studio_request_usage VALUES (?,?,?,?,?)").run("2026-01-01", "fixture", 3, 2, 1);
     open.pop()!.close();
     const reopened = makeStore(path);
-    expect(reopened.schemaVersion()).toBe(30);
+    expect(reopened.schemaVersion()).toBe(MIGRATIONS.length);
     expect(reopened.db.prepare("SELECT input,cached,output FROM studio_request_usage").get()).toMatchObject({ input: 3, cached: 2, output: 1 });
   });
 
@@ -65,10 +65,10 @@ describe("Store", () => {
       db.prepare("INSERT INTO company_agents VALUES (?,?)").run("fixture", "{}");
     } finally { db.close(); }
     const store = makeStore(path);
-    expect(store.schemaVersion()).toBe(30);
+    expect(store.schemaVersion()).toBe(MIGRATIONS.length);
     expect(store.db.prepare("SELECT input,cached,output FROM studio_request_usage").get()).toMatchObject({ input: 3, cached: 2, output: 1 });
     expect(store.db.prepare("SELECT id FROM company_agents").get()).toMatchObject({ id: "fixture" });
-    expect(store.db.prepare("PRAGMA table_info(sessions)").all().map((r) => r.name)).toEqual(expect.arrayContaining(["fork_of", "rank"]));
+    expect(store.db.prepare("PRAGMA table_info(sessions)").all().map((r) => r.name)).toEqual(expect.arrayContaining(["fork_of", "rank", "ask_first", "squad_id"]));
   });
 
   it("refuses data a newer Studio migrated, says so for the person, and leaves the file alone (2026-10-28)", () => {
@@ -225,6 +225,25 @@ describe("Store", () => {
     expect(store.findItems(main.id, "background", { taskId: "bg-1" }).map((i) => i.id)).toEqual(["b1"]);
     expect(() => store.findItems(main.id, "turn", { "a') OR 1=1 --": "x" })).toThrow(/bad item field/);
     expect(store.listUnfinishedItems(main.id).map((i) => i.id)).toEqual(["t2", "g2", "q1", "b1"]);
+    // An item that finishes leaves the index; one replaced into being under way joins it.
+    store.replaceItem({ ...store.getItem("t2")!, state: "completed" } as never);
+    store.replaceItem({ ...store.getItem("g1")!, streaming: true } as never);
+    expect(store.listUnfinishedItems(main.id).map((i) => i.id)).toEqual(["g1", "g2", "q1", "b1"]);
+  });
+
+  it("reads the items under way from their index, not every item (R3-11: 8.5 s of a Host's start on 260 000 items)", () => {
+    const store = makeStore();
+    const plan = store.db.prepare(`EXPLAIN QUERY PLAN SELECT * FROM items WHERE session_id = ? AND ${UNFINISHED_ITEM} ORDER BY seq`).all("s") as Array<{ detail: string }>;
+    expect(plan.map((p) => p.detail).join(" | ")).toContain("USING INDEX items_unfinished");
+    // So do the questions and approvals still waiting, asked for with every read of a session's last items (R4-5).
+    const asked: string[] = [];
+    const prepare = store.db.prepare.bind(store.db);
+    store.db.prepare = (sql: string) => (asked.push(sql), prepare(sql));
+    expect(store.listPendingItems("s")).toEqual([]);
+    store.db.prepare = prepare;
+    expect((prepare(`EXPLAIN QUERY PLAN ${asked[0]}`).all("s") as Array<{ detail: string }>).map((p) => p.detail).join(" | ")).toContain("USING INDEX items_unfinished");
+    // Not a migration: an older Studio still opens the data (schema version unchanged by it).
+    expect(store.schemaVersion()).toBe(MIGRATIONS.length);
   });
 
   it("stores annotations, canvas and todos", () => {

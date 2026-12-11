@@ -1,29 +1,32 @@
 import { useEffect, useRef, useState } from "react";
 import { useTopicsVisible } from "../lib/topicsVisible.js";
-import { BOOKMARKS_ENABLED, REMOTE_KINDS, REMOTE_ORDER_SINCE, REMOTE_TRACKS_SINCE, isCommon, remoteHeldTasks, type Annotation, type ChecklistItem, type ModelProfile, type NewSessionInput, type Session, type SessionOptions, type Task, type TaskColumn, type TodoView, type Topic, type Workspace } from "@amo-studio/protocol";
+import { BOOKMARKS_ENABLED, REMOTE_KINDS, REMOTE_ORDER_SINCE, REMOTE_TRACKS_SINCE, remoteHeldTasks, type ChecklistItem, type ModelProfile, type NewSessionInput, type Session, type SquadView, type Task, type TaskColumn, type TodoView, type Topic, type Workspace } from "@amo-studio/protocol";
 import { call, HostApiError, type HostLink, type Passage } from "../host/client.js";
 import { rememberedSession, rememberSession } from "../shell/lastPlace.js";
 import { navHistory } from "../shell/navHistory.js";
 import { shortModel } from "../lib/profiles.js";
 import { StartingCover } from "../lib/StartingCover.js";
-import { sessionModelName, useProfileChoices } from "../lib/choices.js";
 import { SessionTree } from "./SessionTree.js";
 import { forkOffOf, SessionThread, sessionRuntime, useSessionData } from "./SessionThread.js";
 import { revealRow } from "./revealRow.js";
+import { SessionSide, SideToggle, useSideShown } from "./SessionSide.js";
 import { ForkDialog } from "./ForkDialog.js";
 import { NewSessionDialog } from "./NewSessionDialog.js";
-import { flash } from "./ReplyNav.js";
-import { annotationRange, flashAnnotation, flashRange, highlightsSupported, scrollToBox } from "../review/highlights.js";
-import { REVEAL_ITEM_EVENT } from "../chat/Transcript.js";
+import { MakeLeadDialog, SquadSessionDialog } from "../desk/SquadStart.js";
+import { useDesk } from "../desk/useDesk.js";
+import { usePassage } from "./locate.js";
 import { useSettings } from "../settings/useSettings.js";
 import { showToast } from "../lib/toast.js";
-import { AnnotationPanel } from "../review/AnnotationPanel.js";
-import { MailPanel, useTaskMail } from "../collab/MailPanel.js";
+import { goSession } from "../lib/goSession.js";
+import { useLocalPending, useTaskMail } from "../collab/useInbox.js";
+import { AskPanel } from "../collab/MailAsk.js";
 import { DecisionPanel, useOpenDecisions } from "../collab/DecisionPanel.js";
+import { liveDecisions } from "../lib/decisions.js";
 import { NotesPanel, useTaskNotes } from "../collab/NotesPanel.js";
 import { ChecklistPanel } from "../collab/ChecklistPanel.js";
 import { EditableName } from "./EditableName.js";
 import { openReview, useIsGitRepo } from "../gitreview/open.js";
+import { mainSessionId } from "../viewer/owner.js";
 import { latestMainSession } from "../gitreview/logic.js";
 import { OnCanvasToggle } from "../canvas/OnCanvasToggle.js";
 import { openMarks } from "../marks/open.js";
@@ -33,7 +36,7 @@ import { FilePreview } from "../files/FilePreview.js";
 import { ArchiveIcon, formatDay, TaskArchivedDialog } from "./Archived.js";
 import { BackButton } from "../shell/BackButton.js";
 import { PopMenu, StatusMenu, TaskMeta, TopicPicker, below, useGitBranch, type Anchor } from "./TaskHead.js";
-import { SessionBanners, SessionHead } from "./SessionHead.js";
+import { SessionBar } from "./SessionBar.js";
 import { DescriptionDialog } from "./DescriptionDialog.js";
 import { canBindTodo, loadTodoForBind, TodoBindDialog, type TodoBindTarget } from "./TodoBindDialog.js";
 import { PlanBanner, useTaskPlans } from "../taskplans/TaskPlans.js";
@@ -41,19 +44,19 @@ import { RelayBanner, useRelays } from "../relays/Relays.js";
 import { TeamRelayBanner, useTeamSends, useTeamThreads } from "../teamrelay/TeamRelay.js";
 import { MattersPanel } from "../tracks/MattersPanel.js";
 import { useWhiteboardMarks, WhiteboardView } from "../whiteboard/WhiteboardView.js";
-import { CoworkBar, CoworkJoinDialog, useCoworkJoined } from "../teamrelay/Cowork.js";
 import { TowerSwitch, TowerView, useTracksOn, type TowerPickTarget } from "../tracks/TowerView.js";
 import { cardWindowOpen, composerInWindow, roundChatTarget, useRoundWindows } from "../tracks/rounds.js";
 import { experimentalOn } from "../lib/features.js";
 import type { ReadPlace } from "./readPlace.js";
 import { copyStatus, grantsOf, useRemote } from "../remote/remote.js";
+import { MarkTag } from "../lib/MarkTag.js";
+import { TaskMarks } from "../lib/taskMarks.js";
 import { GrantDialog } from "./GrantDialog.js";
 import { RemoteBanner } from "./RemoteBanner.js";
 import { useStoredIds } from "../lib/storedIds.js";
 import { ALSO_MINE_KEY, PINNED_KEY } from "../focus/pins.js";
 import { readStored, writeStored } from "../lib/stored.js";
 import { writeSessionDraft } from "./sessionDraft.js";
-import { copySessionRef } from "../lib/copyRef.js";
 
 /** Whether the right column (进度、批注、留言…) shows; off by default, remembered per window. */
 const SIDEBAR_KEY = "amo.taskSidebar";
@@ -83,12 +86,16 @@ interface TaskPageProps {
   /** What "←" says: where it returns (看板 or 画布). */
   backLabel?: string;
   onBack(): void;
+  /** The 小队: one's 领队 can be a session of this task (R4-14). */
+  squads?: readonly SquadView[] | undefined;
+  /** 起小队… done (R4-2): its page; also a 队员 of one, from its 领队's conversation here. */
+  onSquad?(squadId: string, sessionId: string): void;
 }
 
 type Toast = { text: string; command?: string; error?: boolean } | null;
 
 /** Task page: session tree | conversation with composer. Annotations and the scratchpad join in stage 2. */
-export function TaskPage({ link, task, sessions, tasks = [task], workspaces, topics = [], profiles, checklist = [], initialSessionId, passage, restoreScroll, justCreated = false, backLabel = "看板", onBack }: TaskPageProps) {
+export function TaskPage({ link, task, sessions, tasks = [task], workspaces, topics = [], profiles, checklist = [], initialSessionId, passage, restoreScroll, justCreated = false, backLabel = "看板", onBack, squads, onSquad }: TaskPageProps) {
   const topicsOn = useTopicsVisible();
   const own = sessions.filter((s) => s.taskId === task.id);
   const liveSessionCount = own.filter((s) => !s.archivedAt).length;
@@ -121,10 +128,7 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
   }, [task.id, session?.id]);
   const settings = useSettings(link);
   const sessionData = useSessionData(link, session?.id ?? null);
-  const { items, annotations, annotationRefs } = sessionData;
-  // The model by name ("GPT-6.1 Sol", "Opus 5.5"), also when it is the profile's default.
-  const { choices: sessionChoices } = useProfileChoices(link, session?.profileId);
-  const modelText = session ? sessionModelName(sessionChoices, session.options) : null;
+  const { items, annotations } = sessionData;
   const profile = (id: string) => profiles.find((p) => p.id === id);
   // 远程 (step 2, 2026-10-29): a copy of a task another computer granted this one (it runs there: no Git Review,
   // terminal, files or changes to the task here), or a task of this computer granted to other devices.
@@ -148,9 +152,7 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
   const [picking, setPicking] = useState<"topic" | null>(null);
   const [taskMenu, setTaskMenu] = useState<Anchor | null>(null);
   const [describing, setDescribing] = useState(false);
-  // 拉进协作 (2026-11-23): the session whose dialog is open.
-  const [coworking, setCoworking] = useState<string | null>(null);
-  /** 绑定到待办 (问题 #10): the 便签's 待办 to pick from, for the task or one of its sessions. */
+  /** 绑定到待办 (问题 #10): the 便签's 待办 to pick from, for the task (a session's: SessionBar). */
   const [todoBind, setTodoBind] = useState<{ view: TodoView; target: TodoBindTarget } | null>(null);
   const bindTodo = (target: TodoBindTarget) => void loadTodoForBind().then((view) => view && setTodoBind({ view, target }));
   // 拆任务提案 this task (a 主控) made, while they wait for the person (also on its topic's canvas).
@@ -160,12 +162,14 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
   // 会话里用中转 (2026-10-30): what its sessions ask to send through 中转, and whom they wait on there.
   const teamSends = useTeamSends(link);
   const teamThreads = useTeamThreads(link);
-  const coworkJoined = useCoworkJoined(link);
   // 脉络的楼 (2026-11-15, behind 测试功能「脉络」): a 脉络会话 opens as its building; the switch above the conversation goes
   // to the other view for now (kept per session while the page is open). Not for a remote task's copy.
   // A copy (远程, 2026-11-15, the user: 我是远端操控好像看不到): its building comes from the computer it runs on (rt.tracks),
   // which an older Studio there does not answer — then the row says so instead of the switch.
   const tracksEnabled = experimentalOn(settings?.experimentalFeatures, "tracks");
+  // Not in the 工作台主控's own task: what it starts there are the 调度's 队员 (the Host refuses it too).
+  const deskInfo = useDesk(link, experimentalOn(settings?.experimentalFeatures, "desk"));
+  const deskEnabled = !!deskInfo && deskInfo.taskId !== task.id;
   // 拖拽排序 (2026-11-17): a copy's list is put in order on its own computer, which an older Studio there cannot do.
   const orderOff = !copy ? null : copy.state === "revoked" ? "授权已收回：不能再调整会话的顺序" : !task.remote?.order ? `${copy.name} 上的 Studio 要更新到 ${REMOTE_ORDER_SINCE} 或更新的版本，才能在这台电脑上调整会话的顺序` : null;
   const tracksOff = copy && !task.remote?.kinds?.includes(REMOTE_KINDS.tracks) ? `${copy.name} 上的 Studio 要更新到 ${REMOTE_TRACKS_SINCE} 或更新的版本，才能在这台电脑上看这个会话的脉络` : undefined;
@@ -193,11 +197,7 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
   }, [towerId]);
   // While one shows the building's own session, the composer is there: here a line says so (and brings it forward).
   const composerAway = !!towerId && composerInWindow(rounds, towerId);
-  const [sidebar, setSidebarState] = useState(() => readFlag(SIDEBAR_KEY));
-  const setSidebar = (on: boolean) => {
-    setSidebarState(on);
-    writeFlag(SIDEBAR_KEY, on);
-  };
+  const [sidebar, setSidebar] = useSideShown(SIDEBAR_KEY);
   // A task just made opens with its list hidden (it has one session: nothing to choose between); otherwise the list is
   // as the person last left it. The page is keyed by task, so this is read once per task opened.
   const [sessionsHidden, setSessionsHiddenState] = useState(() => liveSessionCount <= 1 || justCreated || readFlag(SESSIONS_KEY));
@@ -214,6 +214,8 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
     if (liveSessionCount <= 1 && previousSessionCount.current > 1) setSessionsHiddenState(true);
     previousSessionCount.current = liveSessionCount;
   }, [liveSessionCount]);
+  // 人起小队 (R3-4 第二批): 设为领队… (that session) or 起小队… (a new one), from the session menu.
+  const [squading, setSquading] = useState<{ lead: string } | "new" | null>(null);
 
   async function run<T>(fn: () => Promise<T>, onDone?: (value: T) => void) {
     setBusy(true);
@@ -275,8 +277,11 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
       setSelected(s.id);
     });
   const restore = (id: string) => run(() => call(link, "POST /api/sessions/:id/unarchive", { id }), () => setSelected(id));
+  const restoreAll = (ids: string[]) => run(() => call(link, "POST /api/sessions/restore", {}, { ids }), (r) => setToast({ text: `已恢复 ${r.restored} 个会话` }));
   const archive = (id: string) =>
-    run(() => call(link, "POST /api/sessions/:id/archive", { id }), () => {
+    run(() => call(link, "POST /api/sessions/:id/archive", { id }), (gone) => {
+      // Another row of the list, by its right-click: the one in front stays.
+      if (id !== selected && !gone.some((s) => s.id === selected)) return;
       const next = own.find((s) => !s.archivedAt && s.id !== id && s.parentId !== id);
       setSelected(next?.id ?? null);
     });
@@ -292,41 +297,24 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
     setSelected(s.id);
     setSessionsHiddenState(false);
   };
-  const openTerminal = (s: Session) =>
-    run(() => call(link, "POST /api/sessions/:id/terminal", { id: s.id }, { launch: true }), (r) =>
-      setToast(
-        s.runtime === "claude"
-          ? { text: "已交给新终端窗口里的 Claude。工作台暂时只读，关闭终端后会自动收回。" }
-          : { text: "已在新终端窗口接入同一会话。两边实时同步，都可以输入。", command: r.command },
-      ),
-    );
-  const reclaim = (id: string) => run(() => call(link, "POST /api/sessions/:id/reclaim", { id }));
   const mail = useTaskMail(link, task, sessions);
   const decisions = useOpenDecisions(link);
   const notes = useTaskNotes(link, task.id);
   const unread = new Map<string, number>();
-  for (const m of mail) if (m.state === "unread" && m.to.kind === "session") unread.set(m.to.sessionId, (unread.get(m.to.sessionId) ?? 0) + 1);
-  const forwardMail = (m: { id: string }, sessionId: string) =>
-    run(() => call(link, "POST /api/mail/:id/forward", { id: m.id }, { sessionId }), () => {
-      setSelected(sessionId);
-      setToast({ text: "已把留言转进对话。" });
-    });
-  const dismissMail = (m: { id: string }) => run(() => call(link, "PATCH /api/mail/:id", { id: m.id }, { state: "dismissed" }));
+  // An archived session's mail is not counted (2026-11-25): nothing can be done with it until it is restored.
+  const put = new Set(sessions.filter((s) => s.archivedAt).map((s) => s.id));
+  for (const m of mail) if (m.state === "unread" && m.to.kind === "session" && !put.has(m.to.sessionId) && m.withdrawnAt === undefined && m.via !== "background") unread.set(m.to.sessionId, (unread.get(m.to.sessionId) ?? 0) + 1);
+  // 等你放行 (2026-11-25, in place of 留言): the messages for this task waiting to be let in (collab/MailAsk.tsx).
+  const pending = useLocalPending(link, task.id);
+  const pendingAsks = pending.asks.filter((m) => !m.relayId).length;
 
-  const readOnly = !session || session.writer === "archived" || session.writer === "terminal-handoff";
   // What waits in the hidden right column: shown as a count on 侧栏.
   const sideCount =
-    decisions.filter((d) => d.taskId === task.id).length + mail.filter((m) => m.state === "unread").length + annotations.filter((a) => !a.sentAt).length;
+    liveDecisions(decisions, sessions).filter((d) => d.taskId === task.id).length + pendingAsks + annotations.filter((a) => !a.sentAt).length;
   // Shown on 会话 while the list is hidden, when there is more than the one in front to choose from.
   const liveCount = own.filter((s) => !s.archivedAt).length;
 
-  // Opened at a bookmarked passage (书签): once, when its reply has come in.
-  const passageShown = useRef(false);
-  useEffect(() => {
-    if (!passage || passageShown.current || session?.id !== initialSessionId || !items.some((i) => i.id === passage.itemId)) return;
-    passageShown.current = true;
-    requestAnimationFrame(() => locatePassage(passage, 8));
-  }, [passage, session?.id, items]);
+  usePassage(passage && session?.id === initialSessionId ? passage : null, items);
 
   /** From the building: 「在对话里看这一轮」 (a row of this session) or 「打开子会话」 (another session, maybe a row of it). */
   function openFromTower(target: { sessionId?: string; itemId?: string }) {
@@ -346,11 +334,12 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
   /** The building let its card go (its empty space, Esc in it): the window not pinned goes. */
   const unpickFromTower = () => towerId && void window.amo?.round?.close({ towerFor: towerId });
   // 到对话里看 in a window (it closes): that session as a plain conversation here, at the row read there.
-  const toChat = useRef<(t: { sessionId: string; towerFor: string; itemId?: string }) => void>(() => undefined);
+  const toChat = useRef<(t: { sessionId: string; towerFor: string; itemId?: string; offset?: number }) => void>(() => undefined);
   toChat.current = (t) => {
     if (t.sessionId !== t.towerFor) setSelected(t.sessionId);
     else setTowerPick((cur) => ({ ...cur, [t.sessionId]: false }));
-    if (t.itemId) window.setTimeout(() => revealRow(t.itemId!, 12), t.sessionId !== session?.id ? 400 : 60);
+    // At the distance from the top it was read at there (R3-23), else as other reveals.
+    if (t.itemId) window.setTimeout(() => revealRow(t.itemId!, 12, t.offset), t.sessionId !== session?.id ? 400 : 60);
   };
   useEffect(
     () =>
@@ -361,50 +350,7 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
     [task.id],
   );
 
-  /** Scrolls to a bookmarked passage and flashes just its text (its block, where highlights are not available). */
-  function locatePassage(p: Passage, tries: number) {
-    const reply = document.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(p.itemId)}"]`);
-    if (!reply) {
-      // In a folded turn: unfold it, then look again once it has rendered.
-      if (tries <= 0) return;
-      window.dispatchEvent(new CustomEvent(REVEAL_ITEM_EVENT, { detail: p.itemId }));
-      requestAnimationFrame(() => requestAnimationFrame(() => locatePassage(p, tries - 1)));
-      return;
-    }
-    const item = items.find((i) => i.id === p.itemId);
-    const source = item?.type === "agent" ? item.markdown : null;
-    const range = source !== null && highlightsSupported() ? annotationRange(reply, p, source) : null;
-    if (range) return flashRange(range);
-    const target = [...reply.querySelectorAll<HTMLElement>("[data-src-start]")].find((b) => Number(b.dataset.srcStart) < p.end && Number(b.dataset.srcEnd) > p.start) ?? reply;
-    scrollToBox(target, () => target.getBoundingClientRect());
-    flash(target);
-  }
-
-  /** Scrolls to the annotated text of a reply and flashes it (its block, where highlights are not available). */
-  function locate(a: Annotation, retry = true) {
-    const reply = document.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(a.itemId)}"]`);
-    if (reply && flashAnnotation(a.id)) return;
-    if (!reply) {
-      // A reply between steps hides in a folded turn: unfold it, then look again once it has rendered.
-      if (!retry) return;
-      window.dispatchEvent(new CustomEvent(REVEAL_ITEM_EVENT, { detail: a.itemId }));
-      requestAnimationFrame(() => requestAnimationFrame(() => locate(a, false)));
-      return;
-    }
-    const blocks = [...reply.querySelectorAll<HTMLElement>("[data-src-start]")];
-    const target =
-      blocks.find((b) => Number(b.dataset.srcStart) < a.end && Number(b.dataset.srcEnd) > a.start) ??
-      blocks.find((b) => b.textContent?.includes(a.quote)) ??
-      reply;
-    scrollToBox(target, () => target.getBoundingClientRect());
-    flash(target);
-  }
-
   const head = session;
-  const headWorkspace = head ? workspaces.find((w) => w.id === head.workspaceId) : undefined;
-  const workdir = headWorkspace?.path;
-  // The session's project (2026-11-09): a copy's as its own computer names it (its workspace here is the common folder).
-  const sessionProject: string | null | undefined = !head ? undefined : task.remote ? (task.remote.sessionProjects?.[head.id] !== undefined ? task.remote.sessionProjects[head.id] : task.remote.project) : headWorkspace && !isCommon(headWorkspace) ? headWorkspace.name : null;
   const showError = (text: string) => setToast({ text, error: true });
 
   return (
@@ -422,11 +368,6 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
                 disabled={!!task.archivedAt || (!!copy && (copy.state === "revoked" || !!copy.blocked))}
                 onSave={(title) => void run(() => call(link, "PATCH /api/tasks/:id", { id: task.id }, { title }))}
               />
-              {task.lead && (
-                <span className="lead-badge" title="主控：协调这个专题（或项目）的任务。在 ⋯ 里可以取消" data-testid="task-lead">
-                  主控
-                </span>
-              )}
             </h1>
           </div>
           <TaskMeta
@@ -467,7 +408,7 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
             </button>
           )}
           {gitRepo && (
-            <button type="button" role="menuitem" onClick={() => { const target = session && !session.archivedAt ? session : latestMainSession(sessions, task.id); setTaskMenu(null); openReview({ workspaceId: task.workspaceId, ...(target ? { sessionId: target.id } : {}) }); }} data-testid="task-review">
+            <button type="button" role="menuitem" onClick={() => { const target = session && !session.archivedAt ? session : latestMainSession(sessions, task.id); setTaskMenu(null); openReview({ workspaceId: task.workspaceId, ...(target ? { sessionId: mainSessionId(sessions, target.id) } : {}) }); }} data-testid="task-review">
               Review
             </button>
           )}
@@ -560,22 +501,7 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
               {task.lead ? "取消主控" : "设为主控"}
             </button>
           )}
-          {!task.archivedAt && !copy && (
-            <button
-              type="button"
-              role="menuitemcheckbox"
-              aria-checked={!!task.relayAuto}
-              disabled={busy}
-              title="主控给这个任务的传话直接送进它的会话，不再等你确认（长任务里自动送话很正常）"
-              onClick={() => {
-                setTaskMenu(null);
-                void run(() => call(link, "PATCH /api/tasks/:id", { id: task.id }, { relayAuto: !task.relayAuto }));
-              }}
-              data-testid="task-relay-auto"
-            >
-              {task.relayAuto ? "✓ " : ""}主控传话不用确认
-            </button>
-          )}
+          {/* 「别的任务发来的先问我」 went on 2026-11-25 (plans/mail-release.md): 先问 is the session's now (Session.askFirst). */}
           {topicsOn && task.topicId && !copy && <OnCanvasToggle key={task.topicId} link={link} taskId={task.id} topicId={task.topicId} disabled={!!task.archivedAt} onError={(text) => setToast({ text, error: true })} />}
           {task.archivedAt && <span className="menu-note">任务已归档</span>}
         </PopMenu>
@@ -588,7 +514,7 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
       {copy && <RemoteBanner task={task} copy={copy} sessions={own} profiles={profiles} usage={remote?.usage?.find((u) => u.account === task.remote?.account && u.device === task.remote?.device)} />}
       {granted.length > 0 && (
         <div className="remote-banner granted" role="status" data-testid="granted-banner">
-          <span className="remote-badge">已授权</span>
+          <MarkTag id="remote" label="已授权" testId="mark-granted" />
           <span className="remote-banner-text">
             <span>
               {granted.map((g) => g.name).join("、")} 可以远程使用这个任务（会话还在这台电脑上跑）。{remoteHeld ? (alsoMine.has(task.id) ? "它在线，这台电脑的 Focus 也照常显示这个任务。" : "它在线，这个任务的提醒和进行中只在它那边的 Focus 出现。") : ""}
@@ -628,20 +554,31 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
           onStart={(input) => void newSession(input)}
         />
       )}
-      {describing && <DescriptionDialog link={link} task={task} readOnly={!!task.archivedAt || !!copy} onClose={() => setDescribing(false)} />}
-      {coworking && own.some((s) => s.id === coworking) && (
-        <CoworkJoinDialog
+      {squading === "new" && (
+        <SquadSessionDialog
           link={link}
-          session={own.find((s) => s.id === coworking)!}
-          taskTitle={task.title}
-          joined={coworkJoined}
-          onClose={() => setCoworking(null)}
-          onJoined={(j) => {
-            setCoworking(null);
-            setToast({ text: `已拉进协作「${j.coworkTitle}」，在里面叫「${j.name}」` });
+          task={task}
+          profiles={profiles}
+          onClose={() => setSquading(null)}
+          onStarted={(squad, s) => {
+            setSquading(null);
+            showToast(`小队「${squad.name}」起好了，领队是「${s.title}」`);
+            onSquad?.(squad.id, s.id);
           }}
         />
       )}
+      {squading && squading !== "new" && own.some((s) => s.id === squading.lead) && (
+        <MakeLeadDialog
+          link={link}
+          session={own.find((s) => s.id === squading.lead)!}
+          onClose={() => setSquading(null)}
+          onDone={(squad, told) => {
+            setSquading(null);
+            setToast({ text: told ? `已设为小队「${squad.name}」的领队，角色卡和你的话一起发过去了` : `已设为小队「${squad.name}」的领队：你下次在这里发消息时，角色卡一起发过去` });
+          }}
+        />
+      )}
+      {describing && <DescriptionDialog link={link} task={task} readOnly={!!task.archivedAt || !!copy} onClose={() => setDescribing(false)} />}
       {todoBind && <TodoBindDialog view={todoBind.view} target={todoBind.target} onClose={() => setTodoBind(null)} />}
       <PlanBanner link={link} plans={plans} tasks={tasks} workspaces={workspaces} profiles={profiles} />
       <RelayBanner link={link} relays={relays} tasks={tasks} />
@@ -677,34 +614,30 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
             onReorder={(order) => call(link, "PUT /api/tasks/:id/session-order", { id: task.id }, { order })}
             reorderBlocked={orderOff}
             onRestore={(id) => void restore(id)}
+            onRestoreAll={(ids) => void restoreAll(ids)}
+            onArchive={(id) => void archive(id)}
             unread={unread}
           />
         )}
         <div className="thread-col">
           {head && (
-            <SessionHead
+            <SessionBar
               link={link}
+              task={task}
               session={head}
-              topicId={task.topicId}
-              model={[shortModel(profile(head.profileId)), modelText].filter(Boolean).join(" · ")}
-              {...(sessionProject !== undefined ? { project: sessionProject } : {})}
-              workdir={workdir}
+              sessions={sessions}
+              workspaces={workspaces}
+              profiles={profiles}
+              copy={copy}
               busy={busy}
-              {...(!task.archivedAt ? { tracked: focusPins.has(task.id), onTrack: () => focusPins.toggle(task.id) } : {})}
-              onRename={(title) => void run(() => call(link, "PATCH /api/sessions/:id", { id: head.id }, { title }))}
-              onTerminal={() => void openTerminal(head)}
-              onFork={() => setForking({ sessionId: head.id })}
-              {...(forkRuntime ? { forkRuntime } : {})}
-              {...(forkOff || copy?.blocked ? { forkOff: forkOff ?? copy!.blocked! } : {})}
-              onArchive={() => void archive(head.id)}
+              run={run}
               onError={showError}
-              {...(!copy && canBindTodo() ? { onBindTodo: () => bindTodo({ taskId: task.id, taskTitle: task.title, sessionId: head.id, sessionTitle: head.title }) } : {})}
-              {...(!copy && !head.archivedAt && head.kind !== "sub" ? { onCowork: () => setCoworking(head.id) } : {})}
-              {...(!copy ? { onCopyRef: () => void copySessionRef(link, head.id) } : {})}
+              {...(!task.archivedAt ? { tracked: focusPins.has(task.id), onTrack: () => focusPins.toggle(task.id) } : {})}
+              onFork={() => setForking({ sessionId: head.id })}
+              onArchive={() => void archive(head.id)}
+              {...(deskEnabled && !copy && !task.archivedAt && head.kind === "main" && !head.archivedAt ? { squad: { lead: () => setSquading({ lead: head.id }), start: () => setSquading("new") } } : {})}
             />
           )}
-          {head && <SessionBanners session={head} taskArchived={!!task.archivedAt} busy={busy} onRestore={() => void restore(head.id)} onReclaim={() => void reclaim(head.id)} />}
-          {head && !copy && <CoworkBar link={link} session={head} joined={coworkJoined} onError={showError} />}
           {head && (tracksEnabled || boardEnabled) && (
             <TowerSwitch
               {...(tracksOff ? { off: tracksOff } : {})}
@@ -742,10 +675,13 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
             copy={copy}
             data={sessionData}
             decisions={decisions}
+            squads={squads}
+            {...(onSquad ? { onSquadJump: onSquad } : {})}
             busy={busy}
             run={run}
             onError={showError}
-            onJump={setSelected}
+            // One of another task or 小队 (a 队员 named in a message, R5-8): opened where it lives.
+            onJump={(id) => (sessions.some((s) => s.id === id) ? setSelected(id) : goSession(id))}
             onContinued={(next) => { setSelected(next.id); if (next.id !== session?.id) setSessionsHiddenState(false); }}
             onForkTurn={(sessionId, turnId) => setForking({ sessionId, turnId })}
             onPreview={setPreview}
@@ -766,40 +702,30 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
             endLine={preview.endLine}
             column={preview.column}
             diff={preview.diff}
+            sessionId={session ? mainSessionId(sessions, session.id) : null}
             onClose={() => setPreview(null)}
             extraActions={<MarkButton link={link} file={preview.file} line={preview.line} sessionId={session?.id ?? null} className="btn-ghost small" />}
           />
         )}
         {sidebar && (
-        <AnnotationPanel
+        <SessionSide
           header={
             <>
             {/* 事项清单 (2026-11-15; 设置 → 测试功能 → 脉络): the loops the session in front has going. */}
             {session && experimentalOn(settings?.experimentalFeatures, "tracks") && (
               <MattersPanel session={session} sessions={sessions} threads={teamThreads} items={items} decisions={decisions} onReveal={(itemId) => revealRow(itemId, 8)} onOpen={setSelected} />
             )}
-            <DecisionPanel decisions={decisions} task={task} current={session?.id ?? null} sessionTitle={(id) => sessions.find((s) => s.id === id)?.title || "会话"} onOpen={setSelected} />
-            <MailPanel
-              mail={mail}
-              sessions={sessions}
-              tasks={tasks}
-              current={session ?? null}
-              busy={busy}
-              onForward={(m, sessionId) => void forwardMail(m, sessionId)}
-              onDismiss={(m) => void dismissMail(m)}
-            />
+            <DecisionPanel decisions={liveDecisions(decisions, sessions)} task={task}current={session?.id ?? null} sessionTitle={(id) => sessions.find((s) => s.id === id)?.title || "会话"} onOpen={setSelected} />
+            <AskPanel link={link} names={{ sessions, tasks, topics, profiles }} view={pending} current={session ?? null} />
             <ChecklistPanel link={link} items={checklist} sessions={sessions} />
             <NotesPanel link={link} taskId={task.id} notes={notes} sessions={sessions} />
             </>
           }
-          annotations={annotations}
+          link={link}
+          session={session}
+          data={sessionData}
           busy={busy}
-          canSend={!readOnly}
-          onEdit={(id, note) => void run(() => call(link, "PATCH /api/annotations/:id", { id }, { note }))}
-          onDelete={(id) => void run(() => call(link, "DELETE /api/annotations/:id", { id }))}
-          onPin={(id, pinned) => void run(() => call(link, "PATCH /api/annotations/:id", { id }, { pinned }))}
-          onLocate={locate}
-          refs={annotationRefs}
+          run={run}
         />
         )}
       </div>

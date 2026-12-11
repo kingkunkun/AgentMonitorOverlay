@@ -2,9 +2,9 @@ import { textOf } from "../../mcp/tool-kit.js";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
-import { REMOTE_FILE_CHUNK, REMOTE_FILES_SINCE, REMOTE_FORK_SINCE, REMOTE_MCP_SINCE, REMOTE_SESSION_TITLE_SINCE, REMOTE_ORDER_SINCE, REMOTE_KINDS, REMOTE_SEND_NOW_SINCE, REMOTE_TRACKS_SINCE, REMOTE_LOST_MS, remoteHeldTasks, remoteInUse, remoteProfileId, remoteQuitNote, remoteStartFor, splitFileRefItems, withFileRefs, type HostEvent, type ModelProfile, type RemoteCatalog, type RemoteState, type SessionItem } from "@amo-studio/protocol";
+import { REMOTE_FILE_CHUNK, REMOTE_FILES_SINCE, REMOTE_FORK_SINCE, REMOTE_MCP_SINCE, REMOTE_SESSION_TITLE_SINCE, REMOTE_ORDER_SINCE, REMOTE_KINDS, REMOTE_SEND_NOW_SINCE, REMOTE_TRACKS_SINCE, REMOTE_WITHDRAW_SINCE, REMOTE_LOST_MS, remoteHeldTasks, remoteInUse, remoteProfileId, remoteQuitNote, remoteStartFor, splitFileRefItems, withFileRefs, type HostEvent, type ModelProfile, type RemoteCatalog, type RemoteState, type SessionItem } from "@amo-studio/protocol";
 import { saveAccount, type Protector } from "@amo-studio/account";
 import { RelayStore, startRelayServer, type DeviceEvent, type RelayServer } from "@amo-studio/relay";
 import { removeTempDir } from "@amo-studio/testkit";
@@ -13,7 +13,7 @@ import { FakeServers } from "../../runtime/codex/fake-servers.test-support.js";
 import { HostService } from "../../service.js";
 import { Store } from "../../store/store.js";
 import { Backoff } from "./link.js";
-import { fitItem } from "./grants.js";
+import { fitItem, senderOf } from "./grants.js";
 import { amoToolsFor } from "../../mcp/tools.js";
 import { FEATURES } from "../index.js";
 import { untypedRoute } from "../../http/route.js";
@@ -247,8 +247,33 @@ describe("remote tasks between two Hosts (step 2)", () => {
     for (let i = 0; i < 450; i++) a.store.appendItem({ id: `away-${i}`, sessionId: session.id, createdAt: new Date().toISOString(), type: "notice", level: "info", message: `离开时的第 ${i} 条` });
     const seen: HostEvent[] = [];
     b.service.on("event", (e: HostEvent) => seen.push(e));
+    // R4-18: B commits a page once, A reads only what a page takes (not all that is left, every page).
+    let commits = 0;
+    let within = 0;
+    const exec = b.store.db.exec.bind(b.store.db);
+    const put = b.store.putRemoteItem.bind(b.store);
+    const list = a.store.listItems.bind(a.store);
+    let read = 0;
+    const spies = [
+      vi.spyOn(b.store.db, "exec").mockImplementation((sql) => (sql === "COMMIT" && commits++, exec(sql))),
+      vi.spyOn(b.store, "putRemoteItem").mockImplementation((item) => {
+        if (item.id.startsWith("away-") && b.store.db.isTransaction) within++;
+        if (item.id === "away-0") commits = 0;
+        return put(item);
+      }),
+      vi.spyOn(a.store, "listItems").mockImplementation((...args) => {
+        const out = list(...args);
+        read += out.length;
+        return out;
+      }),
+    ];
     b.restart();
     await until(() => b.store.getItem("away-449"), Boolean, "B caught up");
+    for (const spy of spies) spy.mockRestore();
+    expect(within).toBe(450);
+    expect(commits).toBeGreaterThan(0);
+    expect(commits).toBeLessThanOrEqual(5);
+    expect(read).toBeLessThan(650);
     await until(() => seen.filter((e) => e.type === "items.reloaded"), (r) => r.length > 0, "told once");
     expect(items(b, session.id).filter((i) => i.id.startsWith("away-")).length).toBe(450);
     // Not one by one.
@@ -270,6 +295,21 @@ describe("remote tasks between two Hosts (step 2)", () => {
     await until(() => b.store.getItem("brief-2"), Boolean, "B caught up again");
     await until(() => seen.filter((e) => e.type === "item.appended" && e.item.id.startsWith("brief-")), (r) => r.length === 3, "one by one");
     expect(seen.some((e) => e.type === "items.reloaded")).toBe(false);
+  }, 60_000);
+
+  it("A lost its last commits (power lost, R4-18) and went on: B's copy follows A", async () => {
+    const { a, b, toB } = await paired();
+    const { task, session } = await taskOnA(a);
+    a.remote.grant(task.id, toB);
+    await until(() => agentTexts(b, session.id), (t) => t.includes("FAKE: 第一句"), "B has the first reply");
+    const add = (id: string) => a.service.appendItem({ id, sessionId: session.id, createdAt: new Date().toISOString(), type: "notice", level: "info", message: id });
+    for (const id of ["kept", "lost-1", "lost-2", "lost-3"]) add(id);
+    await until(() => b.store.getItem("lost-3"), Boolean, "B has them");
+    a.store.db.prepare("DELETE FROM items WHERE id LIKE 'lost-%'").run();
+    add("after-1");
+    add("after-2");
+    await until(() => b.store.getItem("after-2"), Boolean, "B has what came after");
+    expect(items(b, session.id).map((i) => [i.seq, i.id])).toEqual(items(a, session.id).map((i) => [i.seq, i.id]));
   }, 60_000);
 
   it("A away: B cannot send (said why) and catches up once A is back; a question is answered from B", async () => {
@@ -1053,6 +1093,73 @@ describe("远程立即发送 between two Hosts (2026-11-12)", () => {
   }, 60_000);
 });
 
+describe("whose word a message from B is (R4-27, 2026-12-08)", () => {
+  it("the person's on B is the person's on A; what B's sessions and Studio put into the copy is not", async () => {
+    const { a, b, toB } = await paired();
+    const { task, session } = await taskOnA(a);
+    a.remote.grant(task.id, toB);
+    await until(() => b.store.getTask(task.id), (t) => t?.remote?.state === "active", "B's copy");
+    await until(() => agentTexts(b, session.id), (t) => t.includes("FAKE: 第一句"), "B has A's items");
+    const kindOf = (text: string) => until(() => items(a, session.id).find((i) => i.type === "user" && i.text.startsWith(text)), Boolean, text).then((i) => (i as { by?: { kind: string } }).by?.kind);
+    await b.service.sessions.sendMessage(session.id, "人打的", [], [], { by: { kind: "person" } });
+    expect(await kindOf("人打的")).toBe("person");
+    await b.service.sessions.inbox.put(session.id, "B 的会话说的", { kind: "send", from: "主控", sessionId: "s-b" });
+    expect(await kindOf("B 的会话说的")).toBe("session");
+    await b.service.sessions.sendMessage(session.id, "页面说的", [], [], { by: { kind: "page" } });
+    expect(await kindOf("页面说的")).toBe("page");
+    // An older B says nothing: by how it begins.
+    expect(senderOf(undefined, "合吧")).toEqual({ kind: "person" });
+    expect(senderOf(undefined, "【工作台主控「工作台」传话：要回复它，用 mailbox_send 给会话 s-1】\n可以合")).toEqual({ kind: "studio" });
+    expect(senderOf({ kind: "later" }, "合吧")).toEqual({ kind: "studio" });
+  }, 60_000);
+});
+
+describe("a message from B to a session whose model lost the conversation (R4-16, 2026-12-08)", () => {
+  it("A's memory_gone comes back as such, so B can ask its person; startOver goes along", async () => {
+    const { a, b, toB } = await paired();
+    const { task, session } = await taskOnA(a);
+    a.remote.grant(task.id, toB);
+    await until(() => b.store.getTask(task.id), (t) => t?.remote?.state === "active", "B's copy");
+    await until(() => agentTexts(b, session.id), (t) => t.includes("FAKE: 第一句"), "B has A's items");
+    const sent = vi.spyOn(a.service.sessions, "sendMessage").mockImplementation(async (_id, _text, _images, _refs, options) => {
+      if (!options?.startOver) throw new HostError("memory_gone", "记录没了。\n没有发出去。");
+      return { mode: "start" };
+    });
+    await expect(b.service.sessions.sendMessage(session.id, "接着做")).rejects.toMatchObject({ code: "memory_gone", message: "记录没了。\n没有发出去。没有问的话，到 A-PC 上发，或者先更新你这边的 Studio。" });
+    await expect(b.service.sessions.sendMessage(session.id, "接着做", [], [], { startOver: true })).resolves.toEqual({ mode: "start" });
+    sent.mockRestore();
+  }, 60_000);
+});
+
+describe("远程撤回 between two Hosts (R3-5, 2026-12-03)", () => {
+  it("B's 撤回 of a waiting message is done on A (rt.withdraw-waiting, said in kinds); A's answer comes back; an older A is refused on B, saying what to update to", async () => {
+    const { a, b, toB } = await paired();
+    const { task, session } = await taskOnA(a);
+    a.remote.grant(task.id, toB);
+    const copy = await until(() => b.store.getTask(task.id), (t) => t?.remote?.state === "active", "B's copy");
+    expect(copy!.remote!.kinds).toContain(REMOTE_KINDS.withdrawWaiting);
+    await until(() => agentTexts(b, session.id), (t) => t.includes("FAKE: 第一句"), "B has A's items");
+
+    await b.service.sessions.sendMessage(session.id, "[[busy: 15000]]");
+    await until(() => items(a, session.id).some((i) => i.type === "tool" && i.status === "running"), Boolean, "A's command running");
+    await b.service.sessions.sendMessage(session.id, "打错了");
+    const row = await until(() => items(b, session.id).find((i) => i.type === "user" && i.text === "打错了" && i.delivery === "waiting"), Boolean, "B's copy says it waits");
+    // A's session is Codex here: A refuses (turn/steer handed it over already), and B hears why.
+    await expect(b.service.sessions.withdrawWaiting(session.id, row!.id)).rejects.toThrow("撤不回");
+    // A that takes it back: B's call is A's withdrawWaiting, with A's ids.
+    const taken = vi.spyOn(a.service.sessions, "withdrawWaiting").mockResolvedValue(undefined);
+    await b.service.sessions.withdrawWaiting(session.id, row!.id);
+    expect(taken).toHaveBeenCalledWith(session.id, row!.id);
+    taken.mockRestore();
+    await a.service.sessions.interrupt(session.id);
+
+    // An older A (says no such kind): refused here before anything is sent.
+    const { kinds: _kinds, ...older } = b.store.getTask(task.id)!.remote!;
+    b.store.updateTask(task.id, { remote: older });
+    await expect(b.service.sessions.withdrawWaiting(session.id, row!.id)).rejects.toThrow(`A-PC 上的 Studio 要更新到 ${REMOTE_WITHDRAW_SINCE} 或更新的版本，才能从这台电脑撤回消息`);
+  }, 60_000);
+});
+
 describe("remote files between two Hosts (step 3)", () => {
   it("B fetches a granted task's files from A, keeps them by task, asks again with what it has, and throws them away with the copy", async () => {
     const { a, b, toB } = await paired();
@@ -1147,6 +1254,7 @@ describe("what a remote copy takes of this computer's API (remoteCopy, 2026-11-0
         "forward POST /api/sessions/:id/interrupt",
         "forward POST /api/sessions/:id/items/:itemId/send-now",
         "forward POST /api/sessions/:id/items/:itemId/resend",
+        "forward POST /api/sessions/:id/items/:itemId/withdraw",
         "forward POST /api/sessions/:id/questions/:itemId/answer",
         "forward POST /api/tasks/:id/sessions",
         "forward POST /api/tasks/:id/archive",

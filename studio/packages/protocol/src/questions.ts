@@ -22,6 +22,8 @@ export interface QuestionOption {
   description?: string;
   /** Claude: content shown when the option is focused (code, a mockup). */
   preview?: string;
+  /** The asker's pick (a 协作 question card, 2026-11-26): marked 「推荐」. */
+  recommended?: boolean;
 }
 
 /** One question of a batch. */
@@ -38,6 +40,10 @@ export interface QuestionPrompt {
   other?: boolean;
   /** The answer is a secret: typed in a password field, never stored. */
   secret?: boolean;
+  /** 不答会怎样 (a 协作 question card, 2026-11-26): what the asker goes on with if it is left. */
+  ifNoAnswer?: string;
+  /** Background, folded away under the question until opened. */
+  detail?: string;
 }
 
 /** One field of an MCP form, read from the server's JSON schema. */
@@ -88,6 +94,8 @@ export interface QuestionFields {
   values?: Record<string, unknown>;
   /** plan-review: the changes asked for. */
   feedback?: string;
+  /** dismissed with 「不答了」's reason (2026-11-27). */
+  reason?: string;
 }
 
 /** The person's reply to a question item. */
@@ -103,8 +111,8 @@ export type QuestionReply =
    * (composeAnnotationRefs; the plan window, 2026-11-09); then the text may be empty.
    */
   | { action: "revise"; feedback: string; annotations?: string[] }
-  /** Any: close without answering. */
-  | { action: "dismiss" };
+  /** Any: close without answering. `reason` (2026-11-27, 「不答了」): why, for the agent (Claude's AskUserQuestion gets it). */
+  | { action: "dismiss"; reason?: string };
 
 // ---- answers --------------------------------------------------------------------------------------------------------
 

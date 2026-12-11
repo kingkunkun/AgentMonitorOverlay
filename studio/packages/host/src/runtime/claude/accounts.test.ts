@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -81,9 +81,9 @@ describe("removeAccountDir", () => {
 describe("ClaudeAccounts", () => {
   it("starts with the person's own dir only; added accounts sign in before they can be switched to", async () => {
     signIn(mine);
-    const accounts = new ClaudeAccounts(store, { defaultDir: mine, defaultExplicit: false, root: join(root, "accounts") });
-    expect(accounts.state()).toMatchObject({ current: "default", accounts: [{ id: "default", isDefault: true, label: "本机默认账号", dir: mine, signedIn: true }], switchBlocked: null });
-    expect(accounts.currentHome()).toEqual({ id: "default", dir: mine, explicit: false });
+    const accounts = new ClaudeAccounts(store, { defaultDir: mine, defaultExplicit: true, root: join(root, "accounts") });
+    expect(accounts.state()).toMatchObject({ current: "default", accounts: [{ id: "default", isDefault: true, label: "本机账号", dir: mine, signedIn: true }], switchBlocked: null });
+    expect(accounts.currentHome()).toEqual({ id: "default", dir: mine, explicit: true });
 
     const id = accounts.add("工作", { signIn: false });
     const dir = join(root, "accounts", id);
@@ -91,28 +91,63 @@ describe("ClaudeAccounts", () => {
     await expect(accounts.switchTo(id)).rejects.toThrow(/还没登录/);
     signIn(dir);
 
-    // The runtime's guard: refused while a session is at work, its idle processes closed first otherwise.
-    let blocked: string | null = "有 1 个 Claude 会话正在进行";
-    let closed = 0;
-    accounts.setGuard({ blocked: () => blocked, beforeSwitch: async () => void closed++ });
-    await expect(accounts.switchTo(id)).rejects.toThrow(/正在进行/);
-    blocked = null;
+    // The runtime is told once the switch is made (R4-9: sessions at work do not stop it), and the answer waits for it.
+    const told: string[] = [];
+    let on = 0;
+    accounts.setProcesses({ switched: async (from, to) => void told.push(`${from}>${to} ${accounts.currentId()}`), staying: () => [], on: () => on });
     await accounts.switchTo(id);
-    expect(closed).toBe(1);
+    expect(told).toEqual([`default>${id} ${id}`]);
     expect(accounts.currentHome()).toEqual({ id, dir, explicit: true });
     expect(() => accounts.remove(id)).toThrow(/正在使用/);
     expect(() => accounts.remove("default")).toThrow(/不能删除/);
 
     // Kept across a restart (the Host's settings).
-    expect(new ClaudeAccounts(store, { defaultDir: mine, defaultExplicit: false, root: join(root, "accounts") }).currentId()).toBe(id);
+    expect(new ClaudeAccounts(store, { defaultDir: mine, defaultExplicit: true, root: join(root, "accounts") }).currentId()).toBe(id);
     await accounts.switchTo("default");
     accounts.rename(id, "公司");
     expect(accounts.homes().map((h) => [h.label, h.current])).toEqual([
-      ["本机默认账号", true],
+      ["本机账号", true],
       ["公司", false],
     ]);
+    on = 1;
+    expect(() => accounts.remove(id)).toThrow(/有 1 个会话还在用这个账号/);
+    on = 0;
     accounts.remove(id);
     expect(existsSync(dir)).toBe(false);
     expect(accounts.count()).toBe(1);
+  });
+
+  // R4-9: who a dir is signed in as is read each time, and only a known, signed-in account can be the same as another.
+  it("names an account by who it is signed in as now, and knows the same account signed in twice", () => {
+    const who = (dir: string, email: string, uuid?: string, org = "org-1") => writeFileSync(join(dir, ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: email, organizationUuid: org, ...(uuid ? { accountUuid: uuid } : {}) } }));
+    signIn(mine);
+    who(mine, "mei@example.com", "u-1");
+    const accounts = new ClaudeAccounts(store, { defaultDir: mine, defaultExplicit: true, root: join(root, "accounts") });
+    const id = accounts.add("", { signIn: false });
+    const dir = join(root, "accounts", id);
+    const keys = () => accounts.signIns().map((a) => a.key);
+    expect(keys()[1]).toBeNull();
+    who(dir, "mei@example.com", "u-1");
+    // Named, but not signed in (any more): not taken for the same.
+    expect(keys()[1]).toBeNull();
+    signIn(dir);
+    expect(keys()[0]).toBe(keys()[1]);
+    // The same person in another organization has another quota.
+    who(dir, "mei@example.com", "u-1", "org-2");
+    expect(keys()[0]).not.toBe(keys()[1]);
+    // Signed in to another account in a terminal: its name follows.
+    expect(accounts.signIns()[0]!.label).toBe("mei@example.com");
+    who(mine, "sam@example.com", "u-2");
+    expect(accounts.state().accounts[0]!.label).toBe("sam@example.com");
+    // `claude auth status` said the login is none: it cannot be switched to until a sign-in.
+    accounts.noteStatus(id, false);
+    expect(accounts.signIns()[1]).toMatchObject({ signIn: "signed-out", key: null });
+    // R5-14: unless its settings give Claude Code a key (a third-party address only, never an account).
+    writeFileSync(join(dir, "settings.json"), JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: "sk-relay" } }));
+    expect(accounts.state().accounts[1]!.signedIn).toBe(true);
+    expect(accounts.signIns()[1]!.signIn).not.toBe("signed-out");
+    rmSync(join(dir, "settings.json"));
+    accounts.noteStatus(id, true);
+    expect(accounts.signIns()[1]!.signIn).toBe("ok");
   });
 });

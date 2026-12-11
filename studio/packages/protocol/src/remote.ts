@@ -3,7 +3,7 @@
 // Needs the AMO platform's login (%APPDATA%\AMO\account.json): Studio has no login of its own.
 
 import type { ApprovalDecision } from "./api.js";
-import type { AccountUsage, Id, Session, SessionItem, SessionRuntime, TaskColumn, Timestamp } from "./entities.js";
+import type { AccountUsage, Id, MessageSender, Session, SessionItem, SessionRuntime, TaskColumn, Timestamp } from "./entities.js";
 import type { ChannelBalance } from "./channels.js";
 import type { QuestionReply } from "./questions.js";
 import type { McpChoices, McpOffer, McpOfferEntry } from "./mcp.js";
@@ -333,6 +333,12 @@ export const REMOTE_KINDS = {
    */
   tracks: "rt.tracks",
   /**
+   * B → A (撤回, R3-5, 2026-12-03): a waiting message of the person's in the session is taken back before the model reads
+   * it. {sessionId, itemId} → {ok}. Answered by the sessions feature (RemoteFeature.answerSession); A says it has it in
+   * RemoteTaskSnapshot.kinds, so an older A greys 撤回 on B.
+   */
+  withdrawWaiting: "rt.withdraw-waiting",
+  /**
    * Step 3, B → A: a file of a granted task (HTML, Markdown or an image, under the task's folder or among its
    * attachments), one piece at a time. RemoteFileAsk → RemoteFileAnswer
    */
@@ -476,6 +482,8 @@ export const REMOTE_FORK_SINCE = "0.9.66";
 export const REMOTE_SEND_NOW_SINCE = "0.9.66";
 /** The same for 脉络 of a remote task (rt.tracks, 2026-11-15). */
 export const REMOTE_TRACKS_SINCE = "0.9.72";
+/** The same for 撤回 of a waiting message (rt.withdraw-waiting, R3-5, 2026-12-03). */
+export const REMOTE_WITHDRAW_SINCE = "0.9.107";
 /** The same for the files sent along in a conversation, fetched on a device that came later (RemoteTaskSnapshot.attachedFiles, 2026-11-17). */
 export const REMOTE_FILES_SINCE = "0.9.76";
 /** The same for picking A's MCP servers from a device (rt.mcp, 2026-11-17). */
@@ -507,12 +515,13 @@ export interface RemoteCommandBodies {
   "rt.list": Record<string, never>;
   "rt.task": { taskId: Id };
   "rt.items": { sessionId: Id; since: number };
-  "rt.send": { sessionId: Id; text: string; uploads?: RemoteUpload[] };
+  /** `by` (R4-27): whose word it is when not the person's; absent: theirs (or an older B). */
+  "rt.send": { sessionId: Id; text: string; uploads?: RemoteUpload[]; by?: MessageSender };
   "rt.approve": { sessionId: Id; approvalId: string; decision: ApprovalDecision };
   "rt.answer": { sessionId: Id; itemId: Id; reply: QuestionReply };
   "rt.interrupt": { sessionId: Id };
   /** `mcp` (2026-11-17): the new session's MCP choices, names of A's list only. */
-  "rt.start": { taskId: Id; profileId: Id; text?: string; uploads?: RemoteUpload[]; mcp?: Record<string, boolean>; /** The session's name (2026-11-17, RemoteTaskSnapshot.sessionTitle). */ title?: string };
+  "rt.start": { taskId: Id; profileId: Id; text?: string; uploads?: RemoteUpload[]; mcp?: Record<string, boolean>; /** The session's name (2026-11-17, RemoteTaskSnapshot.sessionTitle). */ title?: string; /** As rt.send's. */ by?: MessageSender };
   "rt.fork": RemoteForkAsk;
   "rt.mcp": { sessionId: Id } | { taskId: Id; profileId: Id };
   "rt.mcp-set": { sessionId: Id; choices: McpChoices };

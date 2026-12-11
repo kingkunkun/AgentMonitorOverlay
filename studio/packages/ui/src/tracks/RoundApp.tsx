@@ -7,6 +7,7 @@ import { useOpenDecisions } from "../collab/DecisionPanel.js";
 import { copyStatus, useRemote } from "../remote/remote.js";
 import { showToast } from "../lib/toast.js";
 import { openViewer } from "../viewer/open.js";
+import { mainSessionId } from "../viewer/owner.js";
 import { WindowPlaceholder } from "../shell/WindowControls.js";
 import { IconX } from "../chat/icons.js";
 import { SessionThread, sessionRuntime, useSessionData } from "../task/SessionThread.js";
@@ -38,13 +39,19 @@ export function RoundApp() {
   return <RoundWindow key={session.id} link={host.link} state={host.state} ask={ask} task={task} session={session} />;
 }
 
-/** The row read at the top of the conversation (else the card's), for 到对话里看. */
-function readingRow(fallback: string | null): string | null {
+/**
+ * The row read at the top of the conversation and how far its top is from the view's (negative: above it), for 到对话里看;
+ * else the card's, with no distance. The workbench puts the row at the same distance (2026-12-06, R3-23): a long reply
+ * read to its end showed from its start there, the card under it out of view.
+ */
+function readingRow(fallback: string | null): { itemId: string; offset?: number } | null {
   const scroller = document.querySelector<HTMLElement>(".thread");
   const top = scroller?.getBoundingClientRect().top ?? 0;
   const rows = scroller ? [...scroller.querySelectorAll<HTMLElement>("[data-row-id], [data-item-id]")] : [];
   const reading = rows.find((r) => r.getBoundingClientRect().bottom > top + 8);
-  return reading?.dataset.rowId ?? reading?.dataset.itemId ?? fallback;
+  const id = reading?.dataset.rowId ?? reading?.dataset.itemId;
+  if (reading && id) return { itemId: id, offset: Math.round(reading.getBoundingClientRect().top - top) };
+  return fallback ? { itemId: fallback } : null;
 }
 
 /** 在侧栏预览 has no side here: the viewer shows the file (its changes, when the link was to a diff). */
@@ -128,7 +135,10 @@ function RoundWindow({ link, state, ask, task, session }: { link: HostLink; stat
         >
           {pinned ? "已固定" : "固定"}
         </button>
-        <button type="button" className="round-win-btn" title="在工作台里切回对话视图，停在这里看到的地方；这个窗口关掉" onClick={() => void window.amo?.round?.toChat(readingRow(ask.itemId) ?? undefined)} data-testid="round-chat">
+        <button type="button" className="round-win-btn" title="在工作台里切回对话视图，停在这里看到的地方；这个窗口关掉" onClick={() => {
+            const at = readingRow(ask.itemId);
+            void window.amo?.round?.toChat(at?.itemId, at?.offset);
+          }} data-testid="round-chat">
           到对话里看
         </button>
         <button type="button" className="round-win-btn icon" aria-label="关闭弹窗" title="关闭" onClick={close} data-testid="round-close">
@@ -149,6 +159,7 @@ function RoundWindow({ link, state, ask, task, session }: { link: HostLink; stat
           copy={copy}
           data={data}
           decisions={decisions}
+          squads={state.squads}
           busy={busy}
           run={run}
           onError={showError}
@@ -156,10 +167,10 @@ function RoundWindow({ link, state, ask, task, session }: { link: HostLink; stat
           onJump={(id) => {
             const to = state.sessions.find((s) => s.id === id);
             if (to?.taskId === task.id) void window.amo?.round?.open({ taskId: task.id, sessionId: id, towerFor: ask.towerFor });
-            else if (to?.taskId) void window.amo?.openInWorkbench?.({ taskId: to.taskId, sessionId: id });
+            else if (to && !to.topicId) void window.amo?.openInWorkbench?.({ ...(to.taskId ? { taskId: to.taskId } : {}), sessionId: id });
           }}
           onForkTurn={(_sessionId, turnId) => setForking(turnId)}
-          onPreview={(t) => previewInViewer(t, session.workspaceId, session.id)}
+          onPreview={(t) => previewInViewer(t, session.workspaceId, mainSessionId(state.sessions, session.id))}
           shortView
           atPassage={!!ask.itemId}
         />

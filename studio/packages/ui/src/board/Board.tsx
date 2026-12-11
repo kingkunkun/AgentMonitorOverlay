@@ -131,7 +131,7 @@ export function Board({ tasks, sessions, workspaces, topics, scope, onOpen, onDo
     const own = sessionsOf(task);
     return [...teamWaits(teamThreads, own), ...teamTaken(teamThreads, own, Date.now(), seenTaken).map(takenText)];
   };
-  const archivedHere = <ArchivedTasks tasks={tasks.filter(inFolder)} workspaces={workspaces} topics={topics} scope={boardScope} onOpen={onOpen} />;
+  const archivedHere = <ArchivedTasks tasks={tasks.filter(inFolder)} sessions={sessions} workspaces={workspaces} topics={topics} scope={boardScope} onOpen={onOpen} />;
 
   const head = (
     <div className="board-head">

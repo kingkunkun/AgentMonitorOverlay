@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { NO_REMOTE_ALLOWED, REMOTE_KINDS, isCommon, REMOTE_PERMISSIONS, RUNTIME_LABELS, type HostEvent, type Id, type McpEntry, type ModelProfile, type RemoteAllowed, type RemoteGrant, type RemoteItemsAnswer, type RemoteFileAsk, type RemoteMcpEntry, type RemoteMcpList, type RemotePermission, type RemoteProfileView, type RemotePush, type RemoteTaskSnapshot, type RemoteTaskView, type RemoteViewAsk, type ReviewOpenTarget, type Session, type SessionItem, type SessionOptions, type Task } from "@amo-studio/protocol";
+import { whoSaid, NO_REMOTE_ALLOWED, REMOTE_KINDS, isCommon, REMOTE_PERMISSIONS, RUNTIME_LABELS, type HostEvent, type Id, type McpEntry, type ModelProfile, type RemoteAllowed, type RemoteGrant, type RemoteItemsAnswer, type RemoteFileAsk, type RemoteMcpEntry, type RemoteMcpList, type RemotePermission, type RemoteProfileView, type RemotePush, type RemoteTaskSnapshot, type RemoteTaskView, type RemoteViewAsk, type ReviewOpenTarget, type Session, type SessionItem, type SessionOptions, type Task, type MessageSender } from "@amo-studio/protocol";
 import type { DeviceRef } from "@amo-studio/relay";
 import type { FeatureHost } from "../../core/feature.js";
 import type { Store } from "../../store/store.js";
@@ -10,6 +10,7 @@ import { attachedFiles, itemForPeer, readRemoteFile, resolveAsked, real, type Fi
 import { claimedText, type UploadInbox } from "./uploads.js";
 import { answerView, ViewAnswers } from "./views.js";
 import { offerEntries } from "../mcp/service.js";
+import { PERSON, STUDIO } from "../../runtime/runtime.js";
 
 // 远程, step 2 on A (plans/done/remote-session.md, 2026-10-29): the tasks this computer granted to paired devices, what such
 // a device may ask of them, and what A tells it unasked as they change. The grant is the whole task: every session in
@@ -55,6 +56,16 @@ export type Answer = { kind: string; body: unknown };
 
 const same = (a: DeviceRef, b: DeviceRef) => a.account === b.account && a.device === b.device;
 const ok = (body: unknown): Answer => ({ kind: REMOTE_KINDS.ok, body });
+/**
+ * Whose word a device's message is (R4-27): the person's, unless the device says it is not. One from before says nothing:
+ * then by how the text begins (what its sessions and its Studio put into a copy).
+ */
+export function senderOf(by: unknown, text: string): MessageSender {
+  if (!by || typeof by !== "object") return whoSaid({ text }) === "other" ? STUDIO : PERSON;
+  const b = by as { kind?: unknown; sessionId?: unknown };
+  if (b.kind === "person") return PERSON;
+  return b.kind === "session" || b.kind === "page" ? { kind: b.kind, ...(typeof b.sessionId === "string" ? { sessionId: b.sessionId } : {}) } : STUDIO;
+}
 const fail = (code: string, message: string): Answer => ({ kind: "error", body: { code, message } });
 const id = (v: unknown, name: string): string => {
   if (typeof v !== "string" || !v || v.length > 200) throw new HostError("bad_request", `${name} 不对`);
@@ -64,6 +75,8 @@ const id = (v: unknown, name: string): string => {
 /** Biggest piece of items one answer carries (the server passes frames up to 1 MB). */
 const ITEMS_BYTES = 600_000;
 const ITEMS_MAX = 400;
+/** Read so many at a time (R4-18): every page read all the rest of the conversation, 14.7 s in all for 20 000 items. */
+const ITEMS_READ = 100;
 /** An item bigger than this goes with its long texts cut. */
 const ITEM_BYTES = 300_000;
 const CUT = 40_000;
@@ -74,6 +87,7 @@ export const PERMISSION_OF: Record<Exclude<ModelProfile["runtime"], "remote">, R
   claude: { "read-only": "plan", write: "acceptEdits", full: "bypassPermissions" },
   dsh: { "read-only": "read-only", write: "workspace-write", full: "full-access" },
   gemini: { "read-only": "plan", write: "auto_edit", full: "yolo" },
+  agy: { "read-only": "plan", write: "accept-edits", full: "full-access" },
   cage: { "read-only": "cage-default", write: "cage-default", full: "cage-default" },
 };
 
@@ -405,14 +419,18 @@ export class RemoteGrants {
     const out: SessionItem[] = [];
     let bytes = 0;
     const root = this.taskRoot(this.taskIdOf(sessionId));
-    for (const it of this.store.listItems(sessionId, since)) {
-      const fitted = itemForPeer(fitItem(it), root);
-      const n = Buffer.byteLength(JSON.stringify(fitted));
-      if (out.length && (bytes + n > ITEMS_BYTES || out.length >= ITEMS_MAX)) return { items: out, more: true };
-      out.push(fitted);
-      bytes += n;
+    for (let from = since; ; ) {
+      const read = this.store.listItems(sessionId, from, ITEMS_READ);
+      for (const it of read) {
+        const fitted = itemForPeer(fitItem(it), root);
+        const n = Buffer.byteLength(JSON.stringify(fitted));
+        if (out.length && (bytes + n > ITEMS_BYTES || out.length >= ITEMS_MAX)) return { items: out, more: true };
+        out.push(fitted);
+        bytes += n;
+      }
+      if (read.length < ITEMS_READ) return { items: out, more: false };
+      from = read.at(-1)!.seq;
     }
-    return { items: out, more: false };
   }
 
   /** One command from a paired device, answered (an error too: it is said, never thrown at the connection). */
@@ -477,7 +495,7 @@ export class RemoteGrants {
           // Its user item (appended as it goes in) marks the turn as this device's (onHostEvent).
           this.sending.set(s.id, { account: from.account, device: from.device });
           try {
-            return ok(await sessions.sendMessage(s.id, claimedText(plain, claimed), claimed.images.map((a) => a.id), [], { now: b.now === true }));
+            return ok(await sessions.sendMessage(s.id, claimedText(plain, claimed), claimed.images.map((a) => a.id), [], { now: b.now === true, startOver: b.startOver === true, by: senderOf(b.by, plain) }));
           } catch (err) {
             this.sending.delete(s.id);
             this.ctx.inbox().drop(claimed);
@@ -502,14 +520,14 @@ export class RemoteGrants {
         }
         case REMOTE_KINDS.sendNow: {
           const s = this.sessionFor(from, id(b.sessionId, "sessionId"), true);
-          await sessions.sendNow(s.id, id(b.itemId, "itemId"));
+          await sessions.sendNow(s.id, id(b.itemId, "itemId"), { startOver: b.startOver === true });
           // No new user item marks the turn (noteUser): the turn that now runs the message is this device's.
           this.markTurn(s.id, from);
           return ok({ ok: true });
         }
         case REMOTE_KINDS.resend: {
           const s = this.sessionFor(from, id(b.sessionId, "sessionId"), true);
-          const sent = await sessions.resend(s.id, id(b.itemId, "itemId"));
+          const sent = await sessions.resend(s.id, id(b.itemId, "itemId"), { startOver: b.startOver === true });
           this.markTurn(s.id, from);
           return ok(sent);
         }
@@ -571,7 +589,7 @@ export class RemoteGrants {
           const text = claimedText(plain, claimed);
           try {
             if (text) this.sending.set(taskId, { account: from.account, device: from.device });
-            const session = await this.ctx.host.tasks.addSession(taskId, { profileId, ...(title ? { title } : {}), ...(text ? { text } : {}), ...(claimed.images.length ? { attachments: claimed.images.map((a) => a.id) } : {}), ...(options ? { options } : {}) });
+            const session = await this.ctx.host.tasks.addSession(taskId, { profileId, ...(title ? { title } : {}), ...(text ? { text } : {}), ...(claimed.images.length ? { attachments: claimed.images.map((a) => a.id) } : {}), ...(options ? { options } : {}) }, senderOf(b.by, plain));
             if (text) this.markTurn(session.id, from);
             return ok({ session: this.store.getSession(session.id) ?? session });
           } catch (err) {
@@ -674,6 +692,8 @@ ${taskId}`, ask, () => answerView({ host: this.ctx.host, task, root }, ask)));
         }
       }
     } catch (err) {
+      // A Studio before R4-16 cannot ask its person, and only shows this.
+      if (err instanceof HostError && err.code === "memory_gone") return fail(err.code, `${err.message}没有问的话，到 ${this.ctx.deviceName()} 上发，或者先更新你这边的 Studio。`);
       if (err instanceof HostError) return fail(err.code, err.message);
       return fail("runtime_error", err instanceof Error ? err.message : String(err));
     }

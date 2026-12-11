@@ -6,6 +6,7 @@ import type { CodexAsks } from "./asks.js";
 import { codexRetry, firstLineOf, type CodexRateWindow, type CodexTurnError } from "./account.js";
 import { addUsage, describePlan, describeReview, describeTool, type CodexItem, type CodexReview } from "./describe.js";
 import { turnKey, type CodexCore, type ThreadLike } from "./state.js";
+import { PERSON } from "../runtime.js";
 
 // What a Codex app-server's notifications become in Studio (stage 16 split out of codex-runtime.ts): turns, items
 // (messages, reasoning, tools, compaction, reviews, subagents), token usage, retries and notices. Approvals and
@@ -354,7 +355,7 @@ export class CodexEvents {
     }
     if (kind === "fork") {
       void this.core.handleFor(profileId)
-        .then((h) => h.client.request("thread/resume", { threadId: thread.id }))
+        .then((h) => h.client.request("thread/resume", { threadId: thread.id, excludeTurns: true }))
         .catch((err: unknown) => this.core.log(`could not follow fork ${thread.id}: ${String(err)}`));
     }
     return session;
@@ -381,10 +382,13 @@ export class CodexEvents {
           this.core.updateItem(sent.itemId, (it) => (it.type === "user" ? withDelivery(it, undefined) : it));
           return;
         }
+        // Not Studio's: typed in the terminal the person took the session to.
+        const by = typeof clientId === "string" && st.by.has(clientId) ? st.by.get(clientId) : s.writer === "terminal-shared" ? PERSON : undefined;
+        if (typeof clientId === "string") st.by.delete(clientId);
         const content = (item.content ?? []) as Array<{ type?: string; text?: unknown; path?: unknown }>;
         const text = content.map((c) => (c && typeof c === "object" && typeof c.text === "string" ? c.text : "")).join("");
         const images = content.filter((c) => c?.type === "localImage" && typeof c.path === "string").map((c) => messageImage(c.path as string));
-        this.core.appendItem(s.id, { type: "user", text, ...(images.length ? { images } : {}) }, raw);
+        this.core.appendItem(s.id, { type: "user", text, ...(images.length ? { images } : {}), ...(by ? { by } : {}) }, raw);
         return;
       }
       case "reasoning": {
@@ -407,6 +411,12 @@ export class CodexEvents {
         const asked = item.delivery === "async" ? asyncPrompts(item.questions) : [];
         if (asked.length) {
           if (!st.items.has(item.id)) {
+            // 自动 asks its 领队 first (R4-14): not shown to the person; why goes back as their answer would (desk/service.ts).
+            const gate = this.core.askGate?.(s.id);
+            if (gate) {
+              st.items.set(item.id, this.core.appendItem(s.id, { type: "question", source: "codex-async", state: "dismissed", reason: gate, questions: asked }, raw).id);
+              return;
+            }
             st.items.set(item.id, this.core.appendItem(s.id, { type: "question", source: "codex-async", state: "pending", questions: asked }, raw).id);
             // The person is wanted now, not when the turn ends (stage 13: Focus and the board showed it seconds late).
             // A pending approval stays first: it blocks the turn.

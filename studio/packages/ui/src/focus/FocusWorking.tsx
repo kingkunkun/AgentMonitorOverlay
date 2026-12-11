@@ -3,7 +3,7 @@ import type { Session } from "@amo-studio/protocol";
 import type { HostLink } from "../host/client.js";
 import { relativeTime, SESSION_LOOK, type StatusLook } from "../lib/status.js";
 import { FocusDetail, TO_REVIEW } from "./FocusEntry.js";
-import { sessionWord, StatusWord } from "./StatusWord.js";
+import { sessionWord, StatusWord, type Tone } from "./StatusWord.js";
 import { ranFor } from "./pins.js";
 
 // 进行中 with subagents (方案 D, 2026-10-21) and 置顶 (the same day). A session counts as working while it runs or
@@ -67,7 +67,8 @@ function useNow(on: boolean): number {
   return now;
 }
 
-function SubRows({ subs, goTo }: { subs: readonly Session[]; goTo: GoTo }) {
+/** A session's running subagents (and 委派 sessions), a row each; a 小队's 队员 in Focus too (R5-17). */
+export function SubRows({ subs, goTo }: { subs: readonly Session[]; goTo: GoTo }) {
   const now = useNow(true);
   return (
     <div className="focus-subs" data-testid="focus-subs">
@@ -90,7 +91,7 @@ function SubRows({ subs, goTo }: { subs: readonly Session[]; goTo: GoTo }) {
 }
 
 /** One session's row with its subagent toggle and pin, and its subagents when opened. */
-function Row({
+export function Row({
   session,
   title,
   line,
@@ -102,6 +103,8 @@ function Row({
   pinned,
   onPin,
   goTo,
+  word: given,
+  extra,
 }: {
   session: Session;
   title: string;
@@ -114,8 +117,12 @@ function Row({
   pinned: boolean;
   onPin?: (() => void) | undefined;
   goTo: GoTo;
+  /** Instead of the session's own status word. */
+  word?: { tone: Tone; word: string };
+  /** A button before the pin. */
+  extra?: ReactNode;
 }) {
-  const { tone, word } = rowWord(session, look, ring);
+  const { tone, word } = given ?? rowWord(session, look, ring);
   return (
     <>
       <div className="focus-row-line">
@@ -130,6 +137,7 @@ function Row({
           <span className="focus-time">{relativeTime(session.updatedAt)}</span>
         </button>
         {subs.length > 0 && <SubsToggle count={subs.length} open={subsOpen} onToggle={onToggleSubs} />}
+        {extra}
         {onPin && <PinButton pinned={pinned} onToggle={onPin} />}
       </div>
       {subsOpen && subs.length > 0 && <SubRows subs={subs} goTo={goTo} />}
@@ -199,7 +207,7 @@ export function PinnedEntry({
   return (
     <div className={detail ? "focus-entry open pinned" : "focus-entry pinned"} data-tone={rowWord(session, look, ring).tone} data-testid="focus-pinned">
       <Row session={session} title={title} line={`${look.label} · ${brief}`} look={look} ring={ring} subs={subs} subsOpen={subsOpen} onToggleSubs={onToggleSubs} pinned onPin={onUnpin} goTo={goTo} />
-      {detail && <FocusDetail link={link} session={session} />}
+      {detail && <FocusDetail link={link} session={session} onOpen={() => goTo(session.id, session.taskId)} />}
     </div>
   );
 }

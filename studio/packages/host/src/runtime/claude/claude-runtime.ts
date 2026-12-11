@@ -1,33 +1,51 @@
 import { randomUUID } from "node:crypto";
+import type { ApprovalRules } from "../../core/approval-rules.js";
 import { mkdirSync, readFileSync } from "node:fs";
-import { resolve as resolvePath } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve as resolvePath } from "node:path";
 import { createSdkMcpServer, forkSession, query, renameSession, tool, type HookCallbackMatcher, type HookEvent, type SDKMessage, type SDKUserMessage, type SlashCommand as SdkSlashCommand } from "@anthropic-ai/claude-agent-sdk";
-import { inTurn, parseSlashCommand, type ApprovalDecision, type Attachment, type ChatSettings, type Id, type ModelOption, type ModelProfile, type ProfileChoices, type QuestionReply, type Session, type SessionItem, type SessionOptions, type UserDelivery, type SlashCommandList, type SlashCommandResult, type Workspace, type AccountUsage, type McpApply, type OutsideSessionList, type OutsideSessionPreview } from "@amo-studio/protocol";
+import { inTurn, titleFromText, parseSlashCommand, type ApprovalDecision, type Attachment, type ChatSettings, type Id, type ModelOption, type ModelProfile, type ProfileChoices, type QuestionReply, type Session, type SessionItem, type SessionOptions, type UserDelivery, type SlashCommandList, type SlashCommandResult, type Workspace, type AccountStaying, type AccountUsage, type McpApply, type OutsideSessionList, type OutsideSessionPreview, type MessageSender } from "@amo-studio/protocol";
+import { step } from "../../core/stalls.js";
 import { readChatSettings } from "../chat-settings.js";
 import { CLAUDE_BUILTIN_MODELS, CLAUDE_DEFAULT_PERMISSION, CLAUDE_PERMISSIONS, claudePermissionMode } from "../choices.js";
 import type { Store } from "../../store/store.js";
 import type { CredentialReader } from "../credentials.js";
-import { RuntimeBase, STOP_GRACE_MS, type AttachSessionInput, type ForkSpec, type NewItemBody, type SendMode, type SendOptions, type SessionRuntimeApi } from "../runtime.js";
+import { PERSON, RuntimeBase, STARTED_OVER, STOP_GRACE_MS, type AskOnceRequest, type AttachSessionInput, type ForkSpec, type NewItemBody, type SendMode, type SendOptions, type SessionRuntimeApi } from "../runtime.js";
 import { withDelivery } from "../items.js";
 import { claudeEnv, type ClaudeHome, type ClaudeProviderDef } from "./claude-env.js";
 import { claudeAutoCompactEnv } from "../compact.js";
 import { spawnClaudeProcess } from "../priority.js";
 import { localClaudeHome, readClaudeLogin, rememberSessionLogin, sessionClaudeLogin } from "./claude-login.js";
-import { keepsProcess } from "./wake.js";
+import { keepsProcess, studioCanWake } from "./wake.js";
+import { AccountMoves } from "../account-moves.js";
 import { shellHelpEnv } from "../agent-env.js";
 import { agentsMdInstructions } from "./project-instructions.js";
 import { AMO_MCP_INSTRUCTIONS, AMO_MCP_NAME, amoApprovalNote, type AmoTool } from "../../mcp/tools.js";
+import { noteListed, slimToolList } from "../../mcp/slim.js";
+
+/** How long a message waits for the CLI to list the AMO tools again after they changed (alignAmoTools). */
+const AMO_RELIST_WAIT_MS = 3_000;
+/** With the first message of a session that starts over (R4-16): the model is not to guess what 「继续」 goes on from. */
+const STARTED_OVER_NOTE = "（AMO Studio：这个会话以前聊过，但 Claude Code 的对话记录不在了，你看不到之前的内容。需要前文就问，不要猜。）";
+/** Nothing was sent; the first line is why (SessionRuntimeApi.lostMemory). */
+const memoryGone = (why: string) => Object.assign(new Error(`${why}\n没有发出去。要从头开始，就在这个会话的输入框里发一条，Studio 会先问你。`), { code: "memory_gone" });
+
+/** The parts of the MCP SDK's McpServer a running process's AMO tools are changed through (private in its types). */
+interface AmoInstance {
+  _registeredTools: Record<string, { remove(): void }>;
+  registerTool(name: string, config: Record<string, unknown>, run: (args: Record<string, unknown>) => unknown): unknown;
+}
 import { sameProcessPart, sdkServer, type McpLaunch, type McpSource } from "../mcp-launch.js";
 import { ClaudeAsks } from "./asks.js";
 import { BLOCKED_COMMANDS, claudeCommands } from "./commands.js";
 import type { ClaudeCore } from "./core.js";
 import { newLive, type Live, type LiveInput } from "./live.js";
 import { ClaudeMessages } from "./messages.js";
-import { askCommands, askModels, CLI_SETTING_SOURCES, withTimeout } from "./probe.js";
+import { askCommands, askModels, askOnce, CLI_SETTING_SOURCES, withTimeout } from "./probe.js";
 import { ClaudeSubagents } from "./subagents.js";
 import { firstLine } from "./tool-use.js";
 import { requireClaudeCode } from "./executable.js";
-import { handoffKey, hasTranscript, importTranscript, isWorkStudioTranscript, readTranscript, withConfigDir } from "./transcripts.js";
+import { handoffKey, hasTranscript, importTranscript, isWorkStudioTranscript, lookForTranscript, readTranscript, withConfigDir } from "./transcripts.js";
 import { ClaudeTurns } from "./turns.js";
 import { ClaudeUsageTracker } from "./usage-tracker.js";
 import { ClaudeAccounts } from "./accounts.js";
@@ -44,6 +62,7 @@ export { askedQuestions, describeToolUse, retryReason } from "./tool-use.js";
 // - a message sent while a turn runs waits at the CLI: it is folded into the turn after its next tool call, or runs as
 //   the next turn (CLI 2.1.304; checked 2026-11-02 against the mock). command_lifecycle says when the model got it
 //   (`delivery` on the user item); 立即发送 makes the turn give way to it (sendNow; not `priority: "now"`, see deliver);
+//   撤回 takes it out of the CLI's queue before the model reads it (withdraw, cancel_async_message; R3-5, 2026-12-03);
 // - interrupt() ends the turn with error_during_execution, treated as "interrupted"; the query goes on, and messages
 //   still waiting run right after (as the CLI's "esc to interrupt and send");
 // - one query can produce several results (a background subagent's notification starts another turn);
@@ -65,6 +84,10 @@ export interface ClaudeRuntimeOptions {
   localClaudeHome?: string;
   /** Claude 多账号 (2026-11-03): the subscription's accounts; default: the person's own dir only. */
   accounts?: ClaudeAccounts;
+  /** Why a session may not ask the person now (R4-14, ClaudeCore.askGate). */
+  askGate?: (sessionId: Id) => string | null;
+  /** 审批规则 (R5-3): asked before a command goes to the person (core/approval-rules.ts). */
+  approvalRules?: ApprovalRules;
   now?: () => Date;
   /** An idle query (no turn, no background task) is closed after this long; the next message resumes it. */
   idleCloseMs?: number;
@@ -72,10 +95,19 @@ export interface ClaudeRuntimeOptions {
   stopGraceMs?: number;
   /** Variables the child environment starts from (default: process.env). */
   baseEnv?: NodeJS.ProcessEnv;
-  /** The AMO MCP tools, given to every Claude session in-process (no token reaches the CLI). */
+  /**
+   * The AMO MCP tools the session is listed, given to every Claude session in-process (no token reaches the CLI): its
+   * groups' (mcp/groups.ts, plans/mcp-size.md 2026-11-26), worked out again before each message (alignAmoTools).
+   */
   mcpTools?: (sessionId: Id) => AmoTool[];
-  /** The MCP server's instructions for this session (its role card after the general ones); the general ones when absent. */
-  mcpInstructions?: (sessionId: Id) => string;
+  /** Every AMO tool the session may call (listed or not): what runs unasked (allowedTools) and the approval notes. */
+  amoCallable?: (sessionId: Id) => AmoTool[];
+  /** What every session is told about AMO, appended to the system prompt (R3-28: the CLI cuts an MCP server's instructions). */
+  amoPrompt?: () => string;
+  /** The AMO server's instructions for this session: its role card. `fresh`: the conversation is new, not resumed. */
+  mcpInstructions?: (sessionId: Id, fresh: boolean) => string | undefined;
+  /** A new session's first message as it goes out (with its role card when that is too long for the instructions); `told` once it did. */
+  firstMessage?: (sessionId: Id, text: string) => { text: string; told: () => void };
   /** MCP 设置 (2026-11-04): the session's other MCP servers. Without it, only amo (strict with the local login, as before). */
   mcp?: McpSource;
 }
@@ -84,6 +116,8 @@ export interface ClaudeRuntimeOptions {
 const MCP_STATUS_DELAY_MS = 8_000;
 /** Claude 多账号的排查 (2026-11-12): how often host.log gets the processes and quotas while there are several accounts. */
 const ACCOUNT_TICK_MS = 5 * 60_000;
+/** A background task ended: the CLI starts its turn for it well within this long after its last message. */
+const BACKGROUND_TURN_MS = 3_000;
 
 /**
  * Defence in depth: an Agent call may ask for a permission `mode` (bypassPermissions, auto, dontAsk…) for its
@@ -108,6 +142,8 @@ const STRIP_SUBAGENT_MODE: Partial<Record<HookEvent, HookCallbackMatcher[]>> = {
 
 export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
   private readonly live = new Map<Id, Live>();
+  /** Sessions whose AMO tools just changed in place, told when the CLI lists them again (alignAmoTools). */
+  private readonly amoRelisted = new Map<Id, () => void>();
   private readonly modelCache = new Map<string, { at: number; models: ModelOption[] }>();
   private readonly askingModels = new Map<string, Promise<ModelOption[]>>();
   /** Queries being closed: a new one for the same session must wait, or the CLI says the session id is in use. */
@@ -127,6 +163,10 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
   private readonly local: { dir: string; explicit: boolean };
   /** Claude 多账号: the subscription runs on the current one (its dir shares the default dir's records). */
   readonly accounts: ClaudeAccounts;
+  /** Processes on the local login that have not ended yet, the closing ones too. */
+  private readonly processes = new Set<Live>();
+  /** The processes a switch left on another account, until each can be closed. */
+  private readonly moves: AccountMoves;
 
   private readonly core: ClaudeCore;
   private readonly usageTracker: ClaudeUsageTracker;
@@ -147,22 +187,34 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
       homeOf: (id) => this.homeOf(id),
       cwdOf: (id) => this.cwdOf(id),
       ensureLive: (s) => this.ensureLive(s),
-      sendMessage: (id, text) => this.sendMessage(id, text),
+      sendMessage: (id, text, by) => this.sendMessage(id, text, [], { by }),
       close: (id) => this.close(id),
       clearIdle: (live) => this.clearIdle(live),
+      leaveOldAccount: (id) => this.leaveOldAccount(id),
+      askGate: (id) => options.askGate?.(id) ?? null,
+      ...(options.approvalRules ? { approvalRules: options.approvalRules } : {}),
       approvalNote: (id, toolName, input) => {
         const prefix = `mcp__${AMO_MCP_NAME}__`;
-        return toolName.startsWith(prefix) ? amoApprovalNote(this.options.mcpTools?.(id) ?? [], toolName.slice(prefix.length), input) : undefined;
+        return toolName.startsWith(prefix) ? amoApprovalNote(this.callable(id), toolName.slice(prefix.length), input) : undefined;
       },
     };
     this.accounts = options.accounts ?? new ClaudeAccounts(this.store, { defaultDir: this.local.dir, defaultExplicit: this.local.explicit, ...(options.baseEnv ? { baseEnv: options.baseEnv } : {}) });
-    this.accounts.setGuard({ blocked: () => this.switchBlocked(), beforeSwitch: (from, to) => this.beforeAccountSwitch(from, to) });
+    this.moves = new AccountMoves({
+      move: () => {
+        for (const [id, live] of [...this.live]) if (this.offAccount(live) && this.stays(id, live) === null) void this.close(id);
+      },
+      staying: () => this.staying(),
+      changed: () => this.accounts.stayingChanged(),
+      log: (line) => this.emit("log", line),
+    });
+    this.accounts.setProcesses({ switched: (from, to) => this.accountSwitched(from, to), staying: () => this.staying(), on: (id) => [...this.processes].filter((l) => l.account === id).length });
     this.usageTracker = new ClaudeUsageTracker(this.store, { accounts: this.accounts, baseUrl: (p) => (p.provider ? this.options.providers[p.provider]?.baseUrl : undefined), log: (line) => this.emit("log", line) });
-    this.wake = new ClaudeWake(this.core, (sessionId) => {
+    this.wake = new ClaudeWake(this.core, (sessionId, live) => {
       const profileId = this.store.getSession(sessionId)?.profileId;
-      return profileId ? this.usageTracker.usedUpUntil(this.limitKey(profileId), this.now().getTime()) : null;
+      return profileId ? this.usageTracker.usedUpUntil(this.limitKey(profileId, live.account), this.now().getTime()) : null;
     });
     this.turns = new ClaudeTurns(this.core, (sessionId, live, by) => {
+      live.notified = false;
       this.wake.onTurnStart(sessionId, live, by);
       this.traceTurnStart(sessionId, live, by);
     });
@@ -183,7 +235,7 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
           this.lastRateLog.set(sessionId, line);
           this.emit("log", `claude account: rate limit event in ${sessionId} (process on ${live?.account ?? "-"}, current ${this.accounts.currentId()}): ${line}`);
         }
-        this.usageTracker.record(this.limitKey(profileId), info);
+        this.usageTracker.record(this.limitKey(profileId, live?.account ?? null), info);
       },
       noteSkills: (sessionId, skills) => {
         const profileId = this.store.getSession(sessionId)?.profileId;
@@ -207,7 +259,7 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
 
   // ---- operations -------------------------------------------------------------------------------------------------
 
-  async startSession(input: { taskId: Id | null; topicId: Id | null; profileId: Id; workspace: Workspace; title?: string; text?: string; options?: SessionOptions; resumeFrom?: string }): Promise<Session> {
+  async startSession(input: { taskId: Id | null; topicId: Id | null; squadId?: Id; profileId: Id; workspace: Workspace; title?: string; text?: string; by?: MessageSender; options?: SessionOptions; resumeFrom?: string }): Promise<Session> {
     const profile = this.profile(input.profileId);
     if (input.resumeFrom) throw new Error("隐私规则禁止导入原生客户端已有对话");
     // Fail early (missing provider, key or login) rather than on the first message.
@@ -217,6 +269,7 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
     const session = this.createSession({
       taskId: input.taskId,
       topicId: input.topicId,
+      ...(input.squadId ? { squadId: input.squadId } : {}),
       parentId: null,
       kind: "main",
       profileId: profile.id,
@@ -226,7 +279,7 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
       options: input.options ?? {},
     });
     rememberSessionLogin(this.store, session.id, home.login);
-    if (input.text) await this.sendMessage(session.id, input.text);
+    if (input.text) await this.sendFirst(session.id, input.text, input.by);
     return this.store.getSession(session.id)!;
   }
 
@@ -263,9 +316,28 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
     return null;
   }
 
+  /** 自动命名 on the local login (AUTO_TITLE_LOCAL.claude): the subscription's profile and current account, no session. */
+  async askOnce(_runtime: "claude" | "codex", req: AskOnceRequest): Promise<string> {
+    const profile = this.options.profiles.find((p) => p.runtime === "claude" && this.isSubscription(p));
+    if (!profile) throw Object.assign(new Error("这个 Studio 没有 Claude 订阅的模型"), { code: "conflict" });
+    const home = this.newHome(profile);
+    if (home.login !== "local") throw Object.assign(new Error("Claude 没有用本机 Claude Code 的登录：在 设置 → 模型 里打开"), { code: "conflict" });
+    const env = claudeEnv(profile, this.options.providers, this.options.credentials, home, this.options.baseEnv);
+    // An empty folder: no CLAUDE.md or project settings to read.
+    const cwd = resolvePath(tmpdir(), "amo-studio-ask-once");
+    mkdirSync(cwd, { recursive: true });
+    return askOnce(env, cwd, req);
+  }
+
   /** Whether a new session of this profile can go on from that outside session; throws why not (before a task is made). */
   async checkResume(profileId: Id, ref: string): Promise<void> {
     throw new Error("隐私规则禁止导入原生客户端已有对话");
+  }
+
+  private async sendFirst(sessionId: Id, text: string, by?: MessageSender): Promise<void> {
+    const first = this.options.firstMessage?.(sessionId, text);
+    await this.sendMessage(sessionId, first?.text ?? text, [], { by });
+    first?.told();
   }
 
   /** Images go as base64 image blocks before the text (the CLI keeps them in the transcript). */
@@ -277,10 +349,10 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
     if (slash) this.lastCommand.set(sessionId, slash.name);
     // Read the images first: a missing file fails the send before anything is shown or queued.
     const content = messageContent(text, images);
-    if (!session.title) this.updateSession(sessionId, { title: (text || "图片").slice(0, 60) });
+    if (!session.title) this.updateSession(sessionId, { title: titleFromText(text) || "图片" });
     return this.deliver(session, content, options, (mode, delivery) => {
       const shown = images.map((a) => ({ id: a.id, path: a.path }));
-      return this.appendItem(sessionId, { type: "user", text, ...(shown.length ? { images: shown } : {}), ...(delivery ? { delivery } : {}) }, { method: mode === "queue" ? "user/queued" : "user" }).id;
+      return this.appendItem(sessionId, { type: "user", text, ...(shown.length ? { images: shown } : {}), ...(delivery ? { delivery } : {}), ...(options.by ? { by: options.by } : {}) }, { method: mode === "queue" ? "user/queued" : "user" }).id;
     });
   }
 
@@ -292,8 +364,22 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
   private async deliver(session: Session, content: SDKUserMessage["message"]["content"], options: SendOptions, item: (mode: SendMode, delivery: UserDelivery | undefined) => Id): Promise<{ mode: SendMode }> {
     const sessionId = session.id;
     await this.closing.get(sessionId);
-    const live = this.ensureLive(session);
+    await this.leaveOldAccount(sessionId);
+    const live = this.ensureLive(session, options.startOver === true);
+    // Not into a `/` command (what follows one is the command's): the message after it says so.
+    if (live.startedOver && !(typeof content === "string" && parseSlashCommand(content))) {
+      live.startedOver = false;
+      content = typeof content === "string" ? `${content}\n\n${STARTED_OVER_NOTE}` : [...content, { type: "text", text: STARTED_OVER_NOTE }];
+    }
     const mode: SendMode = live.running ? "queue" : "start";
+    // Its AMO tools follow its state (拉进协作, a topic, 主控, mail, loads) before the message goes in; a running turn keeps
+    // what it has until the next one (plans/mcp-size.md).
+    // The CLI lists them again on tools/list_changed; the message waits for that (at most AMO_RELIST_WAIT_MS), and so do
+    // the ones after it, which go in order on live.ready.
+    if (!live.running) {
+      const relisted = this.alignAmoTools(sessionId, live);
+      if (relisted) live.ready = live.ready.then(() => relisted);
+    }
     if (!live.running) this.turns.started(sessionId, live, "person");
     const itemId = item(mode, mode === "queue" && live.capabilities.has("msg_lifecycle_v1") ? "waiting" : undefined);
     const uuid = randomUUID();
@@ -324,15 +410,7 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
     const live = this.live.get(sessionId);
     const uuid = live ? [...live.undelivered].find(([, id]) => id === itemId)?.[0] : undefined;
     if (!live || !uuid || !live.running) return;
-    // Pressed right after sending: the CLI may still be taking the message in (it would find nothing waiting).
-    if (!live.atCli.has(uuid)) {
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 3000);
-        live.onAtCli.set(uuid, () => (clearTimeout(timer), resolve()));
-      });
-      live.onAtCli.delete(uuid);
-      if (!live.undelivered.has(uuid) || !live.running || live.finished) return;
-    }
+    if (!(await this.atCli(live, uuid)) || !live.running) return;
     live.givingWay = true;
     const request = (live.q as unknown as { request?: (r: Record<string, unknown>) => Promise<{ response?: { send_now?: unknown } } | undefined> }).request;
     try {
@@ -350,6 +428,52 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
       this.emit("log", `send now failed for ${sessionId}: ${String(err)}`);
       throw Object.assign(new Error(`没能立即发送：${firstLine(err)}`), { code: "conflict" });
     }
+  }
+
+  /**
+   * Pressed right after sending: the CLI may still be taking the message in (it would find nothing waiting), so this
+   * waits for its `queued` lifecycle, at most 3 s. false: it is not waiting any more (read, or the process went).
+   */
+  private async atCli(live: Live, uuid: string): Promise<boolean> {
+    if (live.atCli.has(uuid)) return true;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 3000);
+      live.onAtCli.set(uuid, () => (clearTimeout(timer), resolve()));
+    });
+    live.onAtCli.delete(uuid);
+    return live.undelivered.has(uuid) && !live.finished;
+  }
+
+  /**
+   * 撤回 a waiting message (R3-5, 2026-12-03, the user: 敲错了能拿回来): the CLI's cancel_async_message drops it from its
+   * queue by uuid (SDK 0.3.304's CLI answers {cancelled}); the running turn goes on. false: the CLI no longer had it in
+   * its queue — the model got it (folded into the turn after a tool call, or the turn it opens has started).
+   */
+  async withdraw(sessionId: Id, itemId: Id): Promise<boolean> {
+    this.writable(sessionId);
+    const live = this.live.get(sessionId);
+    const uuid = live ? [...live.undelivered].find(([, id]) => id === itemId)?.[0] : undefined;
+    if (!live || !uuid || !(await this.atCli(live, uuid))) return false;
+    const request = (live.q as unknown as { request?: (r: Record<string, unknown>) => Promise<{ response?: { cancelled?: unknown } } | undefined> }).request;
+    if (typeof request !== "function") throw Object.assign(new Error("这个 Claude 不能撤回消息"), { code: "bad_request" });
+    live.withdrawing.add(uuid);
+    let cancelled: boolean;
+    try {
+      const answer = await request.call(live.q, { subtype: "cancel_async_message", message_uuid: uuid });
+      cancelled = answer?.response?.cancelled === true;
+    } catch (err) {
+      this.emit("log", `withdraw failed for ${sessionId}: ${String(err)}`);
+      throw Object.assign(new Error(`没能撤回：${firstLine(err)}`), { code: "conflict" });
+    } finally {
+      live.withdrawing.delete(uuid);
+    }
+    this.emit("log", `${sessionId}: withdraw -> ${cancelled}`);
+    if (!cancelled) return false;
+    // Its `cancelled` lifecycle may come before this answer (then the row is withdrawn already) or not at all.
+    live.undelivered.delete(uuid);
+    live.atCli.delete(uuid);
+    this.updateItem(itemId, (it) => (it.type === "user" ? withDelivery(it, "withdrawn") : it));
+    return true;
   }
 
   /**
@@ -408,7 +532,7 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
     const workspace = this.store.getWorkspace(parent.workspaceId);
     if (!workspace || !parent.runtimeRef) throw new Error(`session ${sessionId} cannot be forked`);
     const home = this.homeOf(parent.id);
-    if (!hasTranscript(parent.runtimeRef, home, this.store)) throw Object.assign(new Error("这个会话还没有对话内容，不能分支"), { code: "conflict" });
+    if (!hasTranscript(parent.runtimeRef, home, this.store)) throw Object.assign(new Error(this.whyForgotten(parent)?.concat("所以不能分支。") ?? "这个会话还没有对话内容，不能分支"), { code: "conflict" });
     // The copy stays in the parent's config dir, so the branch runs the way the parent did.
     if (home.login === "local" && !this.isSubscription(profile)) throw Object.assign(new Error("这个会话用本机 Claude Code 的登录，分支只能继续用 Claude 订阅"), { code: "bad_request" });
     const title = spec.title || `${parent.title || "会话"} · 分支`;
@@ -417,6 +541,7 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
     const child = this.createSession({
       taskId: parent.taskId,
       topicId: parent.topicId,
+      ...(parent.squadId ? { squadId: parent.squadId } : {}),
       parentId: spec.peer ? null : parent.id,
       kind: spec.peer ? "main" : "fork",
       profileId: profile.id,
@@ -438,6 +563,9 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
     let filled = 0;
     for (const s of this.store.listSessions()) {
       if (s.runtime !== "claude" || s.kind !== "sub" || s.status === "running") continue;
+      // One session per turn of the event loop (R3-11, 2026-12-04): looking at all 292 subagents in one go held the Host
+      // 1.3 s, 20 s after it started, while the windows were loading.
+      await new Promise((r) => setImmediate(r));
       const turn = this.store.findItems(s.id, "turn", {}, { newest: true, limit: 1 })[0];
       if (turn?.type !== "turn" || turn.decode) continue;
       await new Promise((r) => setTimeout(r, gapMs));
@@ -514,7 +642,8 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
       return;
     }
     if (!live.account) return;
-    if (live.account !== current) this.emit("log", `claude account: WARNING turn started (by ${by}) in ${sessionId} in a process on ${live.account}, but the current account is ${current}`);
+    // R4-9: what was queued at the CLI, or a background command's end, in a process a switch left on the old account.
+    if (live.account !== current) this.emit("log", `claude account: turn starts in ${sessionId} (by ${by}) on ${live.account}, where its process stays for now; the current account is ${current}`);
     else this.emit("log", `claude account: turn starts in ${sessionId} (by ${by}) on ${live.account}`);
   }
 
@@ -574,6 +703,7 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
       try {
         await live.q.setModel(options.model ?? this.profile(session.profileId).model ?? undefined);
         await live.q.setPermissionMode(claudePermissionMode(options.permission));
+        live.permissionMode = claudePermissionMode(options.permission);
         await live.q.applyFlagSettings({ effortLevel: (options.effort as never) ?? null, fastMode: (options.fast as never) ?? null });
       } catch (err) {
         this.emit("log", `could not switch options of ${sessionId}: ${String(err)}`);
@@ -623,18 +753,24 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
 
   async archive(sessionId: Id): Promise<Session[]> {
     const changed = this.archiveTree(sessionId);
+    await this.putAway(changed);
+    return changed;
+  }
+
+  async putAway(changed: readonly Session[]): Promise<void> {
     // Claude 多账号的排查 (2026-11-12, 那边: 归档的会话是不是还在跑): what was alive when it was archived.
     const alive = changed.filter((s) => this.live.has(s.id));
     if (alive.length || changed.some((s) => s.wake)) {
       this.emit("log", `claude account: archived ${changed.map((s) => s.id).join(", ")}; closing ${alive.length ? alive.map((s) => `${s.id} on ${this.live.get(s.id)?.account ?? "-"}${this.live.get(s.id)?.running ? " (in a turn)" : ""}`).join(", ") : "no process"}${changed.some((s) => s.wake) ? ` · wake was set: ${changed.filter((s) => s.wake).map((s) => `${s.id}${s.wake?.limit ? ` limit autoContinue=${s.wake.limit.autoContinue}` : ""}${s.wake?.loop ? " loop" : ""}`).join(", ")}` : ""}`);
     }
     await Promise.all(changed.map((s) => this.close(s.id)));
-    return changed;
   }
 
   async unarchive(sessionId: Id): Promise<Session[]> {
     return this.unarchiveTree(sessionId);
   }
+
+  async takeBack(): Promise<void> {}
 
   async respondApproval(sessionId: Id, approvalId: string, decision: ApprovalDecision): Promise<void> {
     this.asks.respondApproval(sessionId, approvalId, decision);
@@ -654,6 +790,8 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
     const exe = requireClaudeCode();
     const workspace = this.store.getWorkspace(session.workspaceId);
     if (!workspace) throw new Error(`workspace ${session.workspaceId} not found`);
+    const lost = this.lostMemory(sessionId);
+    if (lost) throw memoryGone(lost);
     const home = this.homeOf(sessionId);
     const env = { ...shellHelpEnv(this.store), ...claudeEnv(this.profile(session.profileId), this.options.providers, this.options.credentials, home, this.options.baseEnv), ...claudeAutoCompactEnv(this.store, session.profileId) };
     await this.close(sessionId);
@@ -671,16 +809,20 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
     const session = this.requireSession(sessionId);
     if (session.writer !== "terminal-handoff") return session;
     const workspace = this.store.getWorkspace(session.workspaceId);
-    const seen = Number(this.store.getKv(handoffKey(sessionId))?.value ?? "0") || 0;
-    let added = 0;
     const home = this.homeOf(sessionId);
-    if (workspace && session.runtimeRef && hasTranscript(session.runtimeRef, home, this.store)) {
-      const messages = await readTranscript(session.runtimeRef, workspace.path, home, this.store);
-      added = importTranscript(this.core, sessionId, this.cwdOf(sessionId), messages.slice(seen));
-    }
-    this.store.setKv(handoffKey(sessionId), "");
-    this.appendItem(sessionId, { type: "notice", level: "info", message: added ? `已从终端收回，导入了终端里新增的 ${added} 条内容。` : "已从终端收回。" });
-    return this.updateSession(sessionId, { writer: "workbench" });
+    const messages = workspace && session.runtimeRef && hasTranscript(session.runtimeRef, home, this.store) ? await readTranscript(session.runtimeRef, workspace.path, home, this.store) : [];
+    // What the terminal added and the session's being back, together or not at all (R4-18): ended between the two, the
+    // next 收回 imported it all again.
+    return this.store.transaction(() => {
+      const now = this.requireSession(sessionId);
+      // Taken back meanwhile (the terminal closed as the person clicked 收回).
+      if (now.writer !== "terminal-handoff") return now;
+      const seen = Number(this.store.getKv(handoffKey(sessionId))?.value ?? "0") || 0;
+      const added = importTranscript(this.core, sessionId, this.cwdOf(sessionId), messages.slice(seen), PERSON);
+      this.store.setKv(handoffKey(sessionId), "");
+      this.appendItem(sessionId, { type: "notice", level: "info", message: added ? `已从终端收回，导入了终端里新增的 ${added} 条内容。` : "已从终端收回。" });
+      return this.updateSession(sessionId, { writer: "workbench" });
+    });
   }
 
   async attachInfo(): Promise<{ url: string; token: string; threadId: string }> {
@@ -694,7 +836,9 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
   /** Closes every running query and waits for the processes to end (Host shutdown). Sessions resume on the next message. */
   async closeAll(): Promise<void> {
     this.wake.shutdown();
+    this.moves.stop();
     this.accounts.shutdown();
+    this.subagents.shutdown();
     if (this.accountTick) clearInterval(this.accountTick);
     this.accountTick = null;
     await Promise.all([...this.live.keys()].map((id) => this.close(id)));
@@ -739,8 +883,8 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
   }
 
   /** Every command goes to Claude Code as the text `/name args` (compact included); it answers as for a message. */
-  async runCommand(sessionId: Id, name: string, args: string): Promise<SlashCommandResult> {
-    const sent = await this.sendMessage(sessionId, `/${name}${args ? ` ${args}` : ""}`);
+  async runCommand(sessionId: Id, name: string, args: string, options: SendOptions = {}): Promise<SlashCommandResult> {
+    const sent = await this.sendMessage(sessionId, `/${name}${args ? ` ${args}` : ""}`, [], options);
     return { mode: sent.mode };
   }
 
@@ -770,14 +914,54 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
 
   // ---- the process --------------------------------------------------------------------------------------------------
 
-  private ensureLive(session: Session): Live {
+  /** SessionRuntimeApi.lostMemory. A running process still has the conversation, whatever became of its record. */
+  lostMemory(sessionId: Id): string | null {
+    const session = this.store.getSession(sessionId);
+    return !session || session.kind === "sub" || this.live.has(sessionId) ? null : this.whyForgotten(session);
+  }
+
+  /**
+   * R4-16 (2026-12-08): Claude Code deletes transcripts not touched for 30 days (cleanupPeriodDays). Studio then started an
+   * empty conversation under the same id without a word: 171 of the user's 175 sessions older than that had none left.
+   * Only a session the model answered in since it last started over can have lost anything.
+   */
+  private whyForgotten(session: Session): string | null {
+    if (!session.runtimeRef) return null;
+    const [reply] = this.store.findItems(session.id, "agent", {}, { newest: true, limit: 1 });
+    const [over] = this.store.findItems(session.id, "notice", { "raw.method": STARTED_OVER }, { newest: true, limit: 1 });
+    if (!reply || (over && over.seq > reply.seq)) return null;
+    const home = this.homeOf(session.id);
+    const found = lookForTranscript(session.runtimeRef, home.dir);
+    if (found === "here") return null;
+    // An account's dir with a `projects` of its own instead of the link, or CLAUDE_CONFIG_DIR set since.
+    const others = home.login === "local" ? [...new Set([...this.accounts.homes().map((h) => h.dir), join(homedir(), ".claude")])] : [];
+    const other = others.find((dir) => dir !== home.dir && lookForTranscript(session.runtimeRef!, dir) === "here");
+    if (other) return `Claude 的记录在另一个文件夹里（${other}），现在的账号用的是 ${home.dir}，接不上，模型不记得上面的对话。换回原来的账号就能接着聊。`;
+    if (found !== "none") return `现在读不到 Claude 的记录（${found.unreadable}），它可能还在。能读到以后就能接着聊，现在发的话模型不记得上面的对话。`;
+    return "Claude 那边的记录已被清理，模型不记得上面的对话。";
+  }
+
+  /**
+   * The person sends anyway: under a new id, so a record that was only out of reach is neither written to nor in the way.
+   */
+  private startOver(session: Session, why: string): string {
+    const ref = randomUUID();
+    this.emit("log", `${session.id}: starts over as ${ref} (was ${session.runtimeRef}): ${why}`);
+    this.updateSession(session.id, { runtimeRef: ref });
+    this.appendItem(session.id, { type: "notice", level: "warning", message: "从这里重新开始：Claude 那边没有上面的对话了，模型只记得这条以下的内容。" }, { method: STARTED_OVER });
+    return ref;
+  }
+
+  private ensureLive(session: Session, startOver = false): Live {
     if (!session.runtimeRef || !isWorkStudioTranscript(session.runtimeRef, this.store)) throw Object.assign(new Error("隐私规则禁止启动或接续原生导入记录"), { code: "read_only" });
     const existing = this.live.get(session.id);
     if (existing) return existing;
+    const lost = this.lostMemory(session.id);
+    if (lost && !startOver) throw memoryGone(lost);
     const profile = this.profile(session.profileId);
     const workspace = this.store.getWorkspace(session.workspaceId);
     if (!workspace) throw new Error(`workspace ${session.workspaceId} not found`);
-    const ref = session.runtimeRef!;
+    let ref = session.runtimeRef!;
     const home = this.homeOf(session.id);
     const agentsMd = agentsMdInstructions(workspace.path);
     // Before anything is set up: without a Claude Code the person is told so, not a spawn error.
@@ -814,8 +998,17 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
     // Claude 多账号的排查 (2026-11-12): which account this process is meant to bill, and what decides its login.
     if (home.login === "local") {
       live.account = this.accounts.currentId();
+      this.processes.add(live);
       this.emit("log", `claude account: ${session.id} starts a process on account ${live.account} (${this.accountLabel(live.account)}) · ${authEnvSummary(env)} · ${settingsAuthSummary(home.dir)} · ${dirAccountSummary(home.dir, !!home.explicit)}`);
     }
+    if (lost) {
+      ref = this.startOver(session, lost);
+      live.startedOver = true;
+    }
+    const resumed = hasTranscript(ref, home, this.store);
+    const mcp = this.mcpOptions(session.id, plan, live, !resumed);
+    // The same text for every session, so the prompt cache is shared; only where the AMO tools are.
+    const append = [agentsMd, live.mcp?.amo ? (this.options.amoPrompt?.() ?? AMO_MCP_INSTRUCTIONS) : null].filter(Boolean).join("\n\n");
     live.q = query({
       prompt: input(),
       options: {
@@ -825,8 +1018,8 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
         // own with the token, the person's with the local login).
         settingSources: CLI_SETTING_SOURCES,
         // Claude Code's own system prompt, as in a terminal (without it the SDK sends a one-line prompt), plus a project's
-        // AGENTS.md when it has no CLAUDE.md.
-        systemPrompt: { type: "preset", preset: "claude_code", ...(agentsMd ? { append: agentsMd } : {}) },
+        // AGENTS.md when it has no CLAUDE.md, and what AMO is (R3-28).
+        systemPrompt: { type: "preset", preset: "claude_code", ...(append ? { append } : {}) },
         permissionMode: claudePermissionMode(session.options.permission),
         // Lets the person switch to 全部允许 mid-session; the mode itself stays what the session chose.
         allowDangerouslySkipPermissions: true,
@@ -839,7 +1032,7 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
         promptSuggestions: readChatSettings(this.store).promptSuggestions,
         canUseTool: (toolName, toolInput, ctx) => this.asks.askPerson(session.id, live, toolName, toolInput, ctx),
         hooks: STRIP_SUBAGENT_MODE,
-        ...this.mcpOptions(session.id, plan, live),
+        ...mcp,
         // MCP 设置 (2026-11-04): in the person's own config dir the CLI loads their servers itself (OAuth, plugins and
         // its approvals as in a terminal); those turned off are denied to this process only (managedSettings is the
         // SDK's policy tier: nothing is written, unlike toggleMcpServer, which writes ~/.claude.json), .mcp.json ones
@@ -851,7 +1044,7 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
           ? { settings: { ...(plan.enableJson.length ? { enabledMcpjsonServers: plan.enableJson } : {}), ...(session.options.fast !== undefined ? { fastMode: session.options.fast } : {}) } }
           : {}),
         // A session that already has a transcript continues it; a new one starts under the id Studio chose.
-        ...(hasTranscript(ref, home, this.store) ? { resume: ref } : { sessionId: ref }),
+        ...(resumed ? { resume: ref } : { sessionId: ref }),
         pathToClaudeCodeExecutable: exe,
         spawnClaudeCodeProcess: spawnClaudeProcess(
           (line) => this.emit("log", `${session.id}: ${line}`),
@@ -899,19 +1092,21 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
   }
 
   private onMessage(sessionId: Id, live: Live, m: SDKMessage): void {
-    this.messages.onMessage(sessionId, live, m);
+    live.lastMessageAt = Date.now();
+    step(`Claude ${m.type}`, () => this.messages.onMessage(sessionId, live, m));
   }
 
   /** The query ended: normally (closed), after an interrupt, or with an error. */
   private finish(sessionId: Id, live: Live, err: unknown): void {
     if (live.finished) return;
     live.finished = true;
+    this.processes.delete(live);
     if (live.account) this.emit("log", `claude account: ${sessionId} query on ${live.account} ended (${live.closedByHost ? "closed by Studio" : err ? `error: ${firstLine(err)}` : "by the CLI"})`);
     if (this.live.get(sessionId) === live) this.live.delete(sessionId);
     this.clearIdle(live);
     for (const id of live.streaming) this.updateItem(id, (it) => (it.type === "agent" ? { ...it, markdown: live.text.get(id) ?? it.markdown, streaming: false } : it));
     for (const t of live.thinking) this.updateItem(t.itemId, (it) => (it.type === "reasoning" ? { ...it, text: live.text.get(t.itemId) ?? it.text, streaming: false } : it));
-    this.turns.end(live, err && !live.interrupted ? "failed" : "interrupted");
+    this.turns.end(live, err && !live.interrupted ? "failed" : "interrupted", undefined, undefined, err ? `Claude 会话异常结束：${firstLine(err)}` : undefined);
     this.asks.dropAll(live);
     for (const id of live.tools.values()) this.updateItem(id, (it) => (it.type === "tool" && it.status === "running" ? { ...it, status: "failed" } : it));
     // Background commands end with their Claude Code process.
@@ -924,6 +1119,7 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
     live.atCli.clear();
     for (const settle of live.onAtCli.values()) settle();
     this.subagents.endAll(live, !!err && !live.interrupted);
+    if (this.offAccount(live)) this.moves.look();
     if (!this.store.getSession(sessionId)) return;
     // Its CLI's timers went with the process: Studio's own takes over (see studioWakeDue).
     if (this.store.getSession(sessionId)?.wake) this.wake.arm(sessionId);
@@ -955,6 +1151,11 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
 
   private scheduleIdle(sessionId: Id, live: Live): void {
     this.clearIdle(live);
+    // 多账号: the turn a switch let finish is over.
+    if (this.offAccount(live)) {
+      this.moves.look();
+      if (this.live.get(sessionId) !== live) return;
+    }
     // A change of the person's MCP servers waited for this turn: the next message starts a process that has it.
     if (live.mcpStale && this.canRestart(live) && !keepsProcess(this.store.getSession(sessionId)?.wake, this.now())) {
       void this.close(sessionId);
@@ -989,7 +1190,8 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
   private recoverAfterRestart(): void {
     for (const s of this.store.listSessions()) {
       if (s.runtime !== "claude") continue;
-      // Only what was under way, picked out by SQLite (2026-10-20: every item of every session was read and parsed).
+      // Only what was under way, picked out by SQLite (2026-10-20: every item of every session was read and parsed; R3-11
+      // 2026-12-04: from an index, as the scan of every item still held the start for seconds).
       for (const item of this.store.listUnfinishedItems(s.id)) if (item.type === "question" && item.state === "pending") this.asks.cancelQuestion(item.id);
       this.settleLeftovers(s.id, { approvals: true });
       if (inTurn(s.status)) {
@@ -1011,24 +1213,84 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
    * The AMO MCP as an in-process SDK server bound to this session. Reads and writes to the session's own task are
    * allowed up front; everything else still goes through canUseTool.
    */
-  private mcpOptions(sessionId: Id, plan: McpLaunch, live: Live) {
+  private mcpOptions(sessionId: Id, plan: McpLaunch, live: Live, fresh: boolean) {
     const tools = this.options.mcpTools?.(sessionId) ?? [];
     const others = Object.fromEntries(Object.entries(plan.explicit).map(([name, spec]) => [name, sdkServer(spec)]));
     if (!tools.length) {
       live.mcp = { plan, amo: null, dynamic: {} };
       return Object.keys(others).length ? { mcpServers: others as never } : {};
     }
+    const server = this.amoServer(sessionId, tools, fresh);
+    live.mcp = { plan, amo: server, dynamic: {} };
+    // Every tool that runs unasked, not only those listed now: a group loaded later (amo_tools) would ask each time.
+    return { mcpServers: { ...(others as Record<string, never>), [AMO_MCP_NAME]: server }, allowedTools: this.callable(sessionId).filter((t) => t.autoApprove).map((t) => `mcp__${AMO_MCP_NAME}__${t.name}`) };
+  }
+
+  private callable(sessionId: Id): AmoTool[] {
+    return this.options.amoCallable?.(sessionId) ?? this.options.mcpTools?.(sessionId) ?? [];
+  }
+
+  private amoServer(sessionId: Id, tools: readonly AmoTool[], fresh: boolean) {
+    const instructions = this.options.mcpInstructions?.(sessionId, fresh);
     const server = createSdkMcpServer({
       name: AMO_MCP_NAME,
       version: "0.5.0",
-      instructions: this.options.mcpInstructions?.(sessionId) ?? AMO_MCP_INSTRUCTIONS,
-      tools: tools.map((t) => tool(t.name, t.description, t.inputSchema, async (args) => t.run(args as Record<string, unknown>), { annotations: { readOnlyHint: t.readOnly } })),
+      ...(instructions ? { instructions } : {}),
+      tools: tools.map((t) => tool(t.name, t.description, t.inputSchema, async (args) => step(`tool ${t.name}`, () => t.run(args as Record<string, unknown>)), { annotations: { readOnlyHint: t.readOnly } })),
       // Claude Code 2.1.304 (SDK 0.3.304) defers MCP tools behind ToolSearch by default: the agent would have to look
       // AMO's few, always-used tools up before every first use. They stay in the prompt (2026-10-20).
       alwaysLoad: true,
     });
-    live.mcp = { plan, amo: server, dynamic: {} };
-    return { mcpServers: { ...(others as Record<string, never>), [AMO_MCP_NAME]: server }, allowedTools: tools.filter((t) => t.autoApprove).map((t) => `mcp__${AMO_MCP_NAME}__${t.name}`) };
+    // plans/mcp-size.md: no $schema, no safe-integer bounds in what the model is given.
+    const listed = (names: string[]) => {
+      noteListed(sessionId, names);
+      const waiting = this.amoRelisted.get(sessionId);
+      this.amoRelisted.delete(sessionId);
+      waiting?.();
+    };
+    if (!slimToolList(server.instance, listed)) this.emit("log", `amo tools for ${sessionId}: the list handler was not found, listed as the SDK writes them`);
+    return server;
+  }
+
+  /** amo_tools loaded a group: the running process lists it in the turn going on (true), or the next one starts with it. */
+  async syncAmoTools(sessionId: Id): Promise<boolean> {
+    const live = this.live.get(sessionId);
+    if (!live || !(live.mcp?.amo as { instance?: AmoInstance } | null | undefined)?.instance) return false;
+    await this.alignAmoTools(sessionId, live);
+    return true;
+  }
+
+  /**
+   * AMO MCP 瘦身 (plans/mcp-size.md「清单怎么跟上」, 2026-11-26): the process's AMO tools become the session's list now,
+   * on the same in-process server — McpServer tells the CLI (tools/list_changed) and the model has them from its next
+   * step, the process going on (tried 11-25 / 11-26 with sonnet: in the same turn). setMcpServers would not do: the
+   * SDK keeps the instance it already has for a name. Answers once the CLI listed them again (or after
+   * AMO_RELIST_WAIT_MS); null: nothing to change, or no AMO server in this process.
+   */
+  private alignAmoTools(sessionId: Id, live: Live): Promise<void> | null {
+    const amo = live.mcp?.amo as { instance?: AmoInstance } | null | undefined;
+    const instance = amo?.instance;
+    if (!instance?._registeredTools) return null;
+    const want = this.options.mcpTools?.(sessionId) ?? [];
+    const names = new Set(want.map((t) => t.name));
+    const have = Object.keys(instance._registeredTools);
+    if (have.length === names.size && have.every((n) => names.has(n))) return null;
+    const relisted = new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, AMO_RELIST_WAIT_MS);
+      timer.unref?.();
+      this.amoRelisted.set(sessionId, () => (clearTimeout(timer), resolve()));
+    });
+    try {
+      for (const [name, registered] of Object.entries(instance._registeredTools)) if (!names.has(name)) registered.remove();
+      for (const t of want) {
+        if (t.name in instance._registeredTools) continue;
+        instance.registerTool(t.name, { description: t.description, inputSchema: t.inputSchema, annotations: { readOnlyHint: t.readOnly }, _meta: { "anthropic/alwaysLoad": true } }, async (args: Record<string, unknown>) => t.run(args));
+      }
+    } catch (err) {
+      this.emit("log", `amo tools of ${sessionId} not brought along: ${String(err)}`);
+      this.amoRelisted.get(sessionId)?.();
+    }
+    return relisted;
   }
 
   /** The session's MCP servers now. `native`: it runs in the person's own config dir (the default account's). */
@@ -1109,38 +1371,74 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
     return { dir, explicit, login: "local" };
   }
 
-  /** The key of a profile's rate-limit windows: the subscription's are the current account's. */
-  private limitKey(profileId: Id): string {
+  /** The key of a profile's rate-limit windows: the subscription's are those of the account the process runs on. */
+  private limitKey(profileId: Id, account: Id | null): string {
     const profile = this.options.profiles.find((p) => p.id === profileId);
-    return profile && this.isSubscription(profile) ? `${profileId}|${this.accounts.currentId()}` : profileId;
+    return profile && this.isSubscription(profile) ? `${profileId}|${account ?? this.accounts.currentId()}` : profileId;
+  }
+
+  // ---- 多账号: switching while sessions run (R4-9, 2026-12-08, plans/multi-account.md) ------------------------------------
+
+  private offAccount(live: Live): boolean {
+    return live.account !== null && live.account !== this.accounts.currentId();
   }
 
   /**
-   * Claude 多账号: switching waits until no session on the local login is at work — a turn, an approval or question
-   * waiting, a background command or a subagent in its process (the user, 2026-11-03: 会话进行中禁止切换).
+   * Why a process cannot be closed for another account without losing something; null when it can. "turn": a turn, what
+   * the person is asked, messages waiting at the CLI, or the turn it is about to start for a background task that ended.
    */
-  private switchBlocked(): string | null {
-    const busy = new Set<Id>();
-    for (const s of this.store.listSessions()) {
-      if (s.runtime !== "claude" || s.archivedAt || s.kind === "sub") continue;
-      if (!inTurn(s.status)) continue;
-      if (sessionClaudeLogin(this.store, s.id) === "local") busy.add(s.id);
-    }
-    for (const [id, live] of this.live) {
-      if (sessionClaudeLogin(this.store, id) !== "local") continue;
-      if (live.running || live.background.size || live.approvals.size || live.questions.size) busy.add(id);
-    }
-    return busy.size ? `有 ${busy.size} 个 Claude 会话正在进行，等它${busy.size > 1 ? "们" : ""}结束（或停止）后再切换账号` : null;
+  private stays(sessionId: Id, live: Live): AccountStaying["why"] | null {
+    if (live.running || live.approvals.size || live.questions.size) return "turn";
+    // A CLI without message lifecycles never says it read one: between turns there is none waiting.
+    if (live.undelivered.size && live.capabilities.has("msg_lifecycle_v1")) return "turn";
+    if ([...live.background].some((id) => !live.endedTasks.has(id)) || [...live.subs.values()].some((id) => this.store.getSession(id)?.status === "running")) return "background";
+    if (this.quietIn(live) > 0) return "turn";
+    return studioCanWake(this.store.getSession(sessionId)?.wake) ? null : "wait";
   }
 
-  /** Before switching: the idle processes on the old account close; their next message resumes on the new one. */
-  private async beforeAccountSwitch(from?: Id, to?: Id): Promise<void> {
-    const ids = [...this.live.keys()].filter((id) => sessionClaudeLogin(this.store, id) === "local");
-    this.emit("log", `claude account: switching ${from ?? "?"} -> ${to ?? "?"}; closing ${ids.length} process(es)${ids.length ? `: ${ids.map((id) => `${id} on ${this.live.get(id)?.account ?? "-"}`).join(", ")}` : ""}`);
-    await Promise.all(ids.map((id) => this.close(id)));
-    await Promise.all(ids.map((id) => this.closing.get(id)));
-    const left = [...this.live.keys()].filter((id) => sessionClaudeLogin(this.store, id) === "local");
-    this.emit("log", `claude account: switch ${from ?? "?"} -> ${to ?? "?"}: processes closed${left.length ? `; WARNING still alive: ${left.join(", ")}` : ""}`);
+  /** How long until the CLI would have started the turn a background task's end gives it (0: none expected). */
+  private quietIn(live: Live): number {
+    return live.notified || live.endedTasks.size ? Math.max(0, live.lastMessageAt + BACKGROUND_TURN_MS - Date.now()) : 0;
+  }
+
+  private staying(): AccountStaying[] {
+    const out: AccountStaying[] = [];
+    for (const [id, live] of this.live) {
+      const why = this.offAccount(live) ? this.stays(id, live) : null;
+      if (why) out.push({ sessionId: id, title: this.store.getSession(id)?.title ?? "", account: live.account!, why });
+    }
+    return out;
+  }
+
+  /**
+   * Before a message: a process on another account with nothing under way closes, and the message starts one on the
+   * account in use. A message also ends the wait at a usage limit, so that does not hold it. Right after a background
+   * task ended, it waits (at most a few seconds) to see whether the CLI starts its turn: the message then goes there.
+   */
+  private async leaveOldAccount(sessionId: Id): Promise<void> {
+    const until = Date.now() + 2 * BACKGROUND_TURN_MS;
+    for (;;) {
+      const live = this.live.get(sessionId);
+      // Another message may have closed it meanwhile: a new process waits for the old one's end.
+      if (!live) return this.closing.get(sessionId);
+      if (!this.offAccount(live)) return;
+      const why = this.stays(sessionId, live);
+      if (why === "turn" && !live.running && this.quietIn(live) > 0 && Date.now() < until) {
+        await new Promise((r) => setTimeout(r, 100));
+        continue;
+      }
+      if (why === null || (why === "wait" && this.store.getSession(sessionId)?.wake?.limit)) await this.close(sessionId);
+      return;
+    }
+  }
+
+  /** After a switch: the idle processes on another account close (their next message resumes on the new one), the others stay. */
+  private async accountSwitched(from: Id, to: Id): Promise<void> {
+    const before = [...this.live].filter(([, l]) => this.offAccount(l)).map(([id]) => id);
+    this.moves.look();
+    const left = this.staying();
+    this.emit("log", `claude account: switched ${from} -> ${to}; ${before.length} process(es) on another account, ${left.length} at work stay for now${left.length ? `: ${left.map((s) => `${s.sessionId} on ${s.account} (${s.why})`).join(", ")}` : ""}`);
+    await Promise.all(before.map((id) => (this.live.has(id) ? undefined : this.closing.get(id))));
   }
 
   private cwdOf(sessionId: Id): string | undefined {

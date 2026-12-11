@@ -1,5 +1,5 @@
-import { useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
-import { projectWorkspaces, type Session, type Task, type Topic, type Workspace } from "@amo-studio/protocol";
+import { Fragment, useEffect, useState, type DragEvent, type HTMLAttributes, type MouseEvent, type ReactNode } from "react";
+import { navSectionOrder, projectWorkspaces, type NavSection, type Session, type Task, type Topic, type Workspace } from "@amo-studio/protocol";
 import { useTopicsVisible } from "../lib/topicsVisible.js";
 import { ProjectChats } from "./ProjectChats.js";
 import { revealInExplorer } from "../lib/openin.js";
@@ -32,7 +32,7 @@ import { pickFolder } from "../lib/profiles.js";
 
 /** A project or topic about to be archived from its right-click menu. */
 type Archiving = { kind: "workspace" | "topic"; id: string; name: string };
-type NavDrag = { type: "item"; kind: PinKind; id: string } | { type: "section"; kind: PinKind } | { type: "group"; kind: PinKind; id: string };
+type NavDrag = { type: "item"; kind: PinKind; id: string } | { type: "section"; kind: NavSection } | { type: "group"; kind: PinKind; id: string };
 type NavDrop = NavDrag & { after: boolean };
 /** A project or topic dragged onto a group's heading (of its own kind) goes into that group. */
 type GroupDrop = { type: "into"; kind: PinKind; groupId: string };
@@ -62,7 +62,23 @@ interface ScopeNavProps {
    * out while it is turned off. While it is in front no scope row is current.
    */
   panorama?: { current: boolean; open(): void };
+  /** 工作台 (测试功能, 2026-12-02): the same, above 全景. */
+  desk?: { current: boolean; open(): void };
+  /**
+   * 小队 (R4-2, 2026-12-07, with 工作台 on): their section; `current`: one's page is in front. Where it goes among 专题 and
+   * 项目 is the settings' navSections (R5-10); `drag` makes its head draggable and the section a place to drop on.
+   */
+  squads?: { current: boolean; section(drag: NavSectionDrag): ReactNode } | undefined;
 }
+
+/** What the left column gives a section it does not draw itself (小队) to be moved like the others. */
+export interface NavSectionDrag {
+  head: HTMLAttributes<HTMLDivElement>;
+  box: HTMLAttributes<HTMLElement> & { "data-drop"?: string };
+}
+
+/** Before R5-10 the order of 专题 and 项目 was this window's own (localStorage); read once into the Host's setting. */
+const OLD_SECTIONS_KEY = "amo.navOrder.sections";
 
 const isCurrent = (a: Scope, b: Scope) => a.kind === b.kind && (a.kind === "all" || (b.kind !== "all" && a.id === b.id));
 
@@ -77,7 +93,7 @@ function readFolded(): Record<PinKind, boolean> {
  * pinned (they come first, here and wherever they are picked) and each section folds down to its pinned entries. The
  * lists scroll between the fixed top and the Host / usage footer.
  */
-export function ScopeNav({ link, workspaces, topics, tasks, sessions = [], scope, live, onScope, onSettings, panorama, onOpenChat, onNewChat, currentChat }: ScopeNavProps) {
+export function ScopeNav({ link, workspaces, topics, tasks, sessions = [], scope, live, onScope, onSettings, panorama, desk, squads, onOpenChat, onNewChat, currentChat }: ScopeNavProps) {
   const [adding, setAdding] = useState(false);
   const [newTopic, setNewTopic] = useState<string | null>(null);
   const [path, setPath] = useState("");
@@ -109,8 +125,6 @@ export function ScopeNav({ link, workspaces, topics, tasks, sessions = [], scope
   const [archiveChats, setArchiveChats] = useState<string | null>(null);
   const topicOrder = useNavOrder("topic");
   const projectOrder = useNavOrder("project");
-  const sectionOrder = useNavOrder("sections");
-  const sectionRows = navOrder<PinKind>(["topic", "project"], sectionOrder.ids, [], (kind) => kind);
   const orders = { topic: topicOrder, project: projectOrder };
   const [dragging, setDragging] = useState<NavDrag | null>(null);
   const [over, setOver] = useState<NavDrop | GroupDrop | null>(null);
@@ -130,6 +144,17 @@ export function ScopeNav({ link, workspaces, topics, tasks, sessions = [], scope
   // 项目分组 (2026-10-22, design B 树形) and 专题分组 (2026-10-27, the same): kept by the Host with the settings;
   // folding is per machine.
   const settings = useSettings(link);
+  // 专题、小队、项目 top to bottom (R5-10, 2026-12-09): kept by the Host, set here by dragging a head or in 设置 → 任务.
+  const sectionRows: NavSection[] = settings?.navSections ?? navSectionOrder(null);
+  const saveSections = (next: NavSection[]) => void call(link, "PUT /api/settings", {}, { navSections: next }).catch((err) => showToast({ text: err instanceof HostApiError ? err.message : String(err), error: true }));
+  useEffect(() => {
+    if (!settings) return;
+    const old = readStoredJson(OLD_SECTIONS_KEY);
+    if (!Array.isArray(old)) return;
+    writeStoredJson(OLD_SECTIONS_KEY, null);
+    // 项目 put over 专题 here before: kept, 小队 under 专题 as by default.
+    if (old.indexOf("project") >= 0 && old.indexOf("project") < old.indexOf("topic") && sectionRows.join() === navSectionOrder(null).join()) saveSections(["project", "topic", "squad"]);
+  }, [!!settings]); // eslint-disable-line react-hooks/exhaustive-deps
   const groupsOf: Record<PinKind, NavGroup[]> = { project: fromProjectGroups(settings?.projectGroups ?? []), topic: fromTopicGroups(settings?.topicGroups ?? []) };
   const ownerOf: Record<PinKind, Map<string, string>> = { project: groupOwners(groupsOf.project), topic: groupOwners(groupsOf.topic) };
   // 画布审阅: questions waiting on each topic's canvas.
@@ -187,7 +212,7 @@ export function ScopeNav({ link, workspaces, topics, tasks, sessions = [], scope
           endDrag();
         }}
       >
-        <button type="button" className="nav-row" aria-current={!panorama?.current && isCurrent(scope, target)} aria-expanded={kind === "project" && id ? expandedProjects.has(id) : undefined} onClick={() => { if (kind === "project" && id) { if (!expandedProjects.has(id) || !currentChat && scope.kind === "workspace" && scope.id === id) expandedProjects.toggle(id); } onScope(target); }} onContextMenu={onMenu} data-testid={testId}
+        <button type="button" className="nav-row" aria-current={!panorama?.current && !desk?.current && !squads?.current && isCurrent(scope, target)} aria-expanded={kind === "project" && id ? expandedProjects.has(id) : undefined} onClick={() => { if (kind === "project" && id) { if (!expandedProjects.has(id) || !currentChat && scope.kind === "workspace" && scope.id === id) expandedProjects.toggle(id); } onScope(target); }} onContextMenu={onMenu} data-testid={testId}
           draggable={!!kind && !!id}
           title={kind ? [title, "拖动排序；Alt ↑ / ↓ 调整顺序（置顶项在前）"].filter(Boolean).join("\n") : title}
           onDragStart={(e) => { if (kind && id) startDrag(e, { type: "item", kind, id }); }}
@@ -333,7 +358,13 @@ export function ScopeNav({ link, workspaces, topics, tasks, sessions = [], scope
       </div>
     );
   };
-  const sectionDrop = (kind: PinKind) => ({
+  const sectionHead = (kind: NavSection): HTMLAttributes<HTMLDivElement> => ({
+    draggable: true,
+    title: "拖动标题调整专题、小队、项目的上下顺序（设置 → 任务里也能调）",
+    onDragStart: (e) => startDrag(e, { type: "section", kind }),
+    onDragEnd: endDrag,
+  });
+  const sectionDrop = (kind: NavSection) => ({
     "data-drop": over?.type === "section" && over.kind === kind ? over.after ? "after" : "before" : undefined,
     onDragOver: (e: DragEvent<HTMLElement>) => {
       if (dragging?.type !== "section" || dragging.kind === kind) return;
@@ -347,7 +378,7 @@ export function ScopeNav({ link, workspaces, topics, tasks, sessions = [], scope
     onDrop: (e: DragEvent<HTMLElement>) => {
       if (dragging?.type !== "section" || dragging.kind === kind) return;
       e.preventDefault();
-      sectionOrder.save(moveNav(sectionRows, dragging.kind, kind, sectionRows.indexOf(dragging.kind) < sectionRows.indexOf(kind)));
+      saveSections(moveNav(sectionRows, dragging.kind, kind, sectionRows.indexOf(dragging.kind) < sectionRows.indexOf(kind)) as NavSection[]);
       endDrag();
     },
   });
@@ -355,7 +386,7 @@ export function ScopeNav({ link, workspaces, topics, tasks, sessions = [], scope
   // Section heads are small spaced labels with a rule to the +, apart from the entries under them (2026-10-15, design A);
   // the label folds the section, and a folded one shows ▸.
   const head = (kind: PinKind, label: string, total: number, add: () => void, addLabel: string) => (
-    <div className="nav-head" draggable title="拖动标题调整项目和专题模块的上下顺序" onDragStart={(e) => startDrag(e, { type: "section", kind })} onDragEnd={endDrag}>
+    <div className="nav-head" {...sectionHead(kind)}>
       <button type="button" className="nav-fold" aria-expanded={!folded[kind]} onClick={() => fold(kind)} title={folded[kind] ? "展开" : "折叠：只留置顶的"} data-testid={`fold-${kind}`}>
         {folded[kind] && (
           <span className="nav-chev" aria-hidden="true">
@@ -435,6 +466,13 @@ export function ScopeNav({ link, workspaces, topics, tasks, sessions = [], scope
       <div className="nav-top">
         <button type="button" className="nav-row nav-new-chat" onClick={() => onNewChat?.()} data-testid="nav-new-chat">✎ <span>新聊天</span></button>
         {row(null, null, { kind: "all" }, "全部聊天", liveTasks.length, "scope-all")}
+        {desk && (
+          <div className="nav-item">
+            <button type="button" className="nav-row" aria-current={desk.current} onClick={desk.open} data-testid="nav-desk" title="工作台：整个 AMO 的工作台，主控写的页面和它的对话（测试功能）">
+              <span className="name">工作台</span>
+            </button>
+          </div>
+        )}
         {panorama && (
           <div className="nav-item">
             <button type="button" className="nav-row" aria-current={panorama.current} onClick={panorama.open} data-testid="nav-panorama" title="全景：所有专题和任务画在一张图上（测试功能）">
@@ -446,7 +484,9 @@ export function ScopeNav({ link, workspaces, topics, tasks, sessions = [], scope
 
       <div className="nav-scroll">
         <ProjectChats link={link} sessions={sessions} tasks={liveTasks} current={currentChat} onOpen={onOpenChat} pinnedOnly />
-        {sectionRows.filter((kind) => topicsOn || kind !== "topic").map((kind) => kind === "topic" ? (
+        {sectionRows.filter((kind) => topicsOn || kind !== "topic").map((kind) => kind === "squad" ? (
+          squads ? <Fragment key="squad">{squads.section({ head: sectionHead("squad"), box: sectionDrop("squad") })}</Fragment> : null
+        ) : kind === "topic" ? (
         <section key="topic" className="nav-section-box" aria-label="专题" {...sectionDrop("topic")}>
           {head("topic", "专题", liveTopics.length, () => setNewTopic(""), "新专题")}
           {folded.topic || groupsOf.topic.length === 0 ? (
@@ -580,7 +620,7 @@ export function ScopeNav({ link, workspaces, topics, tasks, sessions = [], scope
         ))}
       </div>
 
-      <UsageFooter link={link} live={live} sessions={sessions} />
+      <UsageFooter link={link} live={live} />
       {/* Settings and, at its right, folding the column (2026-10-15: beside 全部任务 it pushed that row short of the
           lists' right edge); folded, the same corner unfolds it. */}
       <div className="nav-bottom">
