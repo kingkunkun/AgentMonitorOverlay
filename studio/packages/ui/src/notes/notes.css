@@ -54,3 +54,21 @@ html.notes-tray-mode #root { height: 100%; }
 .tm-item.strong { font-weight: 600; }
 .tm-key { margin-left: auto; font-family: var(--font-code); font-size: 10.5px; font-weight: 400; color: var(--text-faint); }
 .tm-rule { height: 1px; margin: 3px 8px; background: var(--border); }
+.record-toolbar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 16px; }
+.records { background: var(--bg); }
+.records .pad-foot { flex-wrap: wrap; min-height: 40px; height: auto; padding-block: 4px; }
+.record-files { flex: 0 1 auto; min-height: 0; max-height: 27vh; overflow: auto; margin: 0 14px 6px; padding: 0; list-style: none; }
+.record-files li { display: flex; align-items: center; gap: 8px; padding: 3px 6px; border-top: 1px solid var(--divider); }
+.record-file-name, .record-file-download { color: var(--primary); font-size: var(--fs-sm); }
+.record-file-name { border: 0; padding: 4px 0; background: transparent; text-align: left; cursor: pointer; }
+.record-file-download { flex: none; padding: 4px; }
+.record-file-name:hover, .record-file-download:hover { text-decoration: underline; }
+.record-confirm { margin: 0 16px 4px; padding: 6px 8px; border-radius: var(--r-m); background: var(--chip); font-size: var(--fs-sm); }
+.record-list { flex: 1; min-height: 0; overflow: auto; list-style: none; margin: 0; padding: 0 16px 8px; }
+.record-list li + li { border-top: 1px solid var(--border); }
+.record-row { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px; border: 0; border-radius: var(--r-m); background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.record-row:hover, .record-row:has(input:checked) { background: var(--selected); }
+.record-row input { margin: 0; flex: none; }
+.record-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.record-meta { flex: none; font-size: var(--fs-cap); color: var(--text-dim); white-space: nowrap; }
+.record-error { flex: none; padding: 4px 16px 8px; }

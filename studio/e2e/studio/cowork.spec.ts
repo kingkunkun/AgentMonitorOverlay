@@ -77,7 +77,7 @@ test("协作: 拉进协作, the AI's state, an @ folded into the conversation, c
   await expect.poll(async () => (await coder.cowork(c.id)).cowork.agents.map((a) => [a.name, a.state]), { timeout: 30_000 }).toEqual([["策划小王 的 AI · 射速文档", "idle"]]);
   await screenshot(app, "cowork", "C2-line", page);
 
-  // 复制会话引用 and 复制编号 (2026-11-23): the lines to paste to an AI, the session's with the mark the 协作 knows it by.
+  // 复制会话引用: the line carries the mark the 协作 knows it by.
   await page.getByTestId("session-more").click();
   await expect(page.getByTestId("session-copy-ref")).toHaveText("复制会话引用");
   await screenshot(app, "cowork", "C7-session-menu", page);
@@ -85,9 +85,6 @@ test("协作: 拉进协作, the AI's state, an @ folded into the conversation, c
   await expect.poll(() => lastCopied(app)).toBe(`Studio 会话「射速文档」 ${mark}（任务 ${task.id}）`);
   await expect(page.getByTestId("copied-ref")).toContainText(`已复制会话引用：Studio 会话「射速文档」 ${mark}`);
   await screenshot(app, "cowork", "C8-copied-session-ref", page);
-  await page.getByTestId("task-copy-ref").click();
-  await expect.poll(() => lastCopied(app)).toBe(`任务「射速文档」 ${task.id}`);
-  await expect(page.getByTestId("copied-ref").last()).toContainText(`已复制任务编号：任务「射速文档」 ${task.id}`);
 
   // The line opens the 协作 in the 中转 client: the Host starts the open one with --open=cowork:<id>.
   const opened = page.waitForResponse((r) => r.url().includes("/api/cowork/open-in-relay"));

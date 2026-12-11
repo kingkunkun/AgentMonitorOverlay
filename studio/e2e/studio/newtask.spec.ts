@@ -68,7 +68,7 @@ test("creates a task from the blank task page and streams the first reply", asyn
   await screenshot(studio.app, "stage-1", "S1-10-first-reply", page);
 
   await page.getByRole("button", { name: "返回看板" }).click();
-  await expect(page.getByTestId("column-doing").getByTestId("task-card")).toHaveCount(1);
+  await expect(page.getByTestId("task-card")).toHaveCount(1);
 });
 
 test("files a task into 待办 in the topic in scope, without starting a session", async () => {
@@ -84,7 +84,8 @@ test("files a task into 待办 in the topic in scope, without starting a session
   await page.getByRole("button", { name: "放进待办" }).click();
 
   // Back on the board, in 待办; nothing ran.
-  const card = page.getByTestId("column-todo").getByTestId("task-card");
+  const card = page.getByTestId("task-card");
+  await expect(card.locator(".tl-column")).toHaveText("待办");
   await expect(card).toContainText("Elite 掉落表补单元测试");
   await expect(card).toContainText("第一句话已写好");
   const state = await studio.api<StateSnapshot>("GET", "/api/state");

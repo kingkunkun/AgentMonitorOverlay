@@ -27,7 +27,7 @@ test("Codex composer keeps prompts/files, changes actual model/effort/permission
     const agent = page.getByTestId("msg-agent").last();
     await expect(agent.locator(".md-table")).toBeVisible({ timeout: 30_000 });
     const composer = page.getByRole("textbox", { name: "输入消息", exact: true });
-    await expect(composer).toHaveAttribute("placeholder", "和 WorkStudio 一起工作");
+    await expect(composer).toHaveAttribute("placeholder", "和合流工作台一起工作");
     await expect(page.locator(".chat-bar").getByTestId("hash-presets-open")).toBeVisible();
     await expect(page.getByRole("button", { name: "添加图片或文件", exact: true })).toBeVisible();
     await expect(page.getByTestId("switch-mcp")).toHaveCount(0);

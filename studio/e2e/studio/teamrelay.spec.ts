@@ -103,7 +103,7 @@ test("会话里用中转: the session asks 程序老李, the person sends it, th
   await expect(banner.getByTestId("team-taken")).toHaveCount(0);
   await expect(banner.getByTestId("team-fold")).toHaveCount(0);
   await page.getByRole("button", { name: /返回看板|看板/ }).first().click();
-  await expect(page.getByTestId("task-card").filter({ hasText: "背包扩容" }).getByTestId("card-team-wait")).toContainText("等 程序老李 回复（中转）");
+  await expect(page.getByTestId("task-card").filter({ hasText: "背包扩容" }).getByTestId("card-asks")).toContainText("等 程序老李 回复（中转）");
   await expect(page.getByTestId("task-card").filter({ hasText: "背包扩容" })).not.toContainText("已接手");
   await screenshot(app, "teamrelay", "T2-card-waiting", page);
 

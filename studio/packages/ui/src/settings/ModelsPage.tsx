@@ -12,6 +12,7 @@ import { ClaudeCodeSection } from "./ClaudeCodeSection.js";
 import { ClaudeAccountsSection } from "./ClaudeAccountsSection.js";
 import { GeminiSection } from "./GeminiSection.js";
 import { VisibleModelsSection } from "./VisibleModelsSection.js";
+import { NewChatDefaultsSection } from "./NewChatDefaultsSection.js";
 import { useProfiles } from "../lib/balance.js";
 
 /** What each 「+ … 方案」 adds. */
@@ -29,7 +30,7 @@ const ADD_HINT = {
 /** The built-in Claude subscription channel: it signs in through the person's own Claude Code. */
 const CLAUDE_SUBSCRIPTION = "claude-subscription";
 
-type View = { kind: "channel"; id: string } | { kind: "visible" } | { kind: "quick" } | { kind: "presets" } | { kind: "translation" };
+type View = { kind: "channel"; id: string } | { kind: "visible" } | { kind: "new-chat" } | { kind: "quick" } | { kind: "presets" } | { kind: "translation" };
 
 /** What was open last: 设置 opens on it again (for this window). */
 let lastView: View | null = null;
@@ -76,6 +77,7 @@ export function ModelsPage({ link, settings, initialView }: { link: HostLink; se
     <div className="models-layout">
       <nav className="models-nav" aria-label="渠道">
         <button type="button" aria-current={current.kind === "visible" ? "page" : undefined} className="models-nav-item plain" onClick={() => select({ kind: "visible" })} data-testid="models-nav-visible">显示模型</button>
+        <button type="button" aria-current={current.kind === "new-chat" ? "page" : undefined} className="models-nav-item plain" onClick={() => select({ kind: "new-chat" })}>新建聊天默认值</button>
         <span className="models-nav-sep" aria-hidden="true" />
         <span className="models-nav-group">支持的渠道</span>
         {builtin.map((p) => (
@@ -117,6 +119,7 @@ export function ModelsPage({ link, settings, initialView }: { link: HostLink; se
           />
         )}
         {current.kind === "visible" && <VisibleModelsSection link={link} settings={settings} profiles={profiles} />}
+        {current.kind === "new-chat" && <NewChatDefaultsSection link={link} profiles={profiles} hidden={settings?.hiddenModels} />}
         {current.kind === "quick" && <QuickModelsSection link={link} settings={settings} profiles={profiles} />}
         {current.kind === "presets" && <PresetsSection link={link} presets={settings?.presets ?? []} />}
         {current.kind === "translation" && <TranslationSection link={link} />}

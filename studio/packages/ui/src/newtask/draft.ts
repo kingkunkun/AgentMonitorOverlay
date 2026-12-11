@@ -2,10 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ModelProfile, Session, SessionOptions, SubsessionSetup, Task } from "@amo-studio/protocol";
 import { topicsVisible } from "../lib/topicsVisible.js";
 import { call, type HostLink } from "../host/client.js";
-import { defaultProfile, rememberProfile, rememberWorkspace, repick } from "../lib/profiles.js";
+import { rememberProfile, rememberWorkspace } from "../lib/profiles.js";
 import { rememberPick, type ModelPick } from "../lib/recents.js";
 import { subSessionSetups, withMentionRefs, type MentionPick, type SubSessionSpec } from "../attach/mentions.js";
 import { readStoredJson, writeStoredJson } from "../lib/stored.js";
+import { NEW_CHAT_DEFAULTS_CHANGED, newChatSetup } from "./defaults.js";
 
 // The task being written: one draft, shared by the draft task page and the quick bar (Ctrl N), kept across restarts
 // so leaving the page never loses it.
@@ -20,6 +21,8 @@ export interface TaskDraft {
   pick: ModelPick;
   /** Effort and permissions; the model comes from `pick`. */
   options: Omit<SessionOptions, "model">;
+  /** The choices made for this draft only. */
+  setupEdited?: boolean;
   /** The person chose to use the first message as this new Codex thread's objective. */
   asGoal?: boolean;
   /** 主控 (stage 16): the task coordinates its topic (or project). */
@@ -34,22 +37,26 @@ export interface TaskDraft {
 const KEY = "amo.taskDraft";
 
 export function emptyDraft(profiles: readonly ModelProfile[]): TaskDraft {
-  return { title: "", text: "", projectId: null, topicId: null, pick: { profileId: defaultProfile(profiles)?.id ?? "", model: null }, options: {} };
+  return { title: "", text: "", projectId: null, topicId: null, ...newChatSetup(profiles) };
 }
+
+const hasDraft = (d: Partial<TaskDraft>) => !!(d.text?.trim() || d.title?.trim() || d.setupEdited || d.asGoal || d.lead);
 
 function load(profiles: readonly ModelProfile[]): TaskDraft {
   const fresh = emptyDraft(profiles);
   try {
     const d = readStoredJson(KEY) as Partial<TaskDraft> | null | undefined;
     if (!d || typeof d !== "object") return fresh;
-    const pick = d.pick && profiles.some((p) => p.id === d.pick!.profileId && !p.hidden && !p.unavailable) ? d.pick : fresh.pick;
+    const useSavedPick = hasDraft(d) && d.pick && profiles.some((p) => p.id === d.pick!.profileId && !p.hidden && !p.unavailable);
+    const pick = useSavedPick ? d.pick! : fresh.pick;
     return {
       title: typeof d.title === "string" ? d.title : "",
       text: typeof d.text === "string" ? d.text : "",
       projectId: typeof d.projectId === "string" ? d.projectId : null,
       topicId: topicsVisible() && typeof d.topicId === "string" ? d.topicId : null,
       pick,
-      options: d.options && typeof d.options === "object" ? d.options : {},
+      options: useSavedPick && d.options && typeof d.options === "object" ? d.options : fresh.options,
+      ...(useSavedPick && d.setupEdited === true ? { setupEdited: true } : {}),
       ...(d.asGoal && profiles.find(p => p.id === pick.profileId)?.runtime === "codex" ? { asGoal: true } : {}),
       ...(d.lead === true ? { lead: true } : {}),
       ...(d.refs && typeof d.refs === "object" ? { refs: cleanRefs(d.refs) } : {}),
@@ -88,33 +95,36 @@ export function draftText(draft: Pick<TaskDraft, "text" | "refs">): string {
 }
 
 const save = (d: TaskDraft): void => writeStoredJson(KEY, d);
-/** Explicit New chat starts a blank conversation in the selected project, keeping the last model choices. */
+/** Explicit New chat starts with the configured choices in the selected project. */
 export function beginNewChatDraft(profiles: readonly ModelProfile[], projectId: string | null): void {
   const previous = load(profiles);
   if (previous.text.trim()) writeStoredJson("amo.previousTaskDraft", previous);
-  save({ ...emptyDraft(profiles), projectId, pick: previous.pick, options: previous.options });
+  save({ ...emptyDraft(profiles), projectId });
   window.dispatchEvent(new StorageEvent("storage", { key: KEY }));
 }
 
 /** The shared draft. `update` merges; switching the model drops an effort or permission the new one may not take. */
 export function useTaskDraft(profiles: readonly ModelProfile[]) {
   const [draft, setDraft] = useState<TaskDraft>(() => load(profiles));
-  const latest = useRef(draft);
-  latest.current = draft;
+  const latestProfiles = useRef(profiles);
+  latestProfiles.current = profiles;
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
       if (e.key === KEY) setDraft(load(profiles));
     };
+    const defaultsChanged = () => setDraft((cur) => hasDraft(cur) ? cur : { ...cur, ...newChatSetup(profiles) });
     window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
+    window.addEventListener(NEW_CHAT_DEFAULTS_CHANGED, defaultsChanged);
+    return () => { window.removeEventListener("storage", onStorage); window.removeEventListener(NEW_CHAT_DEFAULTS_CHANGED, defaultsChanged); };
   }, [profiles]);
   // A model hidden in 设置 → 模型 after the draft took it gives way to the default (问题 #14); so does an empty pick
   // once the profiles have loaded.
   useEffect(() => {
-    const next = repick(profiles, draft.pick.profileId);
-    if (next === null) return;
+    if (profiles.some((p) => p.id === draft.pick.profileId && !p.hidden && !p.unavailable)) return;
+    const next = newChatSetup(profiles);
+    if (next.pick.profileId === draft.pick.profileId) return;
     setDraft((cur) => {
-      const fixed = { ...cur, pick: { profileId: next, model: null }, options: {}, asGoal: false };
+      const fixed = { ...cur, ...next, asGoal: false, setupEdited: false };
       save(fixed);
       return fixed;
     });
@@ -122,14 +132,22 @@ export function useTaskDraft(profiles: readonly ModelProfile[]) {
   const update = useCallback((patch: Partial<TaskDraft>) => {
     setDraft((cur) => {
       const next = { ...cur, ...patch, ...(!topicsVisible() ? { topicId: null } : {}) };
-      if (patch.pick && patch.pick.profileId !== cur.pick.profileId) { next.options = {}; next.asGoal = false; }
+      if (patch.pick || patch.options || patch.asGoal !== undefined) next.setupEdited = true;
+      if (patch.pick && patch.pick.profileId !== cur.pick.profileId) {
+        const defaults = newChatSetup(latestProfiles.current, patch.pick);
+        if (!patch.options) Object.assign(next, defaults);
+        next.asGoal = false;
+      } else if (patch.pick && patch.pick.model !== cur.pick.model && !patch.options) {
+        const { orchestrator } = newChatSetup(latestProfiles.current, patch.pick).options;
+        next.options = { ...cur.options, orchestrator };
+      }
       save(next);
       return next;
     });
   }, []);
   const reset = useCallback(
     (keep: Partial<TaskDraft> = {}) => {
-      const next = { ...emptyDraft(profiles), pick: latest.current.pick, ...keep, ...(!topicsVisible() ? { topicId: null } : {}) };
+      const next = { ...emptyDraft(profiles), ...keep, ...(!topicsVisible() ? { topicId: null } : {}) };
       save(next);
       setDraft(next);
     },

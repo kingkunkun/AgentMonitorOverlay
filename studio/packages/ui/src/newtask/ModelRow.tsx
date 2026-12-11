@@ -84,7 +84,7 @@ export function ModelRow({
           models={choices.has(menu.profileId) ? group(menu.profileId).models : null}
           current={pick.profileId === menu.profileId ? pick.model : undefined}
           onPick={(m) => {
-            onPick({ profileId: menu.profileId, model: m.isDefault ? null : m.id });
+            onPick({ profileId: menu.profileId, model: m.id });
             setMenu(null);
           }}
           onClose={() => setMenu(null)}
@@ -112,7 +112,7 @@ export function ModelRow({
                 {g.models.map((m) => {
                   const pressed = pick.profileId === p.id && (pick.model === m.id || (pick.model === null && !!m.isDefault));
                   return (
-                    <button key={m.id} type="button" className="chip small" aria-pressed={pressed} title={m.description} onClick={() => onPick({ profileId: p.id, model: m.isDefault ? null : m.id })}>
+                    <button key={m.id} type="button" className="chip small" aria-pressed={pressed} title={m.description} onClick={() => onPick({ profileId: p.id, model: m.id })}>
                       {m.label}
                     </button>
                   );

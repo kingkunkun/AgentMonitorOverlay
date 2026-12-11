@@ -5,7 +5,7 @@ import { shortcutLabel } from "../scratchpad/logic.js";
 import { notesCall } from "./api.js";
 
 // The 便签 program's tray menu (#notes-tray-menu, 2026-10-23): a small window in AMO's look instead of Windows' rounded
-// menu. 显示便签 (with the shortcut as bound) / 显示待办 (2026-11-01, while 使用待办 is on; no shortcut) / 设置… / 退出便签;
+// menu. 显示记录 (with the shortcut as bound) / 显示待办 (2026-11-01, while 使用待办 is on; no shortcut) / 设置… / 退出记录;
 // Esc or a click elsewhere closes it.
 
 export function TrayMenu() {
@@ -38,13 +38,13 @@ export function TrayMenu() {
   }, []);
 
   return (
-    <div className="tm-root" role="menu" aria-label="便签菜单">
+    <div className="tm-root" role="menu" aria-label="记录菜单">
       <div className="tm-title">
         <ScratchpadIcon size={14} />
-        AMO 便签
+        AMO 记录
       </div>
       <button type="button" role="menuitem" className="tm-item strong" onClick={() => act("show")}>
-        显示便签
+        显示记录
         {shortcut && <span className="tm-key">{shortcutLabel(shortcut).split(" + ").join("+")}</span>}
       </button>
       {todo && (
@@ -57,7 +57,7 @@ export function TrayMenu() {
       </button>
       <div className="tm-rule" aria-hidden="true" />
       <button type="button" role="menuitem" className="tm-item" onClick={() => act("quit")}>
-        退出便签
+        退出记录
       </button>
     </div>
   );

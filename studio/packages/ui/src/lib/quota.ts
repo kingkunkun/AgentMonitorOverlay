@@ -1,5 +1,10 @@
 import { DEFAULT_QUOTA_DISPLAY, type AccountUsage, type QuotaDisplay, type StudioSettings, type UsageWindow } from "@amo-studio/protocol";
 
+export const quotaLabel = (profileId: string, label: string): string => profileId === "codex-default" ? "Codex 个人" : label;
+
+export const supportsQuotaFooter = (profileId: string, runtime?: string): boolean =>
+  profileId === "codex-default" || profileId === "gemini-antigravity" || (runtime === undefined ? profileId.startsWith("claude") : runtime === "claude");
+
 /** Where a profile's quota shows (设置 → 额度); the defaults until the person changes it. */
 export function quotaOf(settings: StudioSettings | null, profileId: string): QuotaDisplay {
   return settings?.quotaDisplay?.[profileId] ?? DEFAULT_QUOTA_DISPLAY;

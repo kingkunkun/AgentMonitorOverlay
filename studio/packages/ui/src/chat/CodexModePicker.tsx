@@ -16,7 +16,7 @@ export function ComposerModePicker({ mode, open, onOpen, onPick, disabled, goalD
 }) {
   const choices: readonly ComposerMode[] = gemini ? ["execute", "plan"] : ["execute", "plan", "goal"];
   const label = (m: ComposerMode) => gemini && m !== "goal" ? (m === "plan" ? "Planning" : "Fast") : labels[m];
-  const hint = (m: ComposerMode) => gemini && m !== "goal" ? (m === "plan" ? "使用 Antigravity 规划模式，先拟定方案" : "直接执行，仍按所选权限审批") : hints[m];
+  const hint = (m: ComposerMode) => gemini && m !== "goal" ? (m === "plan" ? "先拟定方案，再执行任务，工具自动批准" : "直接执行，按所选权限审批") : hints[m];
   return <div className="composer-mode-picker">
     <button type="button" className="composer-mode-trigger" data-mode={mode} aria-label={`切换模式：${label(mode)}`} aria-expanded={open} aria-haspopup="dialog" disabled={disabled} onClick={() => onOpen(!open)}>{nextTurn ? "下轮：" : ""}{label(mode)} <span aria-hidden="true">⌄</span></button>
     {open && <div className="composer-popover composer-mode-menu" role="dialog" aria-label="选择对话模式">

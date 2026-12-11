@@ -14,7 +14,7 @@ type Style = "line" | "area" | "bar";
 type View = "chart" | "table";
 
 const GRAINS: Array<{ id: Grain; label: string }> = [{ id: "day", label: "日" }, { id: "week", label: "周" }, { id: "month", label: "月" }, { id: "total", label: "总计" }];
-const METRICS: Array<{ id: Metric; label: string }> = [{ id: "all", label: "全部" }, { id: "input", label: "输入" }, { id: "cached", label: "缓存命中" }, { id: "output", label: "输出" }, { id: "unclassified", label: "未分类型" }];
+const METRICS: Array<{ id: Metric; label: string }> = [{ id: "all", label: "全部" }, { id: "input", label: "非缓存输入" }, { id: "cached", label: "缓存命中" }, { id: "output", label: "输出" }, { id: "unclassified", label: "未分类型" }];
 const STYLES: Array<{ id: Style; label: string }> = [{ id: "line", label: "折线" }, { id: "area", label: "面积" }, { id: "bar", label: "柱状" }];
 const VIEWS: Array<{ id: View; label: string }> = [{ id: "chart", label: "图" }, { id: "table", label: "表" }];
 const NOW_WORD: Record<Exclude<Grain, "total">, string> = { day: "今天", week: "本周", month: "本月" };
@@ -135,15 +135,15 @@ export function StatsPage({ link }: { link: HostLink }) {
           {error}
         </span>
       )}
-      <Tiles data={data} ids={ids} today={today} metric={metric} grain={grain} onGrain={setGrain} />
+      <Tiles data={data} ids={ids} today={today} grain={grain} onGrain={setGrain} />
       <div className="stats-filters">
         <span className="stats-fgroup">
           <span className="stats-flabel">粒度</span>
           <Seg<Grain> items={GRAINS} value={grain} onChange={setGrain} label="粒度" />
         </span>
         <span className="stats-fgroup">
-          <span className="stats-flabel">指标</span>
-          <Seg<Metric> items={METRICS} value={metric} onChange={setMetric} label="指标" />
+          <span className="stats-flabel">图表指标</span>
+          <Seg<Metric> items={METRICS} value={metric} onChange={setMetric} label="图表指标" />
         </span>
         <span className="stats-fgroup">
           <span className="stats-flabel">样式</span>
@@ -224,20 +224,20 @@ function SourceCoverage({ stats, source, select }: { stats: TokenStats; source: 
   const undated = stats.days.filter(d => !d.date && (source === "all" || d.source === source)).reduce((n,d) => n + value(d, "all"), 0);
   return <div className="stats-sources">
     <div className="stats-source-options" role="group" aria-label="统计来源">
-      <button type="button" aria-pressed={source === "all"} onClick={() => select("all")}>本机全部 <b>{fmtTokens(stats.total)}</b></button>
+      <button type="button" aria-pressed={source === "all"} onClick={() => select("all")}>本机已记录 <b>{fmtTokens(stats.total)}</b></button>
       {stats.sources.map(r => <button type="button" key={r.source} title={r.note} aria-pressed={source === r.source} onClick={() => select(r.source)}>
         {TOKEN_SOURCE_LABELS[r.source]} <b>{r.status === "unavailable" ? "未覆盖" : fmtTokens(r.total)}</b></button>)}
     </div>
-    <div className="stats-note">只统计当前系统用户可读取的本机 Token。账号额度可能跨设备，不计入。{undated > 0 && <>其中 <b>{fmtTokens(undated)}</b> 无法分到具体日期，仅计入总计。</>}</div>
+    <div className="stats-note">上方来源数字为历史累计，含缓存命中。账号额度另计。{undated > 0 && <>其中 <b>{fmtTokens(undated)}</b> 无法分到具体日期，仅计入总计。</>}</div>
     <details><summary>统计规则与来源覆盖</summary>
       {stats.sources.map(r => <p key={r.source}><b>{TOKEN_SOURCE_LABELS[r.source]}</b> · {r.note}</p>)}
-      <p>同一计数反复刷新不累加。非缓存输入、缓存读取、输出和未分类型各计一次；缓存写入归输入，推理已含在输出中。原生累计计数没有可靠分类时保留为「未分类型」。轮数仅指 WorkStudio 聊天回合。</p>
-      <p>日期按本机时区。代理转发同一请求不另计一次。网页、其他系统用户、未提供本地计数的程序以及其他设备不在范围内；缺少记录不等于零。计算不调用模型，不消耗 Token，不读取聊天正文。</p>
+      <p>同一计数反复刷新不累加。非缓存输入、缓存读取、输出和未分类型各计一次；缓存写入归输入，推理已含在输出中。原生累计计数没有可靠分类时保留为「未分类型」。轮数仅指 合流工作台 聊天回合。</p>
+      <p>日期按本机时区。当前未用代理日志补齐缺失的客户端用量。网页、其他系统用户、未提供本地计数的程序以及其他设备不在范围内；缺少记录不等于零。计算不调用模型，不消耗 Token，不读取聊天正文。</p>
     </details>
   </div>;
 }
 
-function Tiles({ data, ids, today, metric, grain, onGrain }: { data: ByDate; ids: string[]; today: Date; metric: Metric; grain: Grain; onGrain(g: Grain): void }) {
+function Tiles({ data, ids, today, grain, onGrain }: { data: ByDate; ids: string[]; today: Date; grain: Grain; onGrain(g: Grain): void }) {
   const d = ymd(today);
   const mon = mondayOf(today);
   const first = new Date(today.getFullYear(), today.getMonth(), 1);
@@ -254,8 +254,8 @@ function Tiles({ data, ids, today, metric, grain, onGrain }: { data: ByDate; ids
   return (
     <div className="stats-tiles">
       {tiles.map((t) => {
-        const v = value(t.cur, metric);
-        const p = t.prev ? value(t.prev, metric) : null;
+        const v = value(t.cur, "all");
+        const p = t.prev ? value(t.prev, "all") : null;
         const [num, unit] = split(v);
         const change = p === null ? t.cmp : !p ? `${t.cmp}没有用量` : `比${t.cmp} ${v >= p ? "↑" : "↓"} ${Math.abs(Math.round(((v - p) / p) * 100))}%`;
         return (
@@ -265,7 +265,7 @@ function Tiles({ data, ids, today, metric, grain, onGrain }: { data: ByDate; ids
               {num}
               <small>{unit}</small>
             </span>
-            {metric === "all" && <span className="stats-tile-d">{t.cur.unclassified ? `未分类型 ${fmtTokens(t.cur.unclassified)}` : `不含缓存读取 ${fmtTokens(t.cur.input + t.cur.output)}`}</span>}
+            <span className="stats-tile-d">缓存命中 {fmtTokens(t.cur.cached)}{t.cur.unclassified ? ` · 未分类型 ${fmtTokens(t.cur.unclassified)}` : ""}</span>
             <span className="stats-tile-d">
               {change}{t.cur.turns > 0 ? ` · Studio ${t.cur.turns.toLocaleString("en")} 轮` : ""}
             </span>
@@ -681,7 +681,7 @@ function RangeCard({ link, models }: { link: HostLink; models: StatModel[] }) {
   return (
     <div className="stats-card" data-testid="stats-range">
       <div className="stats-card-head">
-        <span className="stats-card-title">按时间段查（WorkStudio 回合）</span>
+        <span className="stats-card-title">按时间段查（AG 回合与 Gemini 本机回执）</span>
         <span className="stats-card-sub">{span ? `${span} · ${result!.turns.toLocaleString("en")} 轮` : "选一段时间，按模型列出用量"}</span>
       </div>
       <div className="stats-range-bar">

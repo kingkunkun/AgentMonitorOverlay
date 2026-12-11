@@ -1,21 +1,24 @@
 import { useEffect, useRef, useState } from "react";
-import type { ModelOption } from "@amo-studio/protocol";
+import type { ModelOption, OrchestratorOptions } from "@amo-studio/protocol";
 import { effortLabel } from "../lib/choices.js";
 import { OPEN_SETTINGS_EVENT } from "../mcp/shared.js";
 import type { SettingsTarget } from "../settings/SettingsDialog.js";
 
 import { orderedModelGroups, type ComposerModelGroup } from "./model-groups.js";
+import { OrchestratorEditor } from "./OrchestratorEditor.js";
 
 function BoltIcon() { return <svg width="14" height="16" viewBox="0 0 16 18" aria-hidden="true"><path d="M9.5 1 2 10h5l-.5 7L14 7H9z" fill="currentColor" /></svg>; }
 
 /** A compact model/effort control, shared by conversation and new-chat composers. */
-export function ComposerModelPicker({ models, model, label, effort, fast, disabled, open, onOpen, onModel, onEffort, onFast, footer, fastUsage, groups, profileId, onProfileModel, hidden }: {
+export function ComposerModelPicker({ models, model, label, effort, fast, disabled, open, onOpen, onModel, onEffort, onFast, footer, fastUsage, groups, profileId, onProfileModel, hidden, orchestrator, onOrchestrator }: {
   models: readonly ModelOption[]; model?: ModelOption; label: string; effort?: string | null; fast?: boolean; disabled?: boolean;
   open: boolean; onOpen(open: boolean): void; onModel(id: string, label: string): void; onEffort(value: string | null): void;
   onFast?(on: boolean): void; footer?: React.ReactNode; fastUsage?: React.ReactNode;
   groups?: readonly ComposerModelGroup[]; profileId?: string; onProfileModel?(profileId: string, id: string, label: string): void;
   /** How many models 设置 → 模型 → 显示模型 leaves out of this list. */
   hidden?: number;
+  orchestrator?: OrchestratorOptions;
+  onOrchestrator?(value: OrchestratorOptions | null): void;
 }) {
   const [page, setPage] = useState<"effort" | "models">("effort");
   const [query, setQuery] = useState("");
@@ -32,7 +35,7 @@ export function ComposerModelPicker({ models, model, label, effort, fast, disabl
     <button type="button" className="composer-model-trigger" data-testid="switch-model" aria-label="模型与思考强度" aria-expanded={open} disabled={disabled} onClick={() => onOpen(!open)} onContextMenu={(e) => { e.preventDefault(); setPage("models"); onOpen(true); }} title={`${label} · 选择模型与思考强度（Alt+M）`}>
       <span className="composer-model-name">{label}</span>{levels.length > 0 && <span className="composer-effort-caption" data-testid="effort-label">{current ? effortLabel(current) : "默认"}</span>}<span aria-hidden="true">⌄</span>
     </button>
-    {open && <div className={`composer-popover model-effort-popover${page === "models" ? " model-list-popover" : ""}`} role="dialog" aria-label={page === "models" ? "选择模型" : "模型与思考强度"} data-testid="model-effort-popover">
+    {open && <div className={`composer-popover model-effort-popover${page === "models" ? " model-list-popover" : model?.orchestrator && onOrchestrator ? " orchestrator-popover" : ""}`} role="dialog" aria-label={page === "models" ? "选择模型" : "模型与思考强度"} data-testid="model-effort-popover">
       {page === "effort" ? <>
         <div className="effort-popover-head">
           {model?.fast && onFast ? <span className="fast-control"><button type="button" className="popover-icon" data-testid="fast-toggle" aria-label="Fast 模式" aria-pressed={fast === true} title={model.fast.description ?? "更快的响应速度"} disabled={disabled} onClick={() => onFast(!fast)}><BoltIcon /></button><span className="fast-control-tip" role="tooltip">{fastUsage ?? model.fast.description ?? "Fast 可能更快消耗额度或额外计费。"}</span></span> : <span className="popover-icon-placeholder" />}
@@ -43,7 +46,7 @@ export function ComposerModelPicker({ models, model, label, effort, fast, disabl
         {levels.length > 0 ? <div className="effort-slider" style={{ "--effort-progress": `calc(13px + (100% - 26px) * ${levels.length > 1 ? preview / (levels.length - 1) : 1})` } as React.CSSProperties}>
           <input type="range" aria-label="思考强度" aria-valuetext={effortLabel(levels[preview] ?? "")} min={0} max={Math.max(0, levels.length - 1)} step={1} value={preview} disabled={disabled || levels.length < 2} onChange={(e) => setPreview(Number(e.target.value))} onPointerUp={(e) => commit(Number(e.currentTarget.value))} onKeyUp={(e) => { if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) commit(Number(e.currentTarget.value)); }} />
           <div className="effort-step-dots" aria-hidden="true">{levels.map((level, i) => <span key={level} data-filled={i < preview || undefined} data-selected={i === preview || undefined} style={{ left: `${levels.length > 1 ? i / (levels.length - 1) * 100 : 50}%` }} />)}</div>
-        </div> : <p className="composer-popover-note">此模型不提供思考强度选项。</p>}
+        </div> : model?.orchestrator && onOrchestrator ? <OrchestratorEditor model={model} models={models} value={orchestrator} disabled={disabled} onSave={onOrchestrator} /> : <p className="composer-popover-note">此模型不提供思考强度选项。</p>}
       </> : <>
         <div className="composer-popover-heading">选择模型<button className="popover-icon" type="button" aria-label="返回思考强度" onClick={() => setPage("effort")}>‹</button></div>
         <input className="composer-model-search" type="search" aria-label="搜索模型" placeholder="搜索模型" value={query} onChange={(e) => setQuery(e.target.value)} autoFocus />

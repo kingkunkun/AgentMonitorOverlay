@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { useTopicsVisible } from "../lib/topicsVisible.js";
-import { BOOKMARKS_ENABLED, REMOTE_KINDS, REMOTE_ORDER_SINCE, REMOTE_TRACKS_SINCE, isCommon, remoteHeldTasks, taskRefText, type Annotation, type ChecklistItem, type ModelProfile, type NewSessionInput, type Session, type SessionOptions, type Task, type TaskColumn, type TodoView, type Topic, type Workspace } from "@amo-studio/protocol";
+import { BOOKMARKS_ENABLED, REMOTE_KINDS, REMOTE_ORDER_SINCE, REMOTE_TRACKS_SINCE, isCommon, remoteHeldTasks, type Annotation, type ChecklistItem, type ModelProfile, type NewSessionInput, type Session, type SessionOptions, type Task, type TaskColumn, type TodoView, type Topic, type Workspace } from "@amo-studio/protocol";
 import { call, HostApiError, type HostLink, type Passage } from "../host/client.js";
-import { rememberSession } from "../shell/lastPlace.js";
+import { rememberedSession, rememberSession } from "../shell/lastPlace.js";
 import { navHistory } from "../shell/navHistory.js";
 import { shortModel } from "../lib/profiles.js";
 import { StartingCover } from "../lib/StartingCover.js";
@@ -53,7 +53,7 @@ import { useStoredIds } from "../lib/storedIds.js";
 import { ALSO_MINE_KEY, PINNED_KEY } from "../focus/pins.js";
 import { readStored, writeStored } from "../lib/stored.js";
 import { writeSessionDraft } from "./sessionDraft.js";
-import { copySessionRef, copyTaskRef } from "../lib/copyRef.js";
+import { copySessionRef } from "../lib/copyRef.js";
 
 /** Whether the right column (进度、批注、留言…) shows; off by default, remembered per window. */
 const SIDEBAR_KEY = "amo.taskSidebar";
@@ -92,8 +92,12 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
   const topicsOn = useTopicsVisible();
   const own = sessions.filter((s) => s.taskId === task.id);
   const liveSessionCount = own.filter((s) => !s.archivedAt).length;
-  // The first live session; in an archived task (or one whose sessions are all archived), the latest archived one.
-  const firstSession = () => own.find((s) => !s.archivedAt) ?? [...own].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+  // The last-viewed live session in this task, else the first live one; in an archived task, the latest archived one.
+  const firstSession = () => {
+    const remembered = rememberedSession(task.id);
+    const liveRemembered = remembered ? own.find((s) => s.id === remembered && !s.archivedAt) : undefined;
+    return liveRemembered ?? own.find((s) => !s.archivedAt) ?? [...own].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+  };
   const [selected, setSelected] = useState<string | null>(initialSessionId ?? firstSession()?.id ?? null);
   // Notices float over the window (lib/toast); null clears nothing, they go away by themselves.
   const setToast = (t: Toast) => void (t && showToast(t));
@@ -424,10 +428,6 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
                 </span>
               )}
             </h1>
-            {/* 复制编号 (2026-11-23): beside the name, outside it (the name's text stays the name). */}
-            <button type="button" className="btn-ghost small dim task-copy-ref" title={`复制「${taskRefText(task.title, task.id)}」，贴给 AI 或别人`} onClick={() => void copyTaskRef(task.title, task.id)} data-testid="task-copy-ref">
-              复制编号
-            </button>
           </div>
           <TaskMeta
             task={task}
@@ -451,6 +451,11 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
       )}
       {taskMenu && (
         <PopMenu at={taskMenu} label="任务" onClose={() => setTaskMenu(null)} testId="task-menu">
+          {task.column === "review" && !task.archivedAt && !copy && (
+            <button type="button" role="menuitem" disabled={busy} onClick={() => { setStatusAt(taskMenu); setTaskMenu(null); }}>
+              更改任务状态
+            </button>
+          )}
           {!task.archivedAt && (
             <button type="button" role="menuitem" onClick={() => { setTaskMenu(null); chatPins.toggle(task.id); }} data-testid="task-pin">
               {chatPins.has(task.id) ? "取消置顶聊天" : "置顶聊天"}
@@ -741,7 +746,7 @@ export function TaskPage({ link, task, sessions, tasks = [task], workspaces, top
             run={run}
             onError={showError}
             onJump={setSelected}
-            onContinued={(next) => { setSelected(next.id); setSessionsHiddenState(false); }}
+            onContinued={(next) => { setSelected(next.id); if (next.id !== session?.id) setSessionsHiddenState(false); }}
             onForkTurn={(sessionId, turnId) => setForking({ sessionId, turnId })}
             onPreview={setPreview}
             {...(showBoard && session ? { cover: <WhiteboardView key={session.id} link={link} sessionId={session.id} /> } : {})}

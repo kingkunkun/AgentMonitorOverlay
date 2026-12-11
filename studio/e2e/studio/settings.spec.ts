@@ -14,9 +14,11 @@ test.afterEach(async () => {
   studio = undefined;
 });
 
-test("Gemini account quota displays its actual windows and explains absent daily quota", async () => {
-  studio = await launchStudio();
+test("local account quota shows Codex and Gemini without an unsigned Claude entry", async ({}, info) => {
+  studio = await launchStudio({ env: { CLAUDE_CONFIG_DIR: join(info.outputDir, "unsigned-claude") } });
   const { page, app } = studio;
+  const local = await studio.api<AccountUsage[]>("GET", "/api/usage");
+  expect(local.some((u) => u.profileId === "claude-subscription")).toBe(false);
   const updatedAt = new Date().toISOString();
   const resetsAt = new Date(Date.now() + 3 * 86400_000).toISOString();
   const usage: AccountUsage = {
@@ -26,15 +28,18 @@ test("Gemini account quota displays its actual windows and explains absent daily
   };
   await page.route(/\/api\/usage(?:\?|$)/, async (route) => {
     if (route.request().method() !== "GET") return route.continue();
-    await route.fulfill({ json: [usage], headers: { "access-control-allow-origin": "*" } });
+    const codex: AccountUsage = { profileId: "codex-default", label: "GPT", updatedAt, windows: [{ label: "每周", usedPercent: 32, resetsAt }], note: null };
+    await route.fulfill({ json: [...local.filter((u) => u.profileId !== usage.profileId), usage, codex], headers: { "access-control-allow-origin": "*" } });
   });
   await page.getByTestId("host-status").click();
+  await expect(page.getByTestId("usage-account").filter({ hasText: "Codex 个人" })).toContainText("剩 68%");
+  await expect(page.getByTestId("usage-account").filter({ hasText: "Claude" })).toHaveCount(0);
   const card = page.getByTestId("usage-account").filter({ hasText: "Gemini" });
   await expect(card.getByTestId("usage-window").filter({ hasText: "每周额度" })).toContainText("剩 76%");
   await expect(card.getByTestId("usage-window").filter({ hasText: "5 小时额度" })).toContainText("剩 40%");
   await expect(card.getByTestId("usage-reset")).toBeVisible();
   await expect(card).toContainText("Google 未提供每日额度");
-  await expect(card.getByTestId("gemini-token-usage")).toContainText("WorkStudio Token");
+  await expect(card.getByTestId("gemini-token-usage")).toContainText("本机 Gemini Token");
   await screenshot(app, "settings", "gemini-quota", page);
 });
 

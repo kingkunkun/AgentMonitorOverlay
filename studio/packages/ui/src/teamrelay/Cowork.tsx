@@ -47,7 +47,7 @@ export function CoworkBar({ link, session, joined, onError }: { link: HostLink; 
   // older client starts without going there; Studio cannot tell, so the notice does not promise it.
   const open = async (j: CoworkJoin) => {
     try {
-      if (!(await window.amo?.openInRelay?.(`cowork:${j.coworkId}`))) throw new Error("请在装有 Work中转的 WorkStudio 桌面版打开协作。");
+      if (!(await window.amo?.openInRelay?.(`cowork:${j.coworkId}`))) throw new Error("请在装有 Work中转的 合流工作台 桌面版打开协作。");
       showToast({ text: `正在 Work中转里打开协作「${j.coworkTitle}」。`, testId: "cowork-opened" });
     } catch (err) {
       onError(err instanceof HostApiError ? err.message : String(err));

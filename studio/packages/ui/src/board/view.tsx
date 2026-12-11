@@ -6,7 +6,7 @@ import { Board } from "./Board.js";
 import { featureOn } from "../lib/features.js";
 import type { BoardPanel, ViewDef } from "../shell/views.js";
 
-/** The board: the tasks in scope by column, under the panels other features add (scheduler proposals). */
+/** The board: the tasks in scope by recent activity, under the panels other features add (scheduler proposals). */
 export function boardView(panels: readonly BoardPanel[]): ViewDef<"board"> {
   return {
     kind: "board",
@@ -24,12 +24,12 @@ export function boardView(panels: readonly BoardPanel[]): ViewDef<"board"> {
             topics={state.topics}
             scope={scope}
             onOpen={(task) => setView({ kind: "task", taskId: task.id })}
-            onMove={(task, column) => void call(link, "PATCH /api/tasks/:id", { id: task.id }, { column }).catch(() => undefined)}
-            onArchive={async (tasks, idleOnly) => {
+            onDone={(task) => void call(link, "PATCH /api/tasks/:id", { id: task.id }, { column: "done" }).catch(() => undefined)}
+            onArchive={async (tasks) => {
               const failed = [];
               for (const task of tasks) {
                 try {
-                  await call(link, "POST /api/tasks/:id/archive", { id: task.id }, undefined, idleOnly ? { idleOnly: "1" } : {});
+                  await call(link, "POST /api/tasks/:id/archive", { id: task.id }, undefined, { idleOnly: "1" });
                 } catch {
                   failed.push(task);
                 }

@@ -4,7 +4,7 @@ import type { PermissionOption } from "@amo-studio/protocol";
 type PermissionKind = "ask" | "auto" | "full";
 export function permissionView(p: PermissionOption, codex = false) {
   if (p.id === "yolo") return { label: p.label, caption: p.label, description: p.description, kind: "full" as const };
-  if (p.id === "auto_edit") return { label: p.label, caption: p.label, description: p.description, kind: "auto" as const };
+  if (p.id === "auto_edit" || p.id === "accept-edits") return { label: p.label, caption: p.label, description: p.description, kind: "auto" as const };
   const full = ["full-auto", "full-access", "bypassPermissions", "danger-full-access"].includes(p.id);
   if (full) return { label: "完全访问权限", caption: "完全访问", description: "可不受限制地访问互联网和你电脑上的任何文件", kind: "full" as const };
   if (codex && p.id === "workspace-write") return { label: "请求批准", caption: "请求批准", description: "编辑外部文件和使用互联网时始终询问", kind: "ask" as const };
@@ -21,7 +21,7 @@ export function PermissionIcon({ kind = "ask" }: { kind?: PermissionKind }) {
 /** Keep the runtime ids intact: the three primary choices are only aliases for capabilities the channel supplies. */
 export function PermissionMenu({ permissions, value, disabled, onPick, children }: { permissions: readonly PermissionOption[]; value?: string; disabled?: boolean; onPick(id: string): void; children?: ReactNode }) {
   const codex = permissions.some((p) => p.id === "auto-review");
-  const mainIds = codex ? ["workspace-write", "auto-review", "full-auto"] : permissions.some((p) => p.id === "yolo") ? ["default", "auto_edit", "plan", "yolo"] : ["default", "auto", "bypassPermissions"];
+  const mainIds = codex ? ["workspace-write", "auto-review", "full-auto"] : permissions.some((p) => p.id === "yolo") ? ["default", "auto_edit", "accept-edits", "auto", "plan", "yolo"] : ["default", "auto", "bypassPermissions"];
   const primary = mainIds.flatMap((id) => permissions.filter((p) => p.id === id));
   const extra = permissions.filter((p) => !mainIds.includes(p.id));
   const [more, setMore] = useState(false);
@@ -33,14 +33,14 @@ export function PermissionMenu({ permissions, value, disabled, onPick, children 
     </button>;
   };
   return <>
-    <div className="composer-popover-heading permission-heading"><span>应如何批准 WorkStudio 操作？</span><button type="button" className="permission-learn" aria-expanded={learn} onClick={() => setLearn(!learn)}>了解更多</button></div>
+    <div className="composer-popover-heading permission-heading"><span>应如何批准合流工作台的操作？</span><button type="button" className="permission-learn" aria-expanded={learn} onClick={() => setLearn(!learn)}>了解更多</button></div>
     {(primary.length ? primary : permissions).map(row)}
     {learn && <div className="permission-details">{(primary.length ? primary : permissions).map((p) => <p key={p.id}><b>{permissionView(p, codex).label}：</b>{p.description}</p>)}<p>权限仅作用于此会话；应用的本机文件外发确认仍然有效。</p>{primary.length > 0 && extra.length > 0 && <><button type="button" className="permission-more" aria-expanded={more} onClick={() => setMore(!more)}>更多权限<span aria-hidden="true">{more ? "⌃" : "⌄"}</span></button>{more && extra.map(row)}</>}</div>}
     {children}
   </>;
 }
 
-export function PermissionPicker({ permissions, value, disabled, onPick }: { permissions: readonly PermissionOption[]; value?: string; disabled?: boolean; onPick(id: string): void }) {
+export function PermissionPicker({ permissions, value, planning, disabled, onPick }: { permissions: readonly PermissionOption[]; value?: string; planning?: boolean; disabled?: boolean; onPick(id: string): void }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   const selected = permissions.find((p) => p.id === value);
@@ -52,7 +52,7 @@ export function PermissionPicker({ permissions, value, disabled, onPick }: { per
     return () => { window.removeEventListener("mousedown", close); window.removeEventListener("keydown", close); };
   }, [open]);
   return <div className="composer-permission-picker" ref={box}>
-    <button type="button" className="composer-permission" data-full-access={view?.kind === "full" || undefined} aria-label="权限" aria-expanded={open} data-testid="switch-permission" disabled={disabled} onClick={() => setOpen(!open)}><PermissionIcon kind={view?.kind} />{view?.caption ?? "默认权限"}</button>
-    {open && <div className="composer-popover composer-permission-menu" role="dialog" aria-label="权限"><PermissionMenu permissions={permissions} value={value} disabled={disabled} onPick={(id) => { onPick(id); setOpen(false); }} /></div>}
+    <button type="button" className="composer-permission" data-full-access={planning || view?.kind === "full" || undefined} aria-label="权限" aria-expanded={open} data-testid="switch-permission" disabled={disabled} onClick={() => setOpen(!open)}><PermissionIcon kind={planning ? "full" : view?.kind} />{planning ? "自动批准" : view?.caption ?? "默认权限"}</button>
+    {open && <div className="composer-popover composer-permission-menu" role="dialog" aria-label="权限"><PermissionMenu permissions={permissions} value={value} disabled={disabled} onPick={(id) => { onPick(id); setOpen(false); }} />{planning && <p className="composer-popover-note">Planning 下自动批准；切回 Fast 后使用这里选的权限。</p>}</div>}
   </div>;
 }

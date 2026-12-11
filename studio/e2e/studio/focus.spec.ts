@@ -339,15 +339,27 @@ test("Focus: desktop pets stay disabled after long waits and stale flight reques
 
 test("Activity reminder previews the supplied artwork at half-screen height without stealing focus", async () => {
   studio = await launchStudio(); const { page, app } = studio;
+  await page.clock.install();
+  await page.reload();
+  const brand = page.getByTestId("brand-mark");
+  await expect(brand).toHaveAttribute("src", "./shin-chan/03-kindergarten.jpeg");
+  await page.clock.fastForward(8_000);
+  await expect(brand).toHaveAttribute("src", "./shin-chan/01-cap.jpeg");
   await page.getByRole("button", { name: "设置", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "设置" });
   await dialog.getByRole("tab", { name: "界面", exact: true }).click();
   await expect(dialog.getByRole("checkbox", { name: "每15分钟提醒活动" })).toBeChecked();
   const opened = app.waitForEvent("window"); await dialog.getByRole("button", { name: "预览提醒", exact: true }).click();
-  const reminder = await opened; await expect(reminder.locator(".text")).toContainText("站起来，活动下");
+  const reminder = await opened; await expect(reminder.locator(".text:visible")).toContainText("站起来，活动下");
+  const image = await reminder.locator("img:visible").getAttribute("src");
+  await reminder.locator(".panel").evaluateAll((els) => {
+    for (const el of els) for (const animation of el.getAnimations()) { animation.pause(); animation.currentTime = 11_000; }
+  });
+  await expect(reminder.locator(".text:visible")).toContainText("喝口水");
+  await expect(reminder.locator("img:visible")).not.toHaveAttribute("src", image!);
   const layout = await reminder.evaluate(() => ({ viewport: innerHeight, image: document.querySelector("img")!.getBoundingClientRect().height, loaded: (document.querySelector("img") as HTMLImageElement).naturalWidth > 0 }));
   expect(layout.loaded).toBe(true); expect(layout.image).toBeCloseTo(layout.viewport / 2, 0);
-  const state = await app.evaluate(({ BrowserWindow }) => { const w = BrowserWindow.getAllWindows().find((w) => w.getTitle() === "WorkStudio 活动提醒")!; return { focused: w.isFocused(), focusable: w.isFocusable(), onTop: w.isAlwaysOnTop() }; });
+  const state = await app.evaluate(({ BrowserWindow }) => { const w = BrowserWindow.getAllWindows().find((w) => w.getTitle() === "AG · 活动提醒")!; return { focused: w.isFocused(), focusable: w.isFocusable(), onTop: w.isAlwaysOnTop() }; });
   expect(state).toEqual({ focused: false, focusable: false, onTop: true });
   await reminder.locator(".tip").evaluate((el) => { for (const a of el.getAnimations()) { a.pause(); a.currentTime = 1000; } });
   await reminder.screenshot({ path: "screenshots/studio/activity-reminder.png" });

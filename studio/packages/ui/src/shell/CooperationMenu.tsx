@@ -7,7 +7,7 @@ import "./cooperation.css";
 import { PhoneRemoteSettings } from "./PhoneRemoteSettings.js";
 
 async function revealRelay(target?: string): Promise<void> {
-  if (!(await window.amo?.openInRelay?.(target))) throw new Error("没有找到此版本的 Work中转客户端，请重新编译或安装 WorkStudio。");
+  if (!(await window.amo?.openInRelay?.(target))) throw new Error("没有找到此版本的 Work中转客户端，请重新编译或安装 合流工作台。");
 }
 
 export function CooperationMenu({ link, onRemote }: { link: HostLink; onRemote(): void }) {
@@ -94,7 +94,7 @@ export function CooperationMenu({ link, onRemote }: { link: HostLink; onRemote()
         <hr /><h3>Work中转 · {state?.relayEnabled ? "已开启" : "已关闭"}</h3>
         <button className="btn-ghost" data-testid="cooperation-relay-toggle" disabled={busy || !state?.account} onClick={() => void run(() => call(link, "PUT /api/cooperation/relay", {}, { enabled: !state?.relayEnabled }))}>{state?.relayEnabled ? "关闭中转" : "开启中转"}</button>{" "}<button className="btn-ghost" disabled={!state?.relayEnabled} onClick={() => void run(() => revealRelay())}>打开中转窗口</button>
         <hr /><PhoneRemoteSettings link={link} state={state} busy={busy} run={run} />
-        <hr /><h3>本机外发确认</h3><p className="muted">原生 Claude / Codex / DOT 对话禁止导入。AI 的全部允许不能跳过 WorkStudio 文件外发确认。</p>
+        <hr /><h3>本机外发确认</h3><p className="muted">原生 Claude / Codex / DOT 对话禁止导入。AI 的全部允许不能跳过 合流工作台 文件外发确认。</p>
         {state?.transfers.map((t) => <div key={t.id} style={{ padding: 10, border: "1px solid var(--border)", margin: "8px 0" }}><strong>{t.peer}</strong><p style={{ overflowWrap: "anywhere" }}>{t.path}</p><button className="btn-primary" onClick={() => void run(() => call(link, "POST /api/cooperation/transfers/:id", { id: t.id }, { allow: true }))}>仅允许本次发送</button>{" "}<button className="btn-ghost" onClick={() => void run(() => call(link, "POST /api/cooperation/transfers/:id", { id: t.id }, { allow: false }))}>拒绝</button></div>)}
       </div>
     </Modal>}

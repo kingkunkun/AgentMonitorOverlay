@@ -27,7 +27,7 @@
   .zone-clock .hourglass .sand-stream { animation: none; opacity: 0.6; }
 }
 .brand { display: flex; align-items: center; gap: 10px; min-width: calc(var(--nav-w) - 32px); }
-.brand-mark { width: 34px; height: 34px; display: block; flex: none; }
+.brand-mark { width: 34px; height: 34px; display: block; flex: none; object-fit: cover; border-radius: 8px; }
 .brand-name { font-family: var(--font-display); font-weight: 700; font-size: var(--fs-title); }
 .brand-sep { color: var(--text-dim); }
 .brand-scope { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
@@ -69,7 +69,7 @@
 /* The row under the title bar (stage 12): the views' tabs, then "+ 新任务" at the right. It does not drag the window. */
 .viewbar { flex: none; display: flex; align-items: center; gap: 12px; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--bg-header); }
 
-/* Title-bar buttons with an icon: 便签, Focus. */
+/* Title-bar buttons with an icon. */
 .tb-btn {
   height: var(--ctl); display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border-radius: var(--r-btn); border: 1px solid transparent;
   background: transparent; color: var(--text-dim); font-size: var(--fs-sm); cursor: pointer; white-space: nowrap;
@@ -77,10 +77,6 @@
 .tb-btn svg { flex: none; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linejoin: round; stroke-linecap: round; }
 .tb-btn svg .fill { fill: currentColor; stroke: none; opacity: 0.35; }
 .tb-btn:hover { background: var(--chip); color: var(--text); }
-.focus-toggle .focus-state { width: 7px; height: 7px; border-radius: 50%; background: var(--muted-dot); }
-.focus-toggle[aria-pressed="true"] { border-color: var(--border-strong); background: var(--panel); color: var(--text); font-weight: 600; }
-.focus-toggle[aria-pressed="true"] svg .fill { opacity: 1; }
-.focus-toggle[aria-pressed="true"] .focus-state { background: var(--running); }
 
 /* Window buttons: three square cells at the right end of the top bar, in the bar's own colours. */
 .win-controls { align-self: stretch; display: flex; margin-left: 4px; border-left: 1px solid var(--border); }

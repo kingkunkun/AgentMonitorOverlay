@@ -3,10 +3,12 @@ import { REMOTE_SESSION_TITLE_SINCE, type ModelProfile, type NewSessionInput, ty
 import { call, type HostLink } from "../host/client.js";
 import { Modal } from "../lib/Modal.js";
 import { activeModel, useProfileChoices } from "../lib/choices.js";
-import { defaultProfile, rememberProfile, repick } from "../lib/profiles.js";
+import { rememberProfile } from "../lib/profiles.js";
+import { newChatSetup, supportedChatSetup } from "../newtask/defaults.js";
 import { rememberPick, type ModelPick } from "../lib/recents.js";
 import { EffortBars, FastToggle, PermissionSegments } from "../chat/pickers.js";
 import { ModelRow } from "../newtask/ModelRow.js";
+import { OrchestratorEditor } from "../chat/OrchestratorEditor.js";
 import { PresetChips } from "../newtask/PresetChips.js";
 import { useSettings } from "../settings/useSettings.js";
 import { McpPick, mcpToSend, useMcpOffer } from "../mcp/McpPick.js";
@@ -34,8 +36,8 @@ export interface NewSessionRemote {
 export function NewSessionDialog({ link, task, profiles, remote, busy, onClose, onStart }: { link: HostLink; task: Task; profiles: readonly ModelProfile[]; remote?: NewSessionRemote; busy: boolean; onClose(): void; onStart(input: NewSessionInput): void }) {
   const [title, setTitle] = useState("");
   const [text, setText] = useState("");
-  const [pick, setPick] = useState<ModelPick>(() => ({ profileId: remote ? (remote.allowed[0] ?? "") : (defaultProfile(profiles)?.id ?? ""), model: null }));
-  const [options, setOptions] = useState<Omit<SessionOptions, "model" | "mcp">>({});
+  const [savedPick, setPick] = useState<ModelPick>(() => remote ? { profileId: remote.allowed[0] ?? "", model: null } : newChatSetup(profiles).pick);
+  const [savedOptions, setOptions] = useState<Omit<SessionOptions, "model" | "mcp">>(() => remote ? {} : newChatSetup(profiles).options);
   const [drawer, setDrawer] = useState(false);
   const [morePerms, setMorePerms] = useState(false);
   const [mcpWant, setMcpWant] = useState<Record<string, boolean>>({});
@@ -43,13 +45,18 @@ export function NewSessionDialog({ link, task, profiles, remote, busy, onClose, 
   // A model hidden in 设置 → 模型 meanwhile gives way to the default (问题 #14); a remote one no longer allowed there, to its first.
   useEffect(() => {
     if (remote) {
-      if (!remote.allowed.includes(pick.profileId)) setPick({ profileId: remote.allowed[0] ?? "", model: null });
+      if (!remote.allowed.includes(savedPick.profileId)) setPick({ profileId: remote.allowed[0] ?? "", model: null });
       return;
     }
-    const next = repick(profiles, pick.profileId);
-    if (next !== null) choose({ profileId: next, model: null });
-  }, [profiles, pick.profileId, remote?.allowed.join("\n")]); // eslint-disable-line react-hooks/exhaustive-deps
-  const { choices } = useProfileChoices(link, remote ? "" : pick.profileId);
+    if (profiles.some((p) => p.id === savedPick.profileId && !p.hidden && !p.unavailable)) return;
+    const next = newChatSetup(profiles);
+    if (next.pick.profileId === savedPick.profileId) return;
+    setPick(next.pick);
+    setOptions(next.options);
+  }, [profiles, savedPick.profileId, remote?.allowed.join("\n")]); // eslint-disable-line react-hooks/exhaustive-deps
+  const { choices } = useProfileChoices(link, remote ? "" : savedPick.profileId);
+  const runtime = profiles.find((p) => p.id === savedPick.profileId)?.runtime;
+  const { pick, options } = supportedChatSetup(savedPick, savedOptions, choices, runtime);
   const model = !remote && choices ? activeModel(choices, pick.model ? { model: pick.model } : {}) : undefined;
   // The MCP a session of this model would have in the task (a copy's: read on its computer, through the same route).
   const mcpOk = !remote || remote.mcp;
@@ -58,9 +65,14 @@ export function NewSessionDialog({ link, task, profiles, remote, busy, onClose, 
   useEffect(() => setMcpWant({}), [pick.profileId]);
 
   function choose(next: ModelPick, keep?: Omit<SessionOptions, "model">) {
-    setPick(next);
-    const { mcp: _mcp, ...rest } = keep ?? {};
-    setOptions({ ...(next.profileId === pick.profileId && options.plan !== undefined ? { plan: options.plan } : {}), ...rest });
+    const setup = newChatSetup(profiles, next);
+    setPick(keep || next.profileId === pick.profileId ? next : setup.pick);
+    if (keep || next.profileId !== pick.profileId) {
+      const { mcp: _mcp, ...rest } = keep ?? setup.options;
+      setOptions(rest);
+    } else if (next.model !== pick.model) {
+      setOptions((current) => ({ ...current, orchestrator: setup.options.orchestrator }));
+    }
   }
 
   const label = (id: string) => profiles.find((p) => p.id === id)?.label ?? id;
@@ -72,7 +84,7 @@ export function NewSessionDialog({ link, task, profiles, remote, busy, onClose, 
     const send = mcpToSend(mcp, mcpWant);
     const opts: SessionOptions = remote
       ? { ...(send ? { mcp: send } : {}) }
-      : { ...(pick.model ? { model: pick.model } : {}), ...(options.effort ? { effort: options.effort } : {}), ...(options.fast !== undefined && model?.fast ? { fast: options.fast } : {}), ...(choices?.geminiPlanning && options.plan !== undefined ? { plan: options.plan } : {}), ...(options.permission ? { permission: options.permission } : {}), ...(send ? { mcp: send } : {}) };
+      : { ...(pick.model ? { model: pick.model } : {}), ...options, ...(send ? { mcp: send } : {}) };
     if (!remote) {
       rememberProfile(pick.profileId);
       rememberPick(pick);
@@ -157,9 +169,15 @@ export function NewSessionDialog({ link, task, profiles, remote, busy, onClose, 
                   <button type="button" className="chip small" aria-pressed={!options.plan} onClick={() => setOptions((o) => ({ ...o, plan: false }))}>Fast</button>
                   <button type="button" className="chip small" aria-pressed={!!options.plan} onClick={() => setOptions((o) => ({ ...o, plan: true }))}>Planning</button>
                 </div>}
+                {runtime === "codex" && <div className="tray-row" role="group" aria-label="Codex 执行模式">
+                  <button type="button" className="chip small" aria-pressed={!options.plan} onClick={() => setOptions((o) => ({ ...o, plan: false }))}>执行</button>
+                  <button type="button" className="chip small" aria-pressed={options.plan === true} onClick={() => setOptions((o) => ({ ...o, plan: true }))}>计划</button>
+                </div>}
                 {model && model.efforts.length > 0 && <EffortBars efforts={model.efforts} value={options.effort ?? null} fallback={model.defaultEffort} onChange={(effort) => setOptions((o) => ({ ...o, effort }))} small />}
                 <FastToggle fast={model?.fast} value={options.fast} onChange={(fast) => setOptions((o) => ({ ...o, fast }))} small />
               </div>
+              {model?.orchestrator && choices && <OrchestratorEditor model={model} models={choices.models} value={options.orchestrator} disabled={busy}
+                onSave={(orchestrator) => setOptions((current) => ({ ...current, orchestrator: orchestrator ?? undefined }))} />}
             </>
           )}
         </div>
@@ -173,6 +191,7 @@ export function NewSessionDialog({ link, task, profiles, remote, busy, onClose, 
             ) : (
               <span className="settings-hint">正在读取这个模型的选项…</span>
             )}
+            {choices?.geminiPlanning && options.plan && options.permission !== "plan" && <span className="settings-hint">Planning 下自动批准；上面的权限用于 Fast。</span>}
           </div>
         </div>
       )}

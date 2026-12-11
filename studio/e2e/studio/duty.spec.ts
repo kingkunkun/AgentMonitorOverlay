@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import type { DutyState } from "@amo-studio/protocol";
 import { launchStudio, screenshot, type Studio } from "../support/studio.js";
 
 // 设置 → 值守 (2026-10-31, plans/issues.md): a new item runs a command or starts a session at its times; 立即运行 runs
@@ -11,13 +12,21 @@ test.afterEach(async () => {
   studio = undefined;
 });
 
+async function disableBuiltins(studio: Studio): Promise<void> {
+  const state = await studio.api<DutyState>("GET", "/api/duty");
+  for (const item of state.items.filter((item) => item.builtin && item.enabled)) {
+    await studio.api("PATCH", `/api/duty/items/${item.id}`, { enabled: false });
+  }
+}
+
 test("值守: make a command item and a session item, run them now, edit and remove", async () => {
   studio = await launchStudio();
+  await disableBuiltins(studio);
   const { page, app } = studio;
   await page.getByRole("button", { name: "设置" }).click();
   const dialog = page.getByRole("dialog", { name: "设置" });
   await dialog.getByRole("tab", { name: "值守" }).click();
-  await expect(dialog.getByTestId("duty-list")).toContainText("还没有值守项");
+  await expect(dialog.getByTestId("duty-list")).toBeVisible();
 
   // A command, every 2 minutes.
   await dialog.getByTestId("duty-new").click();
@@ -84,7 +93,7 @@ test("值守: make a command item and a session item, run them now, edit and rem
   await expect(renamed).toContainText("命令：node -e");
   page.once("dialog", (d) => void d.accept());
   await renamed.getByRole("button", { name: "删除" }).click();
-  await expect(dialog.getByTestId("duty-item")).toHaveCount(1);
+  await expect(renamed).toHaveCount(0);
 
   // 值守 outside 设置 (2026-10-31): the top bar's button and dialog; the session an item started is marked, and so is
   // the task an item opens its sessions in (now the one its run made).
@@ -92,26 +101,41 @@ test("值守: make a command item and a session item, run them now, edit and rem
   await session.getByLabel("在哪个任务里开会话").selectOption({ index: 1 });
   await session.getByTestId("duty-save").click();
   await expect(session).toContainText("在任务「早上看一眼");
+  const showDuty = dialog.getByRole("checkbox", { name: "在顶栏显示值守" });
+  await expect(showDuty).not.toBeChecked();
+  await expect(page.getByTestId("topbar-duty")).toHaveCount(0);
+  await showDuty.check();
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
   await expect(page.getByTestId("topbar-duty")).toContainText("1 项开着");
   await expect(page.getByTestId("card-duty")).toHaveCount(1);
   await page.getByTestId("topbar-duty").click();
   const panel = page.getByTestId("duty-dialog");
-  await expect(panel.getByTestId("duty-dialog-item")).toContainText("早上看一眼");
-  await expect(panel.getByTestId("duty-dialog-item")).toContainText("✓ 完成");
+  const sessionItem = panel.getByTestId("duty-dialog-item").filter({ hasText: "早上看一眼" });
+  await expect(sessionItem).toContainText("✓ 完成");
   await screenshot(app, "studio", "duty-dialog", page);
   await panel.getByTestId("duty-dialog-session").click();
   await expect(panel).toBeHidden();
+  await page.getByRole("button", { name: "任务的更多操作" }).click();
+  await page.getByRole("menuitemcheckbox", { name: "会话列表", checked: false }).click();
   await expect(page.getByTestId("session-duty")).toHaveText("值守开的");
   await expect(page.getByTestId("task-duty")).toContainText("早上看一眼");
   await screenshot(app, "studio", "duty-marks", page);
   await page.getByTestId("task-duty").click();
   await expect(panel).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.reload();
+  await expect(page.getByTestId("topbar-duty")).toContainText("1 项开着");
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await dialog.getByRole("tab", { name: "值守" }).click();
+  await showDuty.uncheck();
+  await expect(page.getByTestId("topbar-duty")).toHaveCount(0);
+  await expect(session.getByRole("checkbox")).toBeChecked();
 });
 
 test("值守: an item hangs under another, shown under it; the parent off turns it off (2026-11-01)", async () => {
   studio = await launchStudio();
+  await disableBuiltins(studio);
   const { page, app } = studio;
   await page.getByRole("button", { name: "设置" }).click();
   const dialog = page.getByRole("dialog", { name: "设置" });
@@ -130,7 +154,7 @@ test("值守: an item hangs under another, shown under it; the parent off turns 
   await make("别的");
   await make("自动打包", "日常值守");
   // Listed right under its parent, marked so.
-  await expect(dialog.getByTestId("duty-item")).toHaveText([/日常值守/, /自动打包/, /别的/]);
+  await expect(dialog.getByTestId("duty-item").filter({ hasText: /日常值守|自动打包|别的/ })).toHaveText([/日常值守/, /自动打包/, /别的/]);
   const child = dialog.getByTestId("duty-item").filter({ hasText: "自动打包" });
   await expect(child).toContainText("挂在「日常值守」下");
   await screenshot(app, "studio", "settings-duty-child", page);
@@ -140,6 +164,7 @@ test("值守: an item hangs under another, shown under it; the parent off turns 
   await parent.getByRole("checkbox").click();
   await expect(child.getByRole("checkbox")).not.toBeChecked();
   await expect(child.getByRole("checkbox")).toBeDisabled();
+  await dialog.getByRole("checkbox", { name: "在顶栏显示值守" }).check();
   await page.keyboard.press("Escape");
   await page.getByTestId("topbar-duty").click();
   const panel = page.getByTestId("duty-dialog");

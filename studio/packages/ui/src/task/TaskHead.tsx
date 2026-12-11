@@ -230,12 +230,13 @@ export function TaskMeta({
 }) {
   const duty = dutyOfTask(useDuty(), task.id);
   const topicsOn = useTopicsVisible();
-  const parts: ReactNode[] = [
+  const parts: ReactNode[] = [];
+  if (task.column !== "review") parts.push(
     <button key="status" type="button" className="meta-item status" disabled={disabled} title="改状态" aria-label={`状态：${COLUMN_NAMES[task.column]}`} onClick={(e) => onStatus(below(e.currentTarget))} data-testid="task-status">
       <span className="meta-dot" style={{ background: STATUS_DOT[task.column] }} />
       {COLUMN_NAMES[task.column]}
     </button>,
-  ];
+  );
   // 远程 (step 2): a copy runs in a project of another computer's; its name shows since 2026-11-09 (the user: 远程操控时要求
   // 能看到 task 属于哪个 project), when that computer says it (an older one does not).
   if (task.remote) {

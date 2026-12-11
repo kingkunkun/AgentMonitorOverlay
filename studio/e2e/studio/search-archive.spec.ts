@@ -93,7 +93,8 @@ test("no 置顶 in the workbench's title bar; a 置顶 left on by an older Studi
 
   studio = await launchStudio({ mockModel: false, root });
   const { page } = studio;
-  await expect(page.getByTestId("focus-toggle")).toBeVisible();
+  await expect(page.locator(".topbar .brand-name")).toHaveText("AG");
+  await expect(page.getByTestId("focus-toggle")).toHaveCount(0);
   await expect(page.getByTestId("pin-toggle")).toHaveCount(0);
   expect((await windowState(studio.app)).alwaysOnTop).toBe(false);
   await screenshot(studio.app, "stage-14", "S14-C-no-pin", page);

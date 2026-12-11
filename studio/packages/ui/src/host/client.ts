@@ -139,6 +139,7 @@ declare global {
       onHostRestarted?(cb: () => void): () => void;
       /** The 便签 program's windows (packages/notes, 2026-10-23); absent inside Studio. */
       notes?: {
+        openAttachment?(id: string, folder: string): Promise<void>;
         openSettings(): Promise<void>;
         closeSettings(): void;
         pickFolder(start?: string | null): Promise<string | null>;

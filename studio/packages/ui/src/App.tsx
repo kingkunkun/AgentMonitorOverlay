@@ -17,7 +17,7 @@ import { SettingsDialog, type SettingsPage, type SettingsTarget } from "./settin
 import { useSettings } from "./settings/useSettings.js";
 import { DevUiBar } from "./settings/DevUi.js";
 import { setQuickModels } from "./lib/recents.js";
-import { TopBar, useFocusToggle, ViewBar } from "./shell/TopBar.js";
+import { TopBar, ViewBar } from "./shell/TopBar.js";
 import { withOrigin, type View, type ViewContext, type ViewDef } from "./shell/views.js";
 import { readPlace, savePlace } from "./shell/lastPlace.js";
 import { SearchBox } from "./shell/SearchBox.js";
@@ -32,9 +32,9 @@ import { remoteProjectPath } from "./remote/reviewer.js";
 import { ALSO_MINE_KEY } from "./focus/pins.js";
 import { onHostEvent } from "./host/events.js";
 import { setDutyOpener, useDuty, useDutyWatch } from "./duty/duty.js";
+import { useDutyTopbarVisible } from "./duty/topbarPref.js";
 import { DutyDialog } from "./duty/DutyDialog.js";
 import { HostErrorToast, PaneBoundary } from "./lib/ErrorBoundary.js";
-import { useMascotIcon } from "./focus/mascot.js";
 import { useSessionSeen, withGrants } from "./lib/sessionSeen.js";
 import { remoteButton, useRemote } from "./remote/remote.js";
 import { RemoteDialog } from "./remote/RemoteDialog.js";
@@ -95,7 +95,6 @@ export function App() {
   }, []);
   // A task or new-task page remembers where it was opened from (stage 14), whoever opens it: its "←" goes back there.
   const setView = (next: View) => setShownView((current) => withOrigin(next, current));
-  const focus = useFocusToggle();
   const unreadMail = useUnreadMail(host.kind === "ready" ? host.link : NO_LINK);
   const openDecisions = useOpenDecisions(host.kind === "ready" ? host.link : NO_LINK);
   const checklist = useChecklist(host.kind === "ready" ? host.link : NO_LINK);
@@ -107,6 +106,7 @@ export function App() {
   // 值守 (2026-10-31): kept live for the top bar, its dialog and the marks on tasks and sessions.
   useDutyWatch(host.kind === "ready" ? host.link : null);
   const duty = useDuty();
+  const dutyTopbarVisible = useDutyTopbarVisible();
   const [dutyOpen, setDutyOpen] = useState(false);
   useEffect(() => {
     setDutyOpener(() => setDutyOpen(true));
@@ -239,8 +239,7 @@ export function App() {
   // The pet still controls the operating system's window icon.
   const seenHere = useSessionSeen();
   const seen = ready ? withGrants(seenHere, ready.tasks, ready.sessions) : seenHere;
-  const mascot = useMascotIcon(ready?.sessions ?? null, seen);
-  useEffect(() => window.amo?.setAppIcon?.(mascot?.file ?? null), [mascot?.file]);
+  useEffect(() => window.amo?.setAppIcon?.(null), []);
   useEffect(() => {
     if (!ready) return;
     if (view.kind === "task" && !ready.tasks.some((t) => t.id === view.taskId)) setShownView({ kind: "board" });
@@ -253,7 +252,7 @@ export function App() {
   if (host.kind !== "ready") {
     return (
       <div className="app">
-        <TopBar onView={() => undefined} needs={0} scopeName="" focus={focus} />
+        <TopBar onView={() => undefined} needs={0} scopeName="" />
         <ViewBar views={VIEWS.filter((d) => !d.experimental)} view={view} scope={scope} onView={() => undefined} onNew={() => undefined} search={<SearchBox state={null} onOpen={() => undefined} disabled />} disabled />
         <div className="placeholder" data-testid="host-status">
           {host.kind === "connecting" ? "正在连接 Host…" : `未连接：${host.reason}`}
@@ -311,11 +310,10 @@ export function App() {
         onView={setView}
         needs={needs}
         scopeName={scopeName}
-        focus={focus}
         cooperationLink={link}
         nav={{ ...nav, go }}
         remote={{ ...remoteButton(remoteState), current: remoteOpen, open: () => setRemoteOpen(true) }}
-        duty={{ on: duty?.items.filter((i) => i.enabled).length ?? 0, total: duty?.items.length ?? 0, running: (duty?.running.length ?? 0) > 0, open: () => setDutyOpen(true) }}
+        {...(dutyTopbarVisible ? { duty: { on: duty?.items.filter((i) => i.enabled).length ?? 0, total: duty?.items.length ?? 0, running: (duty?.running.length ?? 0) > 0, open: () => setDutyOpen(true) } } : {})}
       />
       <DevUiBar link={link} dir={settings?.devUiDir ?? null} />
       <div className="body">
@@ -333,7 +331,6 @@ export function App() {
           }}
           onSettings={() => setSettingsOpen({ at: Date.now() })}
           currentChat={shown.kind === "task" ? shown.taskId : undefined}
-          company={{ current: shown.kind === "company" ? shown.tab : undefined, open: (tab) => setView({ kind: "company", tab }) }}
           onOpenChat={(id) => { const t = state.tasks.find((t) => t.id === id); if (t) setScope({ kind: "workspace", id: t.workspaceId }); setView({ kind: "task", taskId: id }); }}
           onNewChat={(id) => { const projectId = id ?? (scope.kind === "workspace" ? scope.id : null); beginNewChatDraft(state.profiles, projectId); if (projectId) setScope({ kind: "workspace", id: projectId }); setView({ kind: "new" }); }}
           // 全景 (11-04): from the left column, not a tab; a task opened from it counts as in it.

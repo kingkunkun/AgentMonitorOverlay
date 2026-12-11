@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import type { Session, Task, TokenStats, Workspace } from "@amo-studio/protocol";
 import { launchStudio, screenshot, type Studio } from "../support/studio.js";
+import { fmtTokens, ymd } from "../../packages/ui/src/settings/statsData.js";
 
 // 设置 → 统计 (2026-10-27): tokens per day / week / month and model, counted when the page opens; 设置 resizes from its
 // corner and keeps the size.
@@ -35,10 +36,19 @@ test("设置 → 统计 counts the turns' tokens by model, as a line, an area or
   await expect(dialog.getByTestId("stats-mini")).toHaveCount(2);
   await expect(dialog.getByTestId("stats-detail").locator("tbody tr")).toHaveCount(3); // two models + 合计
 
+  const month = dialog.getByTestId("stats-tile").filter({ hasText: "本月" }).locator(".stats-tile-v");
+  const monthKey = ymd(new Date(counted.generatedAt)).slice(0, 7);
+  const monthTokens = counted.days.filter(d => d.date.startsWith(monthKey)).reduce((n, d) => n + d.input + d.cached + d.output + d.unclassified, 0);
+  const chartMetric = dialog.getByRole("group", { name: "图表指标" });
+  await expect(month).toHaveText(fmtTokens(monthTokens).replace(" ", ""));
+  await chartMetric.getByRole("button", { name: "非缓存输入" }).click();
+  await expect(dialog.locator(".stats-card-sub").filter({ hasText: "非缓存输入" })).toBeVisible();
+  await expect(month).toHaveText(fmtTokens(monthTokens).replace(" ", ""));
+  await chartMetric.getByRole("button", { name: "全部" }).click();
+
   // Hovering today shows each model and the total.
   const chart = dialog.getByTestId("stats-chart");
-  const box = (await chart.boundingBox())!;
-  await page.mouse.move(box.x + box.width - 70, box.y + box.height / 2);
+  await chart.locator('rect[fill="transparent"]').last().hover();
   await expect(dialog.getByTestId("stats-tip")).toContainText("（进行中）");
   await expect(dialog.getByTestId("stats-tip")).toContainText("合计");
   await screenshot(app, "settings", "settings-stats", page);

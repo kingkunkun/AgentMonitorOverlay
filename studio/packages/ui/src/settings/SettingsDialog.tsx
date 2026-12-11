@@ -38,7 +38,7 @@ const PAGES = [
   { id: "mcp", label: "MCP" },
   { id: "experimental", label: "测试功能" },
   { id: "duty", label: "值守" },
-  { id: "scratchpad", label: "便签" },
+  { id: "scratchpad", label: "记录" },
   { id: "data", label: "数据管理" },
   { id: "downloads", label: "工具下载" },
   { id: "maintenance", label: "维护" },
@@ -165,6 +165,7 @@ export function SettingsDialog({ link, state, settings, page: startPage, modelVi
                 <div className="settings-row"><label><input type="checkbox" checked={deviceTokenOn} onChange={(e) => setDeviceTokenVisible(e.target.checked)} data-testid="device-token-visible" /> 左下角显示本机总 Token 数值</label><span className="settings-hint">默认显示为 ***，打开后显示真实数值；设置 → 统计 里始终能看。</span></div>
                 <BreakReminderRow />
                 {window.amo?.uiScale && <UiScaleRow />}
+                {window.amo?.focus && <FocusWindowRow />}
                 <div className="settings-row">
                   <span className="settings-label">工作步骤展示</span>
                   <div role="radiogroup" aria-label="工作步骤展示" className="chips">
@@ -341,6 +342,23 @@ const UI_SCALE_LABELS: Array<[number, string]> = [
   [1.25, "较大"],
   [1.4, "特大"],
 ];
+
+function FocusWindowRow() {
+  const focus = window.amo?.focus;
+  const [on, setOn] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!focus) return;
+    let active = true;
+    const unsubscribe = focus.onChange(setOn);
+    void focus.get().then((visible) => { if (active) setOn(visible); }).catch(() => undefined);
+    return () => { active = false; unsubscribe(); };
+  }, [focus]);
+  return (
+    <div className="settings-row">
+      <label><input type="checkbox" checked={on === true} disabled={on === null} onChange={(e) => void focus?.set(e.target.checked)} /> 显示 Focus 悬浮窗</label>
+    </div>
+  );
+}
 
 /** 界面大小 (2026-10-15): text and icons of every Studio window, Focus too, together. */
 function UiScaleRow() {

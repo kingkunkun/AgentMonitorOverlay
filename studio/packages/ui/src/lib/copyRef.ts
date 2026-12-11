@@ -1,4 +1,3 @@
-import { taskRefText } from "@amo-studio/protocol";
 import { call, copyText, HostApiError, type HostLink } from "../host/client.js";
 import { showToast } from "./toast.js";
 
@@ -13,17 +12,6 @@ export async function copySessionRef(link: HostLink, sessionId: string): Promise
     const { text } = await call(link, "GET /api/sessions/:id/ref", { id: sessionId });
     await copyText(text);
     showToast({ text: `已复制会话引用：${text}`, testId: "copied-ref" });
-  } catch (err) {
-    failed(err);
-  }
-}
-
-/** 复制任务编号. */
-export async function copyTaskRef(title: string, taskId: string): Promise<void> {
-  const text = taskRefText(title, taskId);
-  try {
-    await copyText(text);
-    showToast({ text: `已复制任务编号：${text}`, testId: "copied-ref" });
   } catch (err) {
     failed(err);
   }

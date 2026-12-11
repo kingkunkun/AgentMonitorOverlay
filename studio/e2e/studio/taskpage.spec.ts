@@ -35,7 +35,7 @@ test("task page: column, fork, new session, terminal and archive", async () => {
   // Task status is set by the person and moves the card: the status under the title opens a small menu.
   await page.getByTestId("task-status").click();
   await page.getByTestId("status-review").click();
-  await expect(page.getByTestId("task-status")).toHaveText("待审阅");
+  await expect(page.getByTestId("task-status")).toHaveCount(0);
   await expect.poll(async () => (await studio!.api<StateSnapshot>("GET", "/api/state")).tasks[0]!.column).toBe("review");
 
   // Fork: indented under its parent, same model, and selected afterwards.
@@ -66,6 +66,7 @@ test("task page: column, fork, new session, terminal and archive", async () => {
   await screenshot(studio.app, "stage-1", "S1-11a-task-page", page);
 
   // Archive the main session: its fork goes with it; restore brings both back.
+  await page.getByTestId("session-more").click();
   await page.getByTestId("session-archive").click();
   await expect(rows).toHaveCount(1);
   await page.getByRole("button", { name: /已归档 1/ }).click();

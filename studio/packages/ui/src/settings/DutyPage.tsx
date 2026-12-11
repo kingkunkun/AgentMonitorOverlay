@@ -3,6 +3,7 @@ import { DUTY_DONE_MARK, projectWorkspaces, type DutyAction, type DutyCheckOne, 
 import { call, HostApiError, type HostLink } from "../host/client.js";
 import { defaultModel, effortLabel, useProfileChoices } from "../lib/choices.js";
 import { dutyTree, setDuty, useDuty } from "../duty/duty.js";
+import { setDutyTopbarVisible, useDutyTopbarVisible } from "../duty/topbarPref.js";
 
 // 设置 → 值守 (2026-10-31, plans/issues.md): items that run at set times — start a session with a set prompt, run a
 // command, or one of Studio's own jobs. The list says when each runs next and how its last run went; 立即运行 runs one
@@ -68,6 +69,7 @@ export function actionText(a: DutyAction, ctx: DutyCtx): string {
  */
 export function DutyPage({ link, state: snapshot }: { link: HostLink; state: StateSnapshot }) {
   const state = useDuty();
+  const dutyTopbarVisible = useDutyTopbarVisible();
   const [editing, setEditing] = useState<DutyItem | "new" | null>(null);
   const [message, setMessage] = useState<{ text: string; error?: boolean } | null>(null);
   const fail = (err: unknown) => setMessage({ text: err instanceof HostApiError ? err.message : String(err), error: true });
@@ -82,6 +84,10 @@ export function DutyPage({ link, state: snapshot }: { link: HostLink; state: Sta
   return (
     <section className="settings-section" aria-label="值守">
       <span className="settings-heading">值守</span>
+      <div className="settings-row">
+        <label><input type="checkbox" checked={dutyTopbarVisible} onChange={(e) => setDutyTopbarVisible(e.target.checked)} /> 在顶栏显示值守</label>
+        <span className="settings-hint">默认隐藏。隐藏入口不影响值守任务运行。</span>
+      </div>
       <span className="settings-hint">到点了就做一件事：开一个会话、跑一条命令，或者 Studio 自带的任务。等待和计时不用模型，只有动作是开会话时才用额度；同一项上一次还没结束，这次就跳过。Studio 退出时值守也停。</span>
       {!state ? (
         <span className="settings-hint">读取中…</span>

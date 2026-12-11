@@ -18,6 +18,7 @@ import { DraftTranslation } from "../chat/Translation.js";
 import { AddFilesDialog } from "../attach/AddFilesDialog.js";
 import { DSH_FULL_ACCESS, SandboxHint } from "../settings/SandboxHint.js";
 import { draftText, submitDraft, useTaskDraft } from "./draft.js";
+import { supportedChatSetup } from "./defaults.js";
 import { ModelRow, tilePicks } from "./ModelRow.js";
 import { visibleModelGroups } from "../chat/model-groups.js";
 import { ChoicePicker } from "./ChoiceRow.js";
@@ -40,6 +41,7 @@ import { remoteModeShown } from "./remoteTargets.js";
 import { ResumePicker, SOURCE_LABEL } from "./ResumePicker.js";
 import { relativeTime } from "../lib/status.js";
 import type { OutsideSession } from "@amo-studio/protocol";
+import { DraftWelcome } from "./DraftWelcome.js";
 
 /** 接续已有会话 runs on this profile only: the outside sessions are the local Claude Code login's. */
 const CLAUDE_SUBSCRIPTION = "claude-subscription";
@@ -76,7 +78,10 @@ interface NewTaskPageProps {
  * of bars, the permissions a segmented control. Enter starts, Ctrl+Enter files the task in 待办. The draft is kept.
  */
 export function NewTaskPage({ link, workspaces, topics, tasks, sessions = [], profiles, scope, canvasTopicId, backLabel = "看板", onBack, onCreated, remoteDevice, onOpenRemote }: NewTaskPageProps) {
-  const { draft, update, reset } = useTaskDraft(profiles);
+  const { draft: savedDraft, update, reset } = useTaskDraft(profiles);
+  const runtime = profiles.find((p) => p.id === savedDraft.pick.profileId)?.runtime;
+  const { choices } = useProfileChoices(link, savedDraft.pick.profileId);
+  const draft = { ...savedDraft, ...supportedChatSetup(savedDraft.pick, savedDraft.options, choices, runtime) };
   // 「在这台电脑上 | 在别的设备上」 (4.1): shown with remote on, logged in, and a device that allowed this computer.
   const remote = useRemote(link);
   const [side, setSide] = useState<"here" | "remote">(remoteDevice ? "remote" : "here");
@@ -88,7 +93,7 @@ export function NewTaskPage({ link, workspaces, topics, tasks, sessions = [], pr
   const [modelPopup, setModelPopup] = useState(false);
   const [addMenu, setAddMenu] = useState(false);
   const [modeMenu, setModeMenu] = useState(false);
-  const isCodex = profiles.find(p => p.id === draft.pick.profileId)?.runtime === "codex";
+  const isCodex = runtime === "codex";
   const [addingFiles, setAddingFiles] = useState(false);
   const [sketching, setSketching] = useState(false);
   const addBox = useRef<HTMLDivElement>(null);
@@ -114,7 +119,6 @@ export function NewTaskPage({ link, workspaces, topics, tasks, sessions = [], pr
   const [dragging, setDragging] = useState(false);
   const settings = useSettings(link);
   const presets = settings?.presets ?? [];
-  const { choices } = useProfileChoices(link, draft.pick.profileId);
   const model = choices ? activeModel(choices, draft.pick.model ? { model: draft.pick.model } : {}) : undefined;
   const modelChoices = visibleModelGroups(
     draftProfiles.map((p) => ({ profileId: p.id, label: p.label, models: (p.id === draft.pick.profileId ? choices : draftChoices.get(p.id))?.models ?? [], loading: p.id !== draft.pick.profileId && !draftChoices.has(p.id) })),
@@ -168,6 +172,7 @@ export function NewTaskPage({ link, workspaces, topics, tasks, sessions = [], pr
   });
 
   const where = `${draft.projectId ? `在 ${projects.find((w) => w.id === draft.projectId)?.name ?? "?"} 里运行` : "不指定项目：在公共目录里运行"}${topic ? ` · 放进「${topic.title}」` : ""}`;
+  const projectName = projects.find((w) => w.id === draft.projectId)?.name;
 
   async function submit(file: boolean) {
     if (busy) return;
@@ -246,23 +251,16 @@ export function NewTaskPage({ link, workspaces, topics, tasks, sessions = [], pr
 
   return (
     <section className="draft-page" aria-label="新聊天">
-      <div className="page-head">
+      <div className="draft-navigation">
         <BackButton label={backLabel} onClick={onBack} />
-        <span className="page-crumb">/ 新聊天</span>
-        <span className="spacer" />
-        <span className="page-crumb">草稿自动保存，离开也不会丢</span>
       </div>
       <div className="draft-wrap">
         <div className="draft">
-          <div className="draft-ask-row">
-            <h1 className="draft-ask">今天想做些什么？</h1>
-            {false && !remoteMode && subscription && (
-              <button type="button" className="btn-ghost small draft-resume-btn" onClick={() => setPickingResume(true)} title="把终端或 Claude 桌面版里开的 Claude 会话接过来，在这里接着做" data-testid="draft-resume-open">
-                接续已有会话…
-              </button>
-            )}
-            {remoteShown && (
-              <span className="perm draft-side" role="group" aria-label="在哪台电脑上" data-testid="draft-side">
+          <DraftWelcome link={link} />
+          <div className="draft-entry">
+          <div className="draft-context">
+            {remoteShown ? (
+              <span className="perm" role="group" aria-label="在哪台电脑上" data-testid="draft-side">
                 <button type="button" aria-pressed={!remoteMode} onClick={() => setSide("here")}>
                   在这台电脑上
                 </button>
@@ -270,13 +268,29 @@ export function NewTaskPage({ link, workspaces, topics, tasks, sessions = [], pr
                   在别的设备上
                 </button>
               </span>
+            ) : (
+              <span className="draft-device">
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 11V4h10v7M2 11h12l1 2H1z" /></svg>
+                此计算机
+              </span>
+            )}
+            {!remoteMode && <div className="draft-project-control">
+              <button type="button" className="compact-choice" aria-label="选择项目" aria-haspopup="dialog" aria-expanded={projectPicker} title={projectName} onClick={() => setProjectPicker(true)}>
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 5V4h5l1.5 2H14v7H2z" /></svg>
+                <span className="draft-project-name">{projectName ?? "选择项目"}</span><span aria-hidden="true">⌄</span>
+              </button>
+              <button type="button" className="compact-choice draft-project-add" disabled={busy} onClick={() => void addProject()}><span aria-hidden="true">+</span> 添加项目</button>
+            </div>}
+            {false && !remoteMode && subscription && (
+              <button type="button" className="btn-ghost small draft-resume-btn" onClick={() => setPickingResume(true)} title="把终端或 Claude 桌面版里开的 Claude 会话接过来，在这里接着做" data-testid="draft-resume-open">
+                接续已有会话…
+              </button>
             )}
           </div>
-          <p className="draft-lede">
-            {remoteMode ? "任务建在你的另一台电脑上，会话在那边跑、用那边的模型账号；能选什么、要不要那边点同意，由它的「远程设置」定。" : "写下第一句话就能开始。项目、模型和思考强度都在下面，点一下就换。"}
-          </p>
 
           {remoteMode ? (
+            <>
+            <p className="draft-remote-lede">任务建在你的另一台电脑上，会话使用那台电脑的模型账号和远程设置。</p>
             <RemoteDraft
               link={link}
               remote={remote}
@@ -287,13 +301,9 @@ export function NewTaskPage({ link, workspaces, topics, tasks, sessions = [], pr
               onDone={() => reset({ projectId: draft.projectId, topicId: draft.topicId })}
               onOpenTask={(taskId, sessionId) => onOpenRemote?.(taskId, sessionId)}
             />
+            </>
           ) : (
           <>
-          <div className="draft-where"><div className="draft-project-control">
-            <button type="button" className="compact-choice" aria-label="选择项目" aria-haspopup="dialog" onClick={() => setProjectPicker(true)}>⌑ {projects.find((w) => w.id === draft.projectId)?.name ?? "选择项目"} <span>⌄</span></button>
-            <button type="button" className="btn-ghost small" disabled={busy} onClick={() => void addProject()}>+ 添加项目</button>
-          </div></div>
-
           {resume && (
             <div className="draft-resume" data-testid="draft-resume">
               <div className="draft-resume-head">
@@ -349,7 +359,7 @@ export function NewTaskPage({ link, workspaces, topics, tasks, sessions = [], pr
               value={draft.text}
               rows={3}
               aria-label="第一句话"
-              placeholder={draft.asGoal ? "写下希望 Codex 持续完成的目标，发送后开始" : "向 WorkStudio 提问，输入 # 使用预设任务，@ 引用项目或文件"}
+              placeholder={draft.asGoal ? "写下希望 Codex 持续完成的目标，发送后开始" : "向合流工作台提问，输入 # 使用预设任务，@ 引用项目或文件"}
               onChange={(e) => {
                 update({ text: e.target.value });
                 mentions.track(e.target);
@@ -392,8 +402,14 @@ export function NewTaskPage({ link, workspaces, topics, tasks, sessions = [], pr
                   e.currentTarget.value = "";
                 }}
               />
-              {choices && <PermissionPicker permissions={choices.permissions} value={draft.options.permission ?? choices.defaultPermission} disabled={busy} onPick={(permission) => update({ options: { ...draft.options, permission } })} />}
-              <ComposerModelPicker profileId={draft.pick.profileId} groups={modelChoices.groups} hidden={modelChoices.hidden} onProfileModel={(profileId, id) => { const m = (profileId === draft.pick.profileId ? choices : draftChoices.get(profileId))?.models.find((m) => m.id === id); const cross = profileId !== draft.pick.profileId; update({ pick: { profileId, model: m?.isDefault ? null : id }, options: { ...draft.options, effort: draft.options.effort && m?.efforts.includes(draft.options.effort) ? draft.options.effort : undefined, permission: cross ? undefined : draft.options.permission, fast: cross ? false : draft.options.fast } }); setModelPopup(false); }} models={choices?.models ?? []} model={model} label={pickLabel(profiles.find((p) => p.id === draft.pick.profileId), model?.id ?? draft.pick.model, choices?.models).main} effort={draft.options.effort} fast={draft.options.fast} disabled={busy || !choices} fastUsage={<FastUsageHint link={link} profileId={draft.pick.profileId} />} open={modelPopup} onOpen={setModelPopup} onModel={(id) => { const m = choices?.models.find((m) => m.id === id); update({ pick: { ...draft.pick, model: m?.isDefault ? null : id }, options: { ...draft.options, effort: draft.options.effort && m?.efforts.includes(draft.options.effort) ? draft.options.effort : undefined } }); setModelPopup(false); }} onEffort={(effort) => update({ options: { ...draft.options, effort: effort ?? undefined } })} onFast={(fast) => update({ options: { ...draft.options, fast } })} footer={<button type="button" className="composer-other-accounts" onClick={() => { setModelPopup(false); setDrawer(true); }}>更多账号与模型 ›</button>} />
+              {choices && <PermissionPicker permissions={choices.permissions} value={draft.options.permission ?? choices.defaultPermission} planning={!!choices.geminiPlanning && draft.options.plan === true && draft.options.permission !== "plan"} disabled={busy} onPick={(permission) => update({ options: { ...draft.options, permission } })} />}
+              <ComposerModelPicker profileId={draft.pick.profileId} groups={modelChoices.groups} hidden={modelChoices.hidden}
+                onProfileModel={(profileId, model) => { update({ pick: { profileId, model } }); setModelPopup(false); }}
+                models={choices?.models ?? []} model={model} label={pickLabel(profiles.find((p) => p.id === draft.pick.profileId), model?.id ?? draft.pick.model, choices?.models).main}
+                effort={draft.options.effort} fast={draft.options.fast} disabled={busy || !choices} fastUsage={<FastUsageHint link={link} profileId={draft.pick.profileId} />} open={modelPopup} onOpen={setModelPopup}
+                orchestrator={draft.options.orchestrator} onOrchestrator={(orchestrator) => { update({ options: { ...draft.options, orchestrator: orchestrator ?? undefined } }); setModelPopup(false); }}
+                onModel={(model) => { update({ pick: { ...draft.pick, model } }); setModelPopup(false); }} onEffort={(effort) => update({ options: { ...draft.options, effort: effort ?? undefined } })} onFast={(fast) => update({ options: { ...draft.options, fast } })}
+                footer={<button type="button" className="composer-other-accounts" onClick={() => { setModelPopup(false); setDrawer(true); }}>更多账号与模型 ›</button>} />
               <button type="button" className="btn-primary draft-send" aria-label="发送并开始新聊天" title="发送" onClick={() => void submit(false)} disabled={busy || !draft.pick.profileId || !draft.text.trim() && attach.empty} data-testid="draft-start">{busy ? "…" : "↑"}</button>
             </div>
             {drawer && <div className="draft-account-picker"><button type="button" className="link-btn" onClick={() => setDrawer(false)}>收起账号列表</button><ModelRow link={link} profiles={profiles} pick={draft.pick} onPick={(pick) => { update({ pick }); setDrawer(false); }} drawer /></div>}
@@ -418,6 +434,7 @@ export function NewTaskPage({ link, workspaces, topics, tasks, sessions = [], pr
           )}
           </>
           )}
+          </div>
         </div>
       </div>
       {projectPicker && <ChoicePicker noun="项目" choices={rows.projectChoices} selected={draft.projectId} noneLabel="不指定项目" onPick={(id) => { rows.pickProject(id); setProjectPicker(false); }} onClose={() => setProjectPicker(false)} />}

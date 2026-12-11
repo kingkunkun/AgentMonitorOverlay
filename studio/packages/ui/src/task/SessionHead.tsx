@@ -19,8 +19,7 @@ const WRITER = {
 } as const;
 
 /**
- * The session's name and model, who writes to it, and its actions: 追踪, 分支, 归档, and ⋯ (VS Code, 资源管理器, 在终端打开,
- * 书签, 绑定到待办).
+ * The session's name and model, who writes to it, and the ⋯ menu for session actions.
  */
 export function SessionHead({
   link,
@@ -122,34 +121,6 @@ ${dir}` : ""}` : `在公共目录里运行${dir ? `：${dir}` : ""}`} data-testi
         </span>
       )}
       <span className="spacer" />
-      {/* 追踪 (2026-11-03, 问题 #15): the same as 置顶 in Focus — the task stays on top there; the button shows whether it
-          is. VS Code, 资源管理器 and 在终端打开 went into ⋯ to make room (the user's call, same issue). */}
-      {onTrack && (
-        <button
-          type="button"
-          className={tracked ? "bar-btn labeled track on" : "bar-btn labeled track"}
-          aria-pressed={!!tracked}
-          aria-label="在 Focus 中置顶"
-          title={tracked ? "Focus：当前聊天已置顶，点击取消" : "Focus：将当前聊天置顶到悬浮窗"}
-          onClick={onTrack}
-          data-testid="session-track"
-        >
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <circle cx="8" cy="8" r="5.6" />
-            <circle cx="8" cy="8" r="2.1" className={tracked ? "dot on" : "dot"} />
-            <path d="M8 .9v2.2M8 12.9v2.2M.9 8h2.2M12.9 8h2.2" />
-          </svg>
-          <span className="bar-label">Focus</span>
-        </button>
-      )}
-      {/* 归档 out of ⋯ (2026-10-28; 分支 went into ⋯ 2026-11-10); an archived session is restored from its banner below. */}
-      {/* A remote task's session is archived on its own computer too (2026-10-30). */}
-      {!session.archivedAt && (
-        <button type="button" className="bar-btn labeled soft-danger" aria-label="归档会话" title="归档会话：变成只读，从它开出的分支一起归档；之后可以恢复" disabled={busy} onClick={onArchive} data-testid="session-archive">
-          <ArchiveIcon />
-          <span className="bar-label">归档</span>
-        </button>
-      )}
       <button
         type="button"
         className="bar-btn"
@@ -234,6 +205,17 @@ ${dir}` : ""}` : `在公共目录里运行${dir ? `：${dir}` : ""}`} data-testi
           {onCopyRef && (
             <button type="button" role="menuitem" title="复制一行「Studio 会话「名」 studio:设备号:会话id（任务 …）」，贴给 AI 或别人，让对方知道说的是哪个会话" onClick={pick(onCopyRef)} data-testid="session-copy-ref">
               复制会话引用
+            </button>
+          )}
+          {(onTrack || !session.archivedAt) && <div className="menu-sep" role="separator" />}
+          {onTrack && (
+            <button type="button" role="menuitemcheckbox" aria-checked={!!tracked} onClick={pick(onTrack)} data-testid="session-track">
+              在 Focus 中置顶
+            </button>
+          )}
+          {!session.archivedAt && (
+            <button type="button" role="menuitem" className="menu-danger" title="归档会话：变成只读，从它开出的分支一起归档；之后可以恢复" disabled={busy} onClick={pick(onArchive)} data-testid="session-archive">
+              归档会话
             </button>
           )}
         </PopMenu>

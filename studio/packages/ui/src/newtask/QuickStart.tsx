@@ -9,6 +9,7 @@ import { samePick } from "../lib/recents.js";
 import { EffortBars, FastToggle } from "../chat/pickers.js";
 import { MentionList, useComposerMentions } from "../attach/useMentions.js";
 import { submitDraft, useTaskDraft } from "./draft.js";
+import { supportedChatSetup } from "./defaults.js";
 import { ModelRow, tilePicks } from "./ModelRow.js";
 import { ChoicePicker } from "./ChoiceRow.js";
 import { GROUP_HEADINGS } from "./choices.js";
@@ -43,14 +44,15 @@ export function QuickStart({
   onExpand(): void;
   onCreated(task: Task, session: Session | null): void;
 }) {
-  const { draft, update, reset } = useTaskDraft(profiles);
+  const { draft: savedDraft, update, reset } = useTaskDraft(profiles);
+  const { choices } = useProfileChoices(link, savedDraft.pick.profileId);
+  const draft = { ...savedDraft, ...supportedChatSetup(savedDraft.pick, savedDraft.options, choices, profiles.find((p) => p.id === savedDraft.pick.profileId)?.runtime) };
   const rows = useDraftChoices({ draft, update, workspaces, topics, tasks });
   const topicsOn = useTopicsVisible();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [picking, setPicking] = useState<"topic" | "project" | null>(null);
   const input = useRef<HTMLInputElement>(null);
-  const { choices } = useProfileChoices(link, draft.pick.profileId);
   const hiddenModels = useSettings(link)?.hiddenModels;
   const model = choices ? activeModel(choices, draft.pick.model ? { model: draft.pick.model } : {}) : undefined;
   // No files here (the bar has no place for them): projects, tasks and their sessions.

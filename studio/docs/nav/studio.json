@@ -595,14 +595,15 @@
     {
       "id": "studio.settingsMisc",
       "label": "设置里的维护、统计、数据管理",
-      "aliases": ["维护终端", "MaintenanceFeature", "统计", "StatsFeature", "数据管理", "DataFeature", "彻底删除"],
+      "aliases": ["维护终端", "MaintenanceFeature", "统计", "StatsFeature", "Antigravity Token", "Gemini 用量", "数据管理", "DataFeature", "彻底删除"],
       "category": "host",
-      "purpose": "设置 → 维护（在源码目录开用户自己的 claude / codex 终端）、统计（本机 WorkStudio、Codex 原生索引、Claude Code 数字回执与 /stats 缓存去重，每 30 分钟更新，与多设备账号额度分开）、数据管理（只删已归档的及其专属数据）。",
+      "purpose": "设置 → 维护（在源码目录开用户自己的 claude / codex 终端）、统计（本机 AG、Codex 原生索引、Claude Code 回执和 Antigravity 的 Gemini 请求去重，每 30 分钟更新，已采集的 Gemini 用量不随换号清零，与多设备账号额度分开）、数据管理（只删已归档的及其专属数据）。",
       "anchors": [
         { "label": "维护", "path": "studio/packages/host/src/features/maintenance/service.ts", "anchor": "export class MaintenanceFeature" },
         { "label": "统计", "path": "studio/packages/host/src/features/stats/service.ts", "anchor": "export class StatsFeature" },
         { "label": "本机计量来源", "path": "studio/packages/host/src/features/stats/meters.ts", "anchor": "export async function codexMeters" },
         { "label": "本机计数去重", "path": "studio/packages/host/src/features/stats/ledger.ts", "anchor": "export function reconcileCodex" },
+        { "label": "Antigravity IDE / CLI 的本机 Gemini 回执", "path": "studio/packages/host/src/features/stats/antigravity-meter.ts", "anchor": "export async function readAntigravityMeter" },
         { "label": "数据管理", "path": "studio/packages/host/src/features/datamgmt/service.ts", "anchor": "export class DataFeature" },
         { "label": "统计页", "path": "studio/packages/ui/src/settings/StatsPage.tsx" }
       ],
@@ -670,8 +671,23 @@
         { "label": "自动压缩", "path": "studio/packages/host/src/runtime/compact.ts" },
         { "label": "agent 命令的环境", "path": "studio/packages/host/src/runtime/agent-env.ts" }
       ],
-      "related": ["runtime.claude", "runtime.codex", "runtime.dsh", "runtime.gemini", "studio.sessions"],
+      "related": ["runtime.claude", "runtime.codex", "runtime.dsh", "runtime.gemini", "runtime.cage", "studio.sessions"],
       "next": ["studio/plans/host-structure.md"]
+    },
+    {
+      "id": "runtime.cage",
+      "label": "Cage runtime（隔离调用 Cage 内置 Claude Code）",
+      "aliases": ["Cage", "CageRuntime", "cage-claude", "Claude-Cage", "防封", "Cage统计"],
+      "category": "runtime",
+      "purpose": "通过 D:\\Cage\\resources\\cage.exe 指挥 Cage 虚拟机内的 Claude Code 干活：最小环境变量白名单隔离 Windows 的 Claude/语言/时区/网络信息，零触碰 Cage 凭据与账号，并把 Cage 内全部 Claude Code 的脱敏纯数字 Token 用量合并计入设置 → 统计的 Claude。",
+      "anchors": [
+        { "label": "CageRuntime", "path": "studio/packages/host/src/runtime/cage/cage-runtime.ts", "anchor": "export class CageRuntime" },
+        { "label": "环境隔离白名单", "path": "studio/packages/host/src/runtime/cage/cage-env.ts", "anchor": "export function buildCageEnv" },
+        { "label": "流式解析", "path": "studio/packages/host/src/runtime/cage/cage-stream.ts", "anchor": "export class CageTurnStream" },
+        { "label": "Cage全量Token汇总", "path": "studio/packages/host/src/runtime/cage/cage-external-stats.ts", "anchor": "export async function syncCageExternalStats" }
+      ],
+      "related": ["runtime.common", "studio.sessions", "studio.settingsMisc"],
+      "next": ["studio/plans/cage-claude-chat.md"]
     },
     {
       "id": "runtime.claude",
@@ -729,16 +745,17 @@
     {
       "id": "runtime.gemini",
       "label": "Gemini CLI 渠道与运行时",
-      "aliases": ["Gemini", "Gemini CLI", "Google 登录", "GeminiRuntime"],
+      "aliases": ["Gemini", "Gemini CLI", "Antigravity", "Google 登录", "GeminiRuntime"],
       "category": "runtime",
       "purpose": "通过 Gemini CLI 已登录的 Google 账号发起对话，使用 ACP 的模型清单、模型切换、用量回执和工具审批。只接续 WorkStudio 自己建立的会话。",
       "anchors": [
         { "label": "GeminiRuntime", "path": "studio/packages/host/src/runtime/gemini/gemini-runtime.ts", "anchor": "export class GeminiRuntime" },
         { "label": "CLI 探测", "path": "studio/packages/host/src/runtime/gemini/install.ts", "anchor": "export function findGemini" },
-        { "label": "设置中的登录与检测", "path": "studio/packages/ui/src/settings/GeminiSection.tsx", "anchor": "export function GeminiSection" }
+        { "label": "设置中的登录、检测及终端策略", "path": "studio/packages/ui/src/settings/GeminiSection.tsx", "anchor": "export function GeminiSection" },
+        { "label": "终端执行策略和只读白名单", "path": "studio/packages/host/src/runtime/gemini/terminal-policy.ts", "anchor": "export function autoApproveGeminiTerminal" }
       ],
       "related": ["runtime.common", "studio.channels", "studio.sessions"],
-      "next": ["studio/packages/host/src/runtime/gemini/gemini-runtime.test.ts"]
+      "next": ["studio/packages/host/src/runtime/gemini/gemini-runtime.test.ts", "studio/packages/ui/src/chat/OrchestratorEditor.tsx"]
     },
     {
       "id": "app.shell",
@@ -759,7 +776,7 @@
     },
     {
       "id": "ui.shell",
-      "label": "Studio 界面骨架和读 Host 数据",
+      "label": "合流工作台的标题栏、界面骨架和读 Host 数据",
       "aliases": ["ui", "App.tsx", "VIEWS", "useLiveResource", "HostLink", "client.ts", "Modal", "界面"],
       "category": "ui",
       "purpose": "所有窗口的 React 界面（ui 包，Vite 构建）：视图表 VIEWS、读 Host 数据的统一做法（host/live.ts 的 useLiveResource，事件推来再更新）、按路由键有类型的 call()、公共控件（lib/Modal 等）。",
@@ -828,7 +845,7 @@
       "label": "Focus 窗口（浮窗）",
       "aliases": ["Focus", "FocusApp", "置顶", "pin", "机器人", "bot", "等你", "桌宠", "活动提醒", "休息", "15分钟"],
       "category": "ui",
-      "purpose": "常驻的小浮窗：运行、审批和置顶任务；旧桌宠已关闭。另有每15分钟的独立本地活动提醒，可在界面设置关闭和预览。",
+      "purpose": "常驻的小浮窗：运行、审批和置顶任务；旧桌宠已关闭。另有每15分钟的独立活动提醒，轮换本地蜡笔小新图片和活动、喝水、休息文案，可在界面设置关闭和预览。",
       "anchors": [
         { "label": "Focus 界面", "path": "studio/packages/ui/src/focus/FocusApp.tsx", "anchor": "export function FocusApp" },
         { "label": "活动提醒", "path": "studio/packages/app/src/break-reminder.ts", "anchor": "export function setupBreakReminder" },

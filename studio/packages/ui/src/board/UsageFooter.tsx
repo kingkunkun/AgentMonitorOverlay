@@ -5,7 +5,7 @@ import { call, HostApiError, type HostLink } from "../host/client.js";
 import { IconClock } from "../chat/icons.js";
 import { useSettings } from "../settings/useSettings.js";
 import { useProfiles } from "../lib/balance.js";
-import { quotaOf, shownWindows } from "../lib/quota.js";
+import { quotaLabel, quotaOf, shownWindows, supportsQuotaFooter } from "../lib/quota.js";
 import { useDeviceTokens } from "../settings/useDeviceTokens.js";
 import { fmtTokens } from "../settings/statsData.js";
 import { OPEN_SETTINGS_EVENT } from "../mcp/shared.js";
@@ -15,7 +15,7 @@ import { useDeviceTokenVisible } from "../lib/deviceTokenVisible.js";
 // Bottom of the left column: whether the Host runs and how much of the Claude subscription is used. One line folded
 // (the highest use of the account in use); click for every window with what is left and when it resets.
 
-// 左下角显示 Claude 和 Gemini；GPT 订阅及其他渠道在额度页查看。
+// 左下角显示 Codex 个人、Gemini 和已登录的 Claude 订阅。
 // 本机总 Token 的数值默认是 ***，设置 → 界面 里打开后才显示。
 
 // Claude 多账号 (2026-11-03, the user): the Claude subscription shows one entry per account, each with 切换 (refused
@@ -29,7 +29,7 @@ const REFRESH_MS = 5 * 60_000;
 
 function readSavedUsage(): AccountUsage[] {
   const v = readStoredJson(STORED_KEY);
-  return Array.isArray(v) ? (v as AccountUsage[]) : [];
+  return Array.isArray(v) ? (v as AccountUsage[]).filter((u) => Array.isArray(u?.windows) && u.windows.length > 0) : [];
 }
 
 /** Time until a reset, to the minute: "34m", "1h 34m", "3d 2h 5m"; "已重置" once past. */
@@ -79,13 +79,10 @@ export function UsageFooter({ link, live, sessions = [] }: { link: HostLink; liv
   const tokenOn = useDeviceTokenVisible();
   const settings = useSettings(link);
   const profiles = useProfiles(link);
-  const isClaude = (id: string) => {
-    const p = profiles?.find((x) => x.id === id);
-    return p ? p.runtime === "claude" : id.startsWith("claude");
-  };
-  const shown = usage.filter((u) => (isClaude(u.profileId) || u.profileId === "gemini-antigravity") && quotaOf(settings, u.profileId).footer).map((u) => ({ ...u, windows: shownWindows(settings, u) }));
-  const geminiIds = new Set(profiles?.filter((p) => p.runtime === "gemini").map((p) => p.id));
-  const geminiDays = device.stats?.days.filter((d) => d.source === "studio" && geminiIds.has(d.profileId)) ?? [];
+  const shown = usage.filter((u) => supportsQuotaFooter(u.profileId, profiles?.find((p) => p.id === u.profileId)?.runtime) && quotaOf(settings, u.profileId).footer)
+    .map((u) => ({ ...u, label: quotaLabel(u.profileId, u.label), windows: shownWindows(settings, u) }));
+  const geminiIds = new Set(device.stats?.models.filter((m) => m.runtime === "gemini").map((m) => m.profileId));
+  const geminiDays = device.stats?.days.filter((d) => d.source === "gemini-antigravity" || geminiIds.has(d.profileId)) ?? [];
   const geminiTokens = geminiDays.reduce((sum, d) => sum + d.input + d.cached + d.output + d.unclassified, 0);
   const accounts = shown.filter((u) => u.account);
   const [switching, setSwitching] = useState<string | null>(null);
@@ -168,8 +165,8 @@ export function UsageFooter({ link, live, sessions = [] }: { link: HostLink; liv
               />
             ) : (
               <UsageAccount key={keyOf(u)} usage={u} now={now}>
-                {u.profileId === "gemini-antigravity" && <div className="usage-win-line" data-testid="gemini-token-usage" title="WorkStudio 内已记录的 Token，不代表 Google 账号额度。">
-                  <span>WorkStudio Token</span><b className="usage-left">{geminiDays.length ? (tokenOn ? fmtTokens(geminiTokens) : "***") : device.error ?? (device.stats ? "暂无记录" : "读取中…")}</b>
+                {u.profileId === "gemini-antigravity" && <div className="usage-win-line" data-testid="gemini-token-usage" title="AG 与本机 Antigravity 已记录的 Gemini Token，含换号前保存的用量；与 Google 账号额度分开。">
+                  <span>本机 Gemini Token</span><b className="usage-left">{geminiDays.length ? (tokenOn ? fmtTokens(geminiTokens) : "***") : device.error ?? (device.stats ? "暂无记录" : "读取中…")}</b>
                 </div>}
               </UsageAccount>
             ),

@@ -3,7 +3,7 @@ import { BOOKMARKS_ENABLED, PREVIEW_IMAGE_TYPES, remoteFileKind, type FileDiff }
 import { copyText, HostApiError, type HostLink } from "../host/client.js";
 import { ActionMenu } from "../lib/ActionMenu.js";
 import { MarkdownFileLinks } from "../lib/markdown.js";
-import { isWebPage, openInApps, openInDefault, openInEditor, rawFileUrl, revealInExplorer, type FileRef } from "../lib/openin.js";
+import { isWebPage, openIn, openInApps, openInDefault, openInEditor, rawFileUrl, revealInExplorer, type FileRef } from "../lib/openin.js";
 import { canCopyImages, copyImage, saveFileAs } from "../lib/saveFile.js";
 import { openReview } from "../gitreview/open.js";
 import { markOrShow } from "../marks/open.js";
@@ -128,21 +128,23 @@ export function viewRemoteFile(t: PreviewTarget, taskId: string, sessionId: stri
   });
 }
 
-/** Whether this machine has VS Code (false until known). */
-export function useVsCode(link: HostLink): boolean {
-  const [vscode, setVscode] = useState(false);
+function useLocalEditors(link: HostLink) {
+  const [editors, setEditors] = useState({ vscode: false, antigravity: false });
   useEffect(() => {
     if (!link.url) return;
     let live = true;
     openInApps(link)
-      .then((a) => live && setVscode(a.vscode))
+      .then((a) => live && setEditors(a))
       .catch(() => undefined);
     return () => {
       live = false;
     };
   }, [link]);
-  return vscode;
+  return editors;
 }
+
+/** Whether this machine has VS Code (false until known). */
+export const useVsCode = (link: HostLink): boolean => useLocalEditors(link).vscode;
 
 export function FileLinks({
   link,
@@ -167,7 +169,7 @@ export function FileLinks({
   remoteTask?: string;
   children: ReactNode;
 }) {
-  const vscode = useVsCode(link);
+  const { vscode, antigravity } = useLocalEditors(link);
   const [menu, setMenu] = useState<Menu>(null);
   const remote = useMemo<FileLinksValue | null>(() => {
     if (!remoteTask) return null;
@@ -256,6 +258,7 @@ export function FileLinks({
                 run: () => reviewIn && openReview({ workspaceId: reviewIn, ...(sessionId ? { sessionId } : {}), file: t.file.path }),
               },
               vscode && { label: "用 VS Code 打开", key: "V", title: "Ctrl+单击文件名也是这样打开", run: () => void openInEditor(link, t.file, t.line, t.column).catch(fail) },
+              antigravity && { label: "用 Antigravity 打开", key: "A", run: () => void openIn(link, t.file, "antigravity", t.line, t.column).catch(fail) },
               isWebPage(t.file.path) && { label: "用浏览器打开", key: "W", title: "在系统默认浏览器里打开", run: () => browse(t) },
             ],
             [{ label: "在资源管理器中显示", key: "E", run: () => void revealInExplorer(link, t.file).catch(fail) }],

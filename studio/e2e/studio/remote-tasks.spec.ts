@@ -142,7 +142,8 @@ test("A grants a task; B works in it, sees approvals A's Focus leaves to it, rid
   const card = b.page.getByTestId("task-card").filter({ hasText: "远程一起做的任务" });
   await expect(card).toHaveAttribute("data-remote", "online", { timeout: 30_000 });
   // 2026-11-09 (the user: 远程操控时要求能看到 task 属于哪个 project): and in which of its projects.
-  await expect(card.getByTestId("card-remote")).toHaveText("远程在 A 台式机 上· 游戏客户端");
+  await expect(card.getByTestId("card-folder")).toHaveText("远程游戏客户端");
+  await expect(card.getByTestId("card-folder")).toHaveAttribute("title", "在 A 台式机 上运行");
   await screenshot(b.app, "studio", "remote-b-board", b.page);
   // 2026-11-04: the reply A's session ended with before the grant is not 完成待审核 in B's Focus (B never opened it).
   const bFocus = await turnOnFocus(b.page, b.app);
@@ -206,6 +207,7 @@ test("A grants a task; B works in it, sees approvals A's Focus leaves to it, rid
   await expect(b.page.getByTestId("thread-head")).toContainText("B 起的会话名");
   await expect(a.page.getByTestId("thread-head")).toContainText("B 起的会话名", { timeout: 30_000 });
   // 归档 from B too: archived on A, restored from B's banner.
+  await b.page.getByTestId("session-more").click();
   await b.page.getByTestId("session-archive").click();
   await expect(a.page.getByTestId("session-archived-banner")).toBeVisible({ timeout: 30_000 });
   await expect(b.page.getByTestId("session-archived-banner")).toBeVisible();
@@ -291,6 +293,6 @@ test("A grants a task; B works in it, sees approvals A's Focus leaves to it, rid
   await openTaskMenu(b.page);
   await b.page.getByTestId("task-archive").click();
   await expect(b.page.getByTestId("task-card").filter({ hasText: "远程一起做的任务" })).toHaveCount(0);
-  await expect(b.page.getByTestId("column-doing")).toBeVisible();
+  await expect(b.page.getByTestId("board-timeline")).toBeVisible();
   expect((await a.api<{ tasks: Task[] }>("GET", "/api/state")).tasks.find((t) => t.id === task.id)?.archivedAt).toBeNull();
 });

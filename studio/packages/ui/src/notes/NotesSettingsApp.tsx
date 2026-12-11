@@ -1,16 +1,15 @@
 import { useCallback, useEffect, useState, type KeyboardEvent } from "react";
-import { DEFAULT_SCRATCHPAD_SHORTCUT, SCRATCHPAD_MAX_PAGES, TODO_KEEP_CHOICES, type TodoView } from "@amo-studio/protocol";
+import { DEFAULT_SCRATCHPAD_SHORTCUT, TODO_KEEP_CHOICES, type TodoView } from "@amo-studio/protocol";
 import { HostApiError, type HostLink, type NotesAbout } from "../host/client.js";
 import { onHostEvent } from "../host/events.js";
 import { useHostState } from "../host/useHostState.js";
 import { ScratchpadIcon } from "../scratchpad/ScratchpadApp.js";
 import { shortcutFromKey, shortcutLabel } from "../scratchpad/logic.js";
-import { useScratchpad } from "../scratchpad/useScratchpad.js";
 import { openPlatform, todoView } from "../todo/api.js";
 import { formatBytes } from "../lib/bytes.js";
 import { notesCall, type NotesInfo } from "./api.js";
 
-// 便签设置 (2026-10-23): the 便签 program's own settings window, opened from its tray menu. The shortcut, the page count
+// 记录设置 (2026-10-23): the 便签 program's own settings window, opened from its tray menu. The shortcut, the page count
 // and 复制's line breaks (as 设置 → 便签 had them in Studio), starting with Windows, the work folder (where it is, what
 // it takes, moving it, clearing its cache) and where the settings file is. 2026-11-01 (the user): its version in the title
 // row, and 待办 (使用待办, on unless turned off; the account; 已完成保留).
@@ -50,11 +49,11 @@ export function NotesSettingsApp() {
       <header className="pad-head">
         <span className="pad-name">
           <ScratchpadIcon />
-          便签设置
+          记录设置
         </span>
         <span className="spacer" />
         {about && (
-          <span className="ns-version" data-testid="ns-version" title={about.viaStudio ? `没有单独安装，随 WorkStudio ${about.viaStudio} 运行` : undefined}>
+          <span className="ns-version" data-testid="ns-version" title={about.viaStudio ? `没有单独安装，随 合流工作台 ${about.viaStudio} 运行` : undefined}>
             {about.version ? `版本 ${about.version}` : "版本读不到"}
             {about.dev ? " · 开发版" : about.viaStudio ? " · 随 Studio" : ""}
           </span>
@@ -104,13 +103,12 @@ function Settings({ link }: { link: HostLink }) {
 
   if (!info) return <div className="pad-empty">{error ?? "正在读取…"}</div>;
   const s = info.settings;
-  const total = info.usage.pages + info.usage.images + info.usage.cache;
+  const total = info.usage.pages + info.usage.images + (info.usage.files ?? 0) + info.usage.cache;
 
   return (
     <div className="ns-body">
       <ShortcutSection info={info} busy={busy} onSave={(shortcut) => void patch({ shortcut })} />
       <TodoSection link={link} info={info} busy={busy} onPatch={(body) => void patch(body)} />
-      <PagesSection link={link} />
 
       <section className="ns-section" aria-label="界面大小">
         <h2 className="ns-heading">界面大小</h2>
@@ -121,7 +119,7 @@ function Settings({ link }: { link: HostLink }) {
             </button>
           ))}
         </div>
-        <p className="ns-hint">便签自己的文字和按钮大小，和 WorkStudio 的界面大小分开设。</p>
+        <p className="ns-hint">记录窗口的文字和按钮大小，和 合流工作台 的界面大小分开设。</p>
       </section>
 
       <section className="ns-section" aria-label="主题">
@@ -133,7 +131,7 @@ function Settings({ link }: { link: HostLink }) {
             </button>
           ))}
         </div>
-        <p className="ns-hint">便签、它的设置和托盘菜单都跟着变，和 WorkStudio 的主题分开设。</p>
+        <p className="ns-hint">工作台运行时，「记录」跟随它的配色；单独使用时应用这里的设置。</p>
       </section>
 
       <section className="ns-section" aria-label="复制时的换行">
@@ -152,7 +150,7 @@ function Settings({ link }: { link: HostLink }) {
         <h2 className="ns-heading">启动</h2>
         <label className="ns-check">
           <input type="checkbox" checked={s.openAtLogin} disabled={busy} onChange={(e) => void patch({ openAtLogin: e.target.checked })} data-testid="ns-login" />
-          开机时启动便签
+          开机时启动记录
         </label>
         <p className="ns-hint">只在托盘里待着，不弹出窗口；按快捷键或点托盘图标呼出。</p>
       </section>
@@ -180,14 +178,14 @@ function Settings({ link }: { link: HostLink }) {
             打开
           </button>
         </div>
-        <p className="ns-hint">便签的每页内容和粘贴的图片都存在这里。默认在你的用户目录；换到别处时可以一键把现有内容迁移过去。</p>
+        <p className="ns-hint">记录、图片和文件附件都存在这里。换工作文件夹时可以一起迁移。</p>
         <div className="ns-usage">
           <div className="ns-usage-text">
             <span>
               共占用 <strong data-testid="ns-total">{formatBytes(total)}</strong>
             </span>
             <span className="ns-hint">
-              便签内容 {formatBytes(info.usage.pages)} · 图片 {formatBytes(info.usage.images)} · 缓存 <span data-testid="ns-cache">{formatBytes(info.usage.cache)}</span>
+              记录内容 {formatBytes(info.usage.pages)} · 图片 {formatBytes(info.usage.images)} · 文件 {formatBytes(info.usage.files ?? 0)} · 缓存 <span data-testid="ns-cache">{formatBytes(info.usage.cache)}</span>
             </span>
           </div>
           <button type="button" className="btn-ghost small dim" title={info.cacheDir} onClick={() => open("cache")}>
@@ -210,7 +208,7 @@ function Settings({ link }: { link: HostLink }) {
           </button>
         </div>
         <p className="ns-hint">
-          {freed !== null ? `清理了 ${formatBytes(freed)}。` : ""}缓存是已经不在任何一页里的图片（删掉的、清空页面时留下的）和临时文件。清理不会动现有的便签和图片。
+          {freed !== null ? `清理了 ${formatBytes(freed)}。` : ""}缓存包括未关联到记录或旧便签的附件和临时文件。
         </p>
       </section>
 
@@ -279,7 +277,7 @@ function ShortcutSection({ info, busy, onSave }: { info: NotesInfo; busy: boolea
     ? { text: "需要 Ctrl、Alt 或 Win 加一个键，或者单独的 F1–F24", alert: true }
     : status.error
       ? { text: status.error, alert: true }
-      : { text: status.active ? `已生效：${shortcutLabel(status.active)}` : "快捷键已关闭，可以点托盘图标打开便签。", alert: false };
+      : { text: status.active ? `已生效：${shortcutLabel(status.active)}` : "快捷键已关闭，可以点托盘图标打开记录。", alert: false };
 
   return (
     <section className="ns-section" aria-label="快捷键">
@@ -378,32 +376,6 @@ function TodoSection({ link, info, busy, onPatch }: { link: HostLink; info: Note
   );
 }
 
-function PagesSection({ link }: { link: HostLink }) {
-  const pad = useScratchpad(link);
-  const count = pad.doc?.pages.length ?? 0;
-  const kept = pad.doc?.keptPages ?? [];
-  return (
-    <section className="ns-section" aria-label="页数">
-      <h2 className="ns-heading">页数</h2>
-      <div className="ns-row">
-        <span className="pad-count">
-          <button type="button" className="pad-step" aria-label="减少一页" disabled={!pad.doc || count <= 1} onClick={() => pad.setPageCount(count - 1)}>
-            −
-          </button>
-          <span className="pad-count-value" data-testid="ns-page-count">
-            {pad.doc ? count : "…"}
-          </span>
-          <button type="button" className="pad-step" aria-label="增加一页" disabled={!pad.doc || count >= SCRATCHPAD_MAX_PAGES} onClick={() => pad.setPageCount(count + 1)}>
-            +
-          </button>
-        </span>
-        <span className="ns-hint">最多 {SCRATCHPAD_MAX_PAGES} 页，便签里用 Alt+1…9 切换。减少页数不会删掉内容。</span>
-      </div>
-      {kept.length > 0 && <p className="ns-hint">第 {kept.join("、")} 页还有内容，现在藏着。</p>}
-    </section>
-  );
-}
-
 function MoveDialog({ from, to, busy, error, onCancel, onConfirm }: { from: string; to: string; busy: boolean; error: string | null; onCancel(): void; onConfirm(move: boolean): void }) {
   const [move, setMove] = useState(true);
   return (
@@ -437,7 +409,7 @@ function MoveDialog({ from, to, busy, error, onCancel, onConfirm }: { from: stri
               <input type="radio" name="ns-move" checked={!move} onChange={() => setMove(false)} data-testid="ns-move-none" />
               <span>
                 不迁移
-                <span className="ns-hint">新文件夹已有便签就用它的，没有就从空白开始。</span>
+                <span className="ns-hint">新文件夹已有记录就用它的，没有就从空白开始。</span>
               </span>
             </label>
           </fieldset>

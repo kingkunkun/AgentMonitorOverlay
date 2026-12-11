@@ -11,7 +11,7 @@ export function PhoneRemoteSettings({ link, state, busy, run }: { link: HostLink
   const connectionAddresses = addresses.filter((a) => !automatic.includes(a));
   return <section className="phone-remote-settings" data-testid="phone-remote-settings">
     <h3>手机远程 · {server?.running ? "已开启" : "已关闭"}</h3>
-    <p className="muted">使用这台电脑的独立账号，与团队账号和团队远程开关互不影响。手机可查看完整 WorkStudio 聊天，并用本机模型接管执行；不导入原生客户端记录。</p>
+    <p className="muted">使用这台电脑的独立账号，与团队账号和团队远程开关互不影响。手机可查看电脑上的完整聊天，并用本机模型接管执行；不导入原生客户端记录。</p>
     <button className="btn-ghost" data-testid="phone-remote-toggle" disabled={busy} onClick={() => void run(() => call(link, "PUT /api/cooperation/server", {}, { enabled: !server?.running, lan: server?.lan ?? false }))}>{server?.running ? "关闭手机远程" : "开启手机远程"}</button>{" "}
     <label><input type="checkbox" checked={server?.lan ?? false} disabled={busy} onChange={(e) => void run(() => call(link, "PUT /api/cooperation/server", {}, { enabled: server?.running ?? false, lan: e.target.checked }))} /> 允许同一局域网的手机连接</label>
     {server?.error && <p role="alert">{server.error}</p>}
