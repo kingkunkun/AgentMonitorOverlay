@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -18,6 +19,13 @@ type Policy = { enabled: boolean; forwardTeamInbox: boolean };
 const PHONE_ACCOUNTS_KEY = "phone.accounts";
 const same = (a: DeviceRef, b: DeviceRef) => a.account === b.account && a.device === b.device;
 
+export function tailscaleMagicDnsName(status: { BackendState?: string; CurrentTailnet?: { MagicDNSEnabled?: boolean }; Self?: { DNSName?: string } }): string | null {
+  if (status.BackendState !== "Running" || status.CurrentTailnet?.MagicDNSEnabled !== true) return null;
+  const name = status.Self?.DNSName?.split(".")[0];
+  // The unqualified MagicDNS name also works with the mobile client's local HTTP policy.
+  return name && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(name) ? name.toLowerCase() : null;
+}
+
 /** Private LAN account domain. Never reads/writes the platform account or team remote metadata. */
 export class PhoneRemote {
   private db: RelayStore | null = null;
@@ -27,6 +35,8 @@ export class PhoneRemote {
   private error: string | null = null;
   private syncTimer: NodeJS.Timeout | null = null;
   private watched = false;
+  private tailscaleName: string | null = null;
+  private nextTailscaleCheck = 0;
   constructor(readonly host: HostService, private readonly port: number) {}
   private openDb(): RelayStore {
     if (!this.db) { const dir = join(dirname(this.host.store.path), "phone-server"); mkdirSync(dir, { recursive: true }); this.db = new RelayStore(join(dir, "relay.db")); }
@@ -48,8 +58,31 @@ export class PhoneRemote {
   }
   state(): CooperationState["server"] {
     const port = this.server?.port ?? null;
-    const addresses = port === null ? [] : [`http://127.0.0.1:${port}`, ...(this.lan ? Object.values(networkInterfaces()).flatMap((all) => (all ?? []).filter((n) => !n.internal && n.family === "IPv4").map((n) => `http://${n.address}:${port}`)) : [])];
-    return { running: !!this.server, lan: this.lan, port, addresses, invite: "", error: this.error, accounts: this.accounts() };
+    const reachable = port !== null && this.lan;
+    if (reachable) this.refreshTailscaleName();
+    const tailscaleAddress = reachable && this.tailscaleName ? `http://${this.tailscaleName}:${port}` : undefined;
+    const addresses = port === null ? [] : [`http://127.0.0.1:${port}`];
+    if (reachable) {
+      if (tailscaleAddress) addresses.unshift(tailscaleAddress);
+      for (const entries of Object.values(networkInterfaces())) {
+        for (const entry of entries ?? []) {
+          if (!entry.internal && entry.family === "IPv4") addresses.push(`http://${entry.address}:${port}`);
+        }
+      }
+    }
+    return { running: !!this.server, lan: this.lan, port, addresses, tailscaleAddress, invite: "", error: this.error, accounts: this.accounts() };
+  }
+  private refreshTailscaleName(): void {
+    if (Date.now() < this.nextTailscaleCheck) return;
+    this.nextTailscaleCheck = Date.now() + 30_000;
+    // The desktop polls every two seconds. Check the local client asynchronously and reuse the result.
+    const installed = process.platform === "win32" && join(process.env.ProgramW6432 || process.env.ProgramFiles || "C:\\Program Files", "Tailscale", "tailscale.exe");
+    const cli = installed && existsSync(installed) ? installed : "tailscale";
+    execFile(cli, ["status", "--json"], { windowsHide: true, timeout: 3000 }, (err, stdout) => {
+      this.tailscaleName = null;
+      if (err) return;
+      try { this.tailscaleName = tailscaleMagicDnsName(JSON.parse(stdout)); } catch { /* A missing or unavailable client leaves the LAN addresses usable. */ }
+    });
   }
   create(name: string, password: string, forwardTeamInbox = false): void {
     if (this.accounts().length >= 20) throw new HostError("bad_request", "最多创建 20 个手机账号");

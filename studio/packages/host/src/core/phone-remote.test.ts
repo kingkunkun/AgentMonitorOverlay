@@ -11,11 +11,21 @@ import { Store } from "../store/store.js";
 import { CodexRuntime } from "../runtime/codex/codex-runtime.js";
 import { FakeServers } from "../runtime/codex/fake-servers.test-support.js";
 import { Cooperation } from "./cooperation.js";
+import { tailscaleMagicDnsName } from "./phone-remote.js";
 import { DeviceLink } from "../features/remote/link.js";
 
 const clean: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const run of clean.splice(0).reverse()) await run(); });
 const protector: Protector = { protect: async (x) => Buffer.from(x).toString("base64"), unprotect: async (x) => Buffer.from(x, "base64").toString() };
+
+it("uses the short MagicDNS name only while Tailscale and MagicDNS are enabled", () => {
+  const status = { BackendState: "Running", CurrentTailnet: { MagicDNSEnabled: true }, Self: { DNSName: "Example-Desktop.tail123.ts.net." } };
+  expect(tailscaleMagicDnsName(status)).toBe("example-desktop");
+  expect(tailscaleMagicDnsName({ ...status, BackendState: "Stopped" })).toBeNull();
+  expect(tailscaleMagicDnsName({ ...status, CurrentTailnet: { MagicDNSEnabled: false } })).toBeNull();
+  expect(tailscaleMagicDnsName({ ...status, Self: { DNSName: "example:123.tail123.ts.net." } })).toBeNull();
+});
+
 async function setup() {
   const root = mkdtempSync(join(tmpdir(), "amo-phone-remote-")), env = { AMO_HOME: join(root, "amo") };
   const store = new Store(join(root, "studio.db"));

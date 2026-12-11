@@ -23,9 +23,9 @@
 
 合作弹窗支持滚轮和拖动滚动条，“管理手机账号”按钮直接滚动到账号表单。弹窗移到 Electron 标题栏拖动区域之外，并只保留一个滚动容器，避免滚动条操作被当成拖动窗口。
 
-手机服务显示的多个 HTTP 地址来自电脑的不同网卡，指向同一个服务。手机只需把其中一个可达地址填入 App 的“服务器地址”，不用在浏览器逐个打开；优先使用电脑实际接入局域网的网卡地址。虚拟网卡地址通常不可达，`169.254.*` 自动分配地址放在折叠说明里，通常不选。
+手机只需把一个可达地址填入 App 的「服务器地址」。电脑上的 Tailscale 和 MagicDNS 都已开启时，列表首位会显示推荐的 Tailscale 短域名，例如 `http://example-desktop:47950`。手机加入有权访问这台电脑的 Tailscale 网络后，Wi-Fi 和 5G 都可使用这个地址。同一可达局域网也可以直接使用电脑网卡的 IP；`169.254.*` 自动分配地址在折叠说明里。
 
-同一可达局域网不需要 Tailscale。Wi-Fi 的访客隔离、公司网络 ACL 或 Windows 防火墙可能阻止 47950；本次没有修改公司网络或自动添加防火墙放行。5G 不能直接连公司内网地址。无公网服务器时可在手机和电脑安装 Tailscale，加入同一 tailnet，手机填电脑 `http://100.x.x.x:47950`；电脑开启手机服务和 LAN 监听，使用独立手机账号，团队远程可以保持关闭。网络连通和端口策略仍须允许，未验证实际 5G 链路。参见 [Tailscale 设备连接](https://tailscale.com/docs/how-to/connect-to-devices)。
+电脑需要开启手机远程和局域网监听，手机登录时使用独立手机账号。Wi-Fi 的访客隔离、公司网络 ACL 或 Windows 防火墙可能阻止 47950。参见 [Tailscale 设备连接](https://tailscale.com/docs/how-to/connect-to-devices)。
 
 本机服务复用 Relay 的登录/设备协议，但账号和授权是独立域，不连接团队服务器。数据在 Studio 数据目录旁的 `phone-server/`；原 `.data` 与已有中转数据均保留。Android 工程在 `mobile/`，应用名 WorkStudio，图标为原创二次元女性头像；APK 是内部调试签名。iOS 共用代码、名称与图标已同步，IPA 未在 Windows 编译/签名。检查范围与验证结果见 [手机与原生历史隐私检查](mobile-privacy-audit.md)。
 

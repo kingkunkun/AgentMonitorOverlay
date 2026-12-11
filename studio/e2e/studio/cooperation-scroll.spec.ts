@@ -9,7 +9,8 @@ test("cooperation has one non-draggable scroller: wheel, scrollbar and account-m
     await studio.api("POST", "/api/cooperation/phone-accounts", { name: "手机测试", password: "phone-password-123" });
     await page.route("**/api/cooperation", async (route) => {
       const response = await route.fetch(); const state = await response.json();
-      state.server = { ...state.server, running: true, lan: true, port: 47950, addresses: ["http://127.0.0.1:47950", "http://169.254.10.20:47950", "http://192.168.50.20:47950", "http://172.25.10.1:47950"] };
+      const tailscaleAddress = "http://example-desktop:47950";
+      state.server = { ...state.server, running: true, lan: true, port: 47950, tailscaleAddress, addresses: [tailscaleAddress, "http://127.0.0.1:47950", "http://169.254.10.20:47950", "http://192.168.50.20:47950", "http://172.25.10.1:47950"] };
       await route.fulfill({ response, json: state });
     });
     await page.getByTestId("cooperation-open").click();
@@ -40,6 +41,8 @@ test("cooperation has one non-draggable scroller: wheel, scrollbar and account-m
     }).toPass({ timeout: 3000, intervals: [100] });
     await expect(dialog.getByRole("button", { name: "重设密码", exact: true })).toBeInViewport({ ratio: 1 });
     await expect(dialog.getByText("手机连接地址（选一个即可）：", { exact: true })).toBeAttached();
+    await expect(dialog.locator(".phone-addresses code").first()).toHaveText("http://example-desktop:47950");
+    await expect(dialog.getByText("推荐 · Tailscale", { exact: true })).toBeAttached();
     await expect(dialog.locator(".phone-addresses details")).not.toHaveAttribute("open");
     await screenshot(app, "studio", "cooperation-scroll-account-controls", page);
     await dialog.getByRole("button", { name: "重设密码", exact: true }).click();

@@ -10,7 +10,7 @@ export interface CooperationState {
   relayEnabled: boolean;
   remoteEnabled: boolean;
   syncOwnDevices: boolean;
-  server: { running: boolean; lan: boolean; port: number | null; addresses: string[]; invite: string; error: string | null; accounts?: PhoneAccount[] };
+  server: { running: boolean; lan: boolean; port: number | null; addresses: string[]; tailscaleAddress?: string; invite: string; error: string | null; accounts?: PhoneAccount[] };
   transfers: TransferRequest[];
 }
 export interface CooperationRoutes {

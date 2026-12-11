@@ -19,7 +19,13 @@ export function PhoneRemoteSettings({ link, state, busy, run }: { link: HostLink
     <label><input type="checkbox" checked={server?.lan ?? false} disabled={busy} onChange={(e) => void run(() => call(link, "PUT /api/cooperation/server", {}, { enabled: server?.running ?? false, lan: e.target.checked }))} /> 允许同一局域网的手机连接</label>
     {server?.error && <p role="alert">{server.error}</p>}
     <p><button className="btn-ghost" data-testid="phone-manage-accounts" onClick={() => accounts.current?.scrollIntoView({ block: "start", behavior: "smooth" })}>管理手机账号</button></p>
-    {server?.running && <div className="phone-addresses"><p>手机连接地址（选一个即可）：</p><p className="muted">把地址填到手机 AgentGlass 的“服务器地址”，不需要在浏览器逐个打开。它们来自这台电脑的不同网卡，都是同一个手机服务；选择手机所在网络能访问的地址，虚拟网卡地址通常不可达。</p>{connectionAddresses.map((address) => <p key={address}><code>{address}</code></p>)}{!!automatic.length && <details><summary>自动分配地址（通常不用）</summary>{automatic.map((address) => <p key={address}><code>{address}</code></p>)}</details>}{!server.lan && <p className="muted">当前仅本机可访问，请勾选允许局域网连接。</p>}</div>}
+    {server?.running && <div className="phone-addresses">
+      <p>手机连接地址（选一个即可）：</p>
+      <p className="muted">把地址填到手机 AgentGlass 的「服务器地址」。{server.tailscaleAddress ? "推荐地址支持 Wi-Fi 和 5G，手机需要开启 Tailscale 并有权访问这台电脑。同一局域网也可直接使用局域网 IP。" : "同一局域网可使用电脑的局域网 IP。"}</p>
+      {connectionAddresses.map((address) => <p key={address}>{address === server.tailscaleAddress && <strong>推荐 · Tailscale </strong>}<code>{address}</code></p>)}
+      {!!automatic.length && <details><summary>自动分配地址（通常不用）</summary>{automatic.map((address) => <p key={address}><code>{address}</code></p>)}</details>}
+      {!server.lan && <p className="muted">请勾选允许局域网连接，以便手机访问。</p>}
+    </div>}
     <div ref={accounts} className="phone-account-management">
     <h4>手机账号管理</h4><p className="muted">账号只能在这台电脑创建。拥有账号即可配对并接管本机聊天，请只给自己信任的手机使用。删除或停用账号会立即断开，电脑里的聊天不删除。</p>
     <div className="phone-account-create">
