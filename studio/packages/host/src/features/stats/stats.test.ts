@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, unlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -42,9 +42,30 @@ let n = 0;
 function session(taskId: string, workspaceId: string, profileId: string, kind: Session["kind"] = "main", parentId: string | null = null): Session {
   return store.createSession({ taskId, topicId: null, parentId, kind, runtime: profileId === "p-ds" ? "codex" : "claude", profileId, workspaceId, title: profileId, status: "idle", writer: "workbench", runtimeRef: null });
 }
-function turn(sessionId: string, startedAt: string, usage?: { input: number; cachedInput: number; output: number }): void {
+function turn(sessionId: string, startedAt: string, usage?: { input: number; cachedInput: number; output: number }, endedAt?: string): void {
   n += 1;
-  store.appendItem({ id: `t${n}`, sessionId, type: "turn", turnId: `turn-${n}`, state: "completed", startedAt, createdAt: startedAt, ...(usage ? { usage: { ...usage, reasoning: 0 } } : {}) } as never);
+  store.appendItem({ id: `t${n}`, sessionId, type: "turn", turnId: `turn-${n}`, state: "completed", startedAt, endedAt, createdAt: startedAt, ...(usage ? { usage: { ...usage, reasoning: 0 } } : {}) } as never);
+}
+
+function varint(n: number): Buffer {
+  const out: number[] = [];
+  while (n >= 128) { out.push((n % 128) + 128); n = Math.floor(n / 128); }
+  return Buffer.from([...out, n]);
+}
+const uint = (tag: number, n: number) => Buffer.concat([varint(tag * 8), varint(n)]);
+const bytes = (tag: number, b: Buffer) => Buffer.concat([varint(tag * 8 + 2), varint(b.length), b]);
+function makeAntigravityDb(dir: string, ref: string, usage: Array<{ id: string; at: number; input: number; cached: number; output: number; provider?: number }>): string {
+  const file = join(dir, ref + ".db"), db = new DatabaseSync(file);
+  try {
+    db.exec("CREATE TABLE trajectory_meta(cascade_id TEXT, trajectory_id TEXT); CREATE TABLE steps(metadata BLOB,step_payload BLOB)");
+    db.prepare("INSERT INTO trajectory_meta VALUES (?,?)").run(ref, ref);
+    const insert = db.prepare("INSERT INTO steps VALUES (?,?)");
+    for (const r of usage) {
+      const counters = Buffer.concat([uint(2, r.input), uint(3, r.output), uint(5, r.cached), uint(6, r.provider ?? 24), bytes(11, Buffer.from(r.id)), uint(9, 1)]);
+      insert.run(Buffer.concat([bytes(9, counters), bytes(32, uint(1, r.at / 1000))]), Buffer.from("private-transcript-marker"));
+    }
+  } finally { db.close(); }
+  return file;
 }
 
 describe("token stats", () => {
@@ -119,7 +140,7 @@ describe("token stats", () => {
     writeFileSync(join(root, "stats-cache.json"), JSON.stringify({ lastComputedDate: date, modelUsage: { test: { inputTokens: 45, outputTokens: 55, cacheCreationInputTokens: 10, cacheReadInputTokens: 50 } } }));
     store.db.prepare("INSERT INTO studio_request_usage VALUES(?,?,?,?,?)").run(date, "gpt-6.2-sol", 3, 5, 2);
     const stats = await host.stats.tokens();
-    expect(stats.sources.map(s => [s.source,s.total])).toEqual([["studio",190],["codex",200],["claude",60],["claude-shared",50]]);
+    expect(stats.sources.map(s => [s.source,s.total])).toEqual([["studio",190],["codex",200],["claude",60],["claude-shared",50],["gemini-antigravity",0]]);
     expect(stats.total).toBe(500);
     expect(stats.turns).toBe(2);
     expect(stats.days.find(d => d.source === "codex")).toMatchObject({ date: "", unclassified: 200, turns: 0 });
@@ -128,6 +149,46 @@ describe("token stats", () => {
     expect(await host.stats.tokens()).toBe(await host.stats.tokens());
     const serialized = JSON.stringify([stats, store.db.prepare("SELECT * FROM device_token_meters").all()]);
     for (const marker of [ownClaude,otherClaude,"private-","studio-thread","its-child"]) expect(serialized).not.toContain(marker);
+  });
+
+  it("retains Gemini requests after switching accounts, deduplicates copies and AG overlap, and keeps request times", async () => {
+    const ide = join(root, "ide"), cli = join(root, "cli");
+    mkdirSync(ide); mkdirSync(cli);
+    host.options.meterPaths = { codex: root, claude: root, claudeConfig: join(root, "no-config.json"), antigravity: [ide, cli] };
+    const ws = host.projects.addWorkspace({ path: join(root, "alpha") });
+    const task = (await host.tasks.createTask({ title: "Gemini", workspaceId: ws.id })).task;
+    const ag = session(task.id, ws.id, "gemini-antigravity");
+    const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+    store.db.prepare("UPDATE sessions SET runtime='gemini', runtime_ref=? WHERE id=?").run(id(1), ag.id);
+    const start = new Date(2026, 10, 5, 10).getTime(), iso = (offset: number) => new Date(start + offset).toISOString();
+    turn(ag.id, iso(0), { input: 95, cachedInput: 0, output: 5 }, iso(30_000));
+    turn(ag.id, iso(40_000), { input: 10, cachedInput: 4, output: 4 }, iso(60_000));
+    const oldAccount = { id: "private-account-old-response", at: start + 31_000, input: 40, cached: 20, output: 5 };
+    const newer = { id: "private-account-new-response", at: start + 62_000, input: 20, cached: 30, output: 6 };
+    makeAntigravityDb(cli, id(1), [
+      { id: "private-ag-response-one", at: start + 10_000, input: 30, cached: 100, output: 8 },
+      { id: "private-ag-response-two", at: start + 20_000, input: 10, cached: 10, output: 3 },
+      { id: "private-partial-response", at: start + 50_000, input: 6, cached: 0, output: 1 },
+    ]);
+    const oldFile = makeAntigravityDb(ide, id(2), [oldAccount, { ...oldAccount, id: "private-not-gemini", provider: 26, input: 9999 }]);
+    const duplicate = makeAntigravityDb(cli, id(3), [oldAccount]);
+    const before = await host.stats.tokens(true);
+    expect(before.sources.find(r => r.source === "gemini-antigravity")).toMatchObject({ total: 226, status: "partial" });
+    expect(before.total).toBe(240);
+    expect(before.turns).toBe(2);
+
+    unlinkSync(oldFile); unlinkSync(duplicate);
+    makeAntigravityDb(ide, id(4), [newer]);
+    const after = await host.stats.tokens(true);
+    expect(after.total).toBe(296);
+    expect(await host.stats.tokens(true)).toMatchObject({ total: 296 });
+    expect(host.stats.tokensBetween(iso(30_500), iso(32_000)).rows).toEqual([
+      { profileId: "meter:gemini-antigravity", input: 40, cached: 20, output: 5, turns: 0 },
+    ]);
+    const ledger = JSON.stringify(store.db.prepare("SELECT * FROM device_token_meters").all());
+    expect(ledger).not.toContain("private-");
+    expect(ledger).not.toContain(id(1));
+    expect(ledger).not.toContain(ide);
   });
 
   it("dates by the local day", () => {

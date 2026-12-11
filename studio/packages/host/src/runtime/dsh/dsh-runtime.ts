@@ -6,7 +6,7 @@ import { newId } from "../../store/store.js";
 import { MCP_SESSION_HEADER, type McpIdentities } from "../../mcp/identity.js";
 import { DSH_DEFAULT_PERMISSION, DSH_PERMISSIONS, dshPermissionMode } from "../choices.js";
 import type { CredentialReader } from "../credentials.js";
-import { RuntimeBase, STOP_GRACE_MS, type SendMode, type SendOptions, type SessionRuntimeApi } from "../runtime.js";
+import { RuntimeBase, STOP_GRACE_MS, type AttachSessionInput, type SendMode, type SendOptions, type SessionRuntimeApi } from "../runtime.js";
 import { withDelivery } from "../items.js";
 import { AcpConnection, AcpError } from "./acp.js";
 import { allTurnStats, dshLogText, dshTurnStats, type DshTurnStats } from "./session-log.js";
@@ -314,6 +314,52 @@ export class DshRuntime extends RuntimeBase implements SessionRuntimeApi {
     this.tellSkippedMcp(session.id, skipped);
     await this.applyOptions(session.id, live);
     if (input.text) await this.sendMessage(session.id, input.text);
+    return this.store.getSession(session.id)!;
+  }
+
+  async detachSession(sessionId: Id): Promise<void> {
+    const live = this.live.get(sessionId);
+    if (live?.inflight || live?.auto) throw Object.assign(new Error("请等待当前回复结束后再切换渠道"), { code: "conflict" });
+    this.mcpTold.delete(sessionId);
+    await this.release(sessionId);
+  }
+
+  async attachSession(sessionId: Id, input: AttachSessionInput): Promise<Session> {
+    this.requireSession(sessionId);
+    const profile = this.profile(input.profileId);
+    const options = { ...(profile.model && !input.options?.model ? { model: profile.model } : {}), ...(input.options ?? {}) };
+    const token = this.options.identities?.issue();
+    const permission = dshPermissionMode(options.permission);
+    const conn = this.spawn(input.workspace.path, profile, permission, `switch-${Date.now()}`, options.model);
+    const extra = this.extraMcp({ workspaceId: input.workspace.id, ...(options.mcp ? { mcp: options.mcp } : {}) });
+    let created: { sessionId: string; configOptions?: ConfigOption[] };
+    let image = false;
+    let skipped: McpSkipped[] = [];
+    try {
+      const init = await this.initialize(conn);
+      image = init.image;
+      const fit = fitMcp(extra.specs, init.mcp);
+      skipped = fit.skipped;
+      created = await withoutFailingMcp(fit, skipped, (list) => conn.request<{ sessionId: string; configOptions?: ConfigOption[] }>("session/new", { cwd: input.workspace.path, mcpServers: [...this.mcpServers(token), ...list] }));
+      this.remember(created.configOptions, profile);
+      await this.detachSession(sessionId);
+    } catch (err) {
+      conn.kill();
+      throw this.explain(err);
+    }
+    const session = this.updateSession(sessionId, {
+      runtime: "dsh",
+      profileId: profile.id,
+      runtimeRef: created.sessionId,
+      options,
+      status: "idle",
+      wake: null,
+    });
+    if (token) this.options.identities!.bind(token, session.id);
+    const live = this.adopt(session, conn, {}, permission, image, options.model);
+    live.mcpKey = extra.key;
+    this.tellSkippedMcp(session.id, skipped);
+    await this.applyOptions(session.id, live);
     return this.store.getSession(session.id)!;
   }
 

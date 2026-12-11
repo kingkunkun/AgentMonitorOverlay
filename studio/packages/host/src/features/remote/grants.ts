@@ -74,6 +74,7 @@ export const PERMISSION_OF: Record<Exclude<ModelProfile["runtime"], "remote">, R
   claude: { "read-only": "plan", write: "acceptEdits", full: "bypassPermissions" },
   dsh: { "read-only": "read-only", write: "workspace-write", full: "full-access" },
   gemini: { "read-only": "plan", write: "auto_edit", full: "yolo" },
+  cage: { "read-only": "cage-default", write: "cage-default", full: "cage-default" },
 };
 
 /**

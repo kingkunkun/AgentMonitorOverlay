@@ -15,7 +15,7 @@ export const total = (p: Parts) => p.input + p.cached + p.output;
 export interface CodexMeter { key: string; tokens: number; start: number; end: number; studio: number }
 export interface ClaudeReceipt extends Parts { key: string; date: string }
 export interface ClaudeCache { through: string; parts: Parts }
-export interface MeterPaths { codex: string; claude: string; claudeConfig: string }
+export interface MeterPaths { codex: string; claude: string; claudeConfig: string; antigravity?: string[] }
 
 /** Read only the installed index with the highest schema number, never sum copies/migrations. SQLite projects only
  * meter fields; native thread lists, rollout files, titles, previews, user/account IDs and paths are not requested. */

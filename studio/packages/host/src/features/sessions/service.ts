@@ -1,4 +1,4 @@
-import { boundedChatContext, composeChatContext, splitChatContext, splitRoleUpdate, type ChatContext, type ChatContextMessage } from "@amo-studio/protocol";
+import { boundedChatContext, composeChatContext, readOrchestratorOptions, splitChatContext, splitRoleUpdate, type ChatContext, type ChatContextMessage } from "@amo-studio/protocol";
 import { sessionMoving } from "../../core/shared.js";
 import { resolve } from "node:path";
 import { experimentalEnabled, inTurn, isCommon, type ModelOption, type SubsessionNote, type SubsessionSetup, type Workspace, asyncAnswerText, composeAnnotationRefs, composeRoleUpdate, formContent, type Attachment, type SessionOptions, type ProfileChoices, type ApprovalDecision, type ForkRequest, type ForkTurn, type Id, type QuestionAnswer, type QuestionReply, type Session, type SessionItem, type TerminalAttach } from "@amo-studio/protocol";
@@ -53,32 +53,37 @@ export class SessionsFeature extends Feature<"attachments" | "collab" | "config"
   private readonly handoffs = new Map<Id, TerminalHandle>();
   private readonly switchingModels = new Set<Id>();
   private readonly sendingContext = new Set<Id>();
-  private continuation(id: Id): { context: ChatContext; sent: boolean } | null {
+  private continuation(id: Id): { context: ChatContext; sent: boolean; external?: ChatContextMessage[]; externalTruncated?: boolean } | null {
     try { const c = JSON.parse(this.store.getKv(CONTINUATION_KEY + id)?.value ?? "null"); return c?.context && Array.isArray(c.context.messages) ? c : null; } catch { return null; }
   }
 
   /** Team inbox text is displayed immediately, but never starts an agent turn without a person's send. */
   async receiveTeamInbox(taskId: Id, text: string, title: string): Promise<void> {
-    let session = this.store.listSessions({ taskId }).find((s) => !s.archivedAt && s.kind === "main" && s.runtime !== "remote");
+    let session = this.store.listSessions({ taskId }).find((s) => !s.archivedAt && s.kind === "main" && s.runtime !== "remote" && s.runtime !== "cage");
     if (!session) {
-      const profile = this.profiles.find((p) => !p.hidden && !p.unavailable && p.runtime !== "remote");
+      const profile = this.profiles.find((p) => !p.hidden && !p.unavailable && p.runtime !== "remote" && p.runtime !== "cage");
       if (!profile) return;
       session = await this.f.tasks.addSession(taskId, { profileId: profile.id });
     }
     const old = this.continuation(session.id);
-    const context = boundedChatContext(session.id, title, [...(old && !old.sent ? old.context.messages : []), { role: "user", text }]);
-    this.store.setKv(CONTINUATION_KEY + session.id, JSON.stringify({ context, sent: false }));
+    const oldExternal = old && !old.sent ? (old.external ?? (old.context.sourceId !== session.id ? old.context.messages : [])) : [];
+    const external = [...oldExternal, { role: "user" as const, text }];
+    const context = boundedChatContext(session.id, title, [...(old && !old.sent ? old.context.messages : []), { role: "user", text }], !!(old && !old.sent && old.context.truncated));
+    this.store.setKv(CONTINUATION_KEY + session.id, JSON.stringify({ context, sent: false, external, ...(old && !old.sent && old.externalTruncated ? { externalTruncated: true } : {}) }));
     const item = this.store.appendItem({ id: newId("item"), sessionId: session.id, type: "notice", level: "info", createdAt: new Date().toISOString(), message: `团队来信 · ${title}\n\n${text}\n\n等待你回复；收到来信不会自动执行任务。` });
     this.publish({ type: "item.appended", item });
   }
 
-  /** A different runtime gets its own session in this task; the old record is never rewritten. No turn starts here. */
+  /** Switches this session in-place to another profile/runtime while preserving its conversation history. No turn starts here. */
   async continueWithModel(id: Id, profileId: Id, chosen?: string): Promise<Session> {
     const source = this.requireSession(id);
     if (source.archivedAt || source.kind === "sub" || isRemoteCopy(source) || source.writer !== "workbench" || !source.taskId) throw new HostError("read_only", "此聊天不能切换渠道");
     if (sessionMoving(source) || this.switchingModels.has(id)) throw new HostError("conflict", "请等待当前回复、审批或循环结束后再切换其他渠道");
     if (!this.host.cooperation.taskAllowed(source.taskId)) throw new HostError("read_only", "禁止向其他渠道接续原生客户端导入的历史");
     const target = this.requireProfile(profileId);
+    if (profileId !== source.profileId && (source.runtime === "cage" || target.runtime === "cage")) {
+      throw new HostError("read_only", "安全隔离限制：禁止在本机渠道与 Cage 之间跨渠道接续历史对话");
+    }
     if (target.hidden || target.unavailable) throw new HostError("bad_request", "这个渠道当前不可用");
     this.switchingModels.add(id);
     try {
@@ -90,22 +95,52 @@ export class SessionsFeature extends Feature<"attachments" | "collab" | "config"
       const task = this.store.getTask(source.taskId);
       const workspace = this.store.getWorkspace(source.workspaceId);
       if (!task || task.archivedAt || !workspace) throw new HostError("read_only", "当前聊天或项目已归档");
-      const previous = this.continuation(source.id)?.context;
+      const old = this.continuation(source.id);
+      const external: ChatContextMessage[] = old?.external !== undefined
+        ? old.external
+        : old && (old.context.sourceId !== source.id || !old.sent)
+          ? old.context.messages
+          : [];
+      const externalTruncated = old?.external !== undefined
+        ? !!old.externalTruncated
+        : !!(old && (old.context.sourceId !== source.id || !old.sent) && old.context.truncated);
       const users = this.store.findItems(id, "user", {}, { newest: true, limit: 200 });
       const agents = this.store.findItems(id, "agent", {}, { newest: true, limit: 200 });
-      const messages: ChatContextMessage[] = [...(previous?.messages ?? [])];
+      const messages: ChatContextMessage[] = [...external];
       for (const item of [...users, ...agents].sort((a, b) => a.seq - b.seq)) {
         if (item.type === "user") messages.push({ role: "user", text: splitChatContext(splitRoleUpdate(item.text).text).text });
         else if (item.type === "agent") messages.push({ role: "assistant", text: item.markdown });
       }
-      const context = boundedChatContext(source.id, source.title || task.title, messages, !!previous?.truncated || users.length >= 200 || agents.length >= 200);
-      const options: SessionOptions = { model: model.id, ...(model.efforts.includes(source.options.effort ?? "") ? { effort: source.options.effort } : {}), ...(model.fast ? { fast: false } : {}) };
-      const started = await this.f.tasks.startSession({ taskId: task.id, topicId: null }, workspace, { profileId, options });
-      this.store.setKv(CONTINUATION_KEY + started.id, JSON.stringify({ context, sent: false }));
-      const renamed = await this.renameSession(started.id, ((source.title || task.title) + " · " + target.label).slice(0, 100)).catch(() => started);
-      const item = this.store.appendItem({ id: newId("item"), sessionId: started.id, type: "notice", level: "info", createdAt: new Date().toISOString(), message: "已切换到「" + target.label + " / " + model.label + "」。原聊天记录保留；下一条消息将携带当前 WorkStudio 的聊天文本继续，不自动传附件、工具输出或原生客户端记录。" + (context.truncated ? "历史较长，只携带最近部分（最多 60000 字符）。" : "") });
+      const context = boundedChatContext(source.id, source.title || task.title, messages, externalTruncated || users.length >= 200 || agents.length >= 200);
+      const baseOptions: SessionOptions = {
+        model: model.id,
+        ...(model.efforts.includes(source.options.effort ?? "") ? { effort: source.options.effort } : {}),
+        ...(model.fast ? { fast: false } : {}),
+        ...(target.runtime === source.runtime && source.options.permission && choices.permissions.some((p) => p.id === source.options.permission) ? { permission: source.options.permission } : {}),
+      };
+      const prefs = readModelPrefs(this.store)[profileId];
+      const options = prefs ? fillDefaults(baseOptions, choices, prefs) : baseOptions;
+      const inheritedMcp = source.options.mcp ?? this.f.mcp.inherited(task.id);
+      if (inheritedMcp) options.mcp = inheritedMcp;
+      if (!this.runtime.switchSession) throw new HostError("bad_request", "当前 Host 不支持在对话内直接切换渠道");
+      const switched = await this.wrap(() => this.runtime.switchSession!(id, { profileId, workspace, options }));
+      if (context.messages.length) {
+        this.store.setKv(CONTINUATION_KEY + switched.id, JSON.stringify({ context, sent: false, external, ...(externalTruncated ? { externalTruncated: true } : {}) }));
+      } else {
+        this.store.deleteKv(CONTINUATION_KEY + switched.id);
+      }
+      const item = this.store.appendItem({
+        id: newId("item"),
+        sessionId: switched.id,
+        type: "notice",
+        level: "info",
+        createdAt: new Date().toISOString(),
+        message: context.messages.length
+          ? `已切换到「${target.label} / ${model.label}」。将在当前对话继续；下一条消息将携带此前聊天文本，不自动传附件、工具输出或原生客户端记录。${context.truncated ? "历史较长，只携带最近部分（最多 60000 字符）。" : ""}`
+          : `已切换到「${target.label} / ${model.label}」。将在当前对话继续。`,
+      });
       this.publish({ type: "item.appended", item });
-      return renamed;
+      return switched;
     } finally { this.switchingModels.delete(id); }
   }
 
@@ -130,6 +165,17 @@ export class SessionsFeature extends Feature<"attachments" | "collab" | "config"
     if (s.runtime === "gemini" && s.profileId === ANTIGRAVITY_PROFILE && patch && typeof patch === "object" && "plan" in patch) {
       if (typeof patch.plan !== "boolean") throw new HostError("bad_request", "plan must be true or false");
       next.plan = patch.plan;
+    }
+    if (next.model !== s.options.model) delete next.orchestrator;
+    if (patch && typeof patch === "object" && "orchestrator" in patch) {
+      if (patch.orchestrator === null) delete next.orchestrator;
+      else {
+        const pair = readOrchestratorOptions(patch.orchestrator, next.model);
+        if (s.runtime !== "gemini" || s.profileId !== ANTIGRAVITY_PROFILE || !pair) {
+          throw new HostError("bad_request", "请选择 Orchestrator，并设置有效的规划模型、执行模型和思考强度。");
+        }
+        next.orchestrator = pair;
+      }
     }
     return this.wrap(() => this.runtime.setOptions(sessionId, next));
   }
@@ -269,7 +315,7 @@ export class SessionsFeature extends Feature<"attachments" | "collab" | "config"
     const none = { lines: [], told: () => undefined };
     const s = this.store.getSession(sessionId);
     // A copy of a remote session (远程 step 2): its own computer tells it what changed there.
-    if (!s || s.kind === "sub" || s.archivedAt || isRemoteCopy(s)) return none;
+    if (!s || s.kind === "sub" || s.archivedAt || isRemoteCopy(s) || s.runtime === "cage") return none;
     try {
       return roleUpdate(this.host, sessionId);
     } catch {
@@ -322,9 +368,14 @@ export class SessionsFeature extends Feature<"attachments" | "collab" | "config"
     if (s.runtime === "remote") return this.f.remote.forkCopy(s.id, (body && typeof body === "object" ? body : {}) as ForkRequest);
     if (s.runtime === "dsh") throw new HostError("bad_request", "DeepSeek 会话不能分支：DSH 不支持");
     if (s.runtime === "gemini") throw new HostError("bad_request", "Gemini CLI 会话暂不支持分支。");
+    if (s.runtime === "cage") throw new HostError("read_only", "安全隔离限制：Cage 会话不支持分支，请直接新建 Cage 对话");
     const b = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
     const profileId = typeof b.profileId === "string" && b.profileId ? b.profileId : undefined;
-    if (profileId && this.requireProfile(profileId).runtime !== s.runtime) throw new HostError("bad_request", "分支只能用同一个渠道的模型");
+    if (profileId) {
+      const target = this.requireProfile(profileId);
+      if (target.runtime === "cage") throw new HostError("read_only", "安全隔离限制：禁止在本机渠道与 Cage 之间分支会话");
+      if (target.runtime !== s.runtime) throw new HostError("bad_request", "分支只能用同一个渠道的模型");
+    }
     if (b.as !== undefined && b.as !== "sub" && b.as !== "peer") throw new HostError("bad_request", "as 要写 sub（子会话）或 peer（平级会话）");
     const items = this.store.listItems(s.id);
     const turns = forkTurns(items, s.runtime);
@@ -407,6 +458,7 @@ export class SessionsFeature extends Feature<"attachments" | "collab" | "config"
     const s = this.requireSession(sessionId);
     if (s.archivedAt) throw new HostError("read_only", "archived sessions cannot be opened in a terminal");
     if (s.runtime === "claude") return this.handToTerminal(s, launch);
+    if (s.runtime === "cage") throw new HostError("bad_request", "Cage 会话请在 Cage 工作台内查看，不支持在 Windows 终端接管");
     const info = await this.wrap(() => this.runtime.attachInfo(sessionId));
     const command = `codex --remote ${info.url} --remote-auth-token-env ${TERMINAL_TOKEN_ENV} resume ${info.threadId}`;
     if (launch) {
@@ -824,6 +876,7 @@ const PERMISSIONS: Record<PeerRuntime, Record<PermissionLevel, string>> = {
   claude: { "read-only": "plan", write: "auto", full: "bypassPermissions" },
   dsh: { "read-only": "read-only", write: "workspace-write", full: "full-access" },
   gemini: { "read-only": "plan", write: "auto_edit", full: "yolo" },
+  cage: { "read-only": "cage-default", write: "cage-default", full: "cage-default" },
 };
 /** Each runtime's permission options, narrowest first (for 「不比开它的会话宽」 on the same CLI). */
 const PERMISSION_ORDER: Record<PeerRuntime, string[]> = {
@@ -831,6 +884,7 @@ const PERMISSION_ORDER: Record<PeerRuntime, string[]> = {
   claude: ["plan", "default", "acceptEdits", "auto", "bypassPermissions"],
   dsh: ["read-only", "workspace-write", "full-access"],
   gemini: ["plan", "default", "auto_edit", "yolo"],
+  cage: ["cage-default"],
 };
 
 function isPeerRuntime(runtime: string): runtime is PeerRuntime {

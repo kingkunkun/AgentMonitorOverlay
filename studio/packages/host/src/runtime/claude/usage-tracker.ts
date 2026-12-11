@@ -29,11 +29,15 @@ export class ClaudeUsageTracker {
    * seconds; one entry while there is one account, else one per account. With the token, which may not read it: what
    * the sessions' rate_limit_event messages said (percentages only near a limit, reset times).
    */
-  async usage(profile: ModelProfile, refresh: boolean): Promise<AccountUsage | AccountUsage[]> {
+  async usage(profile: ModelProfile, refresh: boolean): Promise<AccountUsage | AccountUsage[] | null> {
     if (readClaudeLogin(this.store) === "local") {
       const homes = this.opts.accounts.homes();
       if (homes.length === 1) return this.accountUsage(profile, homes[0]!, refresh);
-      const list = await Promise.all(homes.map(async (h) => ({ ...(await this.accountUsage(profile, h, refresh)), account: { id: h.id, label: h.label, current: h.current, name: h.name, email: h.email, plan: h.plan } })));
+      const entries = await Promise.all(homes.map(async (h) => {
+        const usage = await this.accountUsage(profile, h, refresh);
+        return usage && { ...usage, account: { id: h.id, label: h.label, current: h.current, name: h.name, email: h.email, plan: h.plan } };
+      }));
+      const list = entries.filter((u) => u !== null);
       return [...list.filter((u) => u.account.current), ...list.filter((u) => !u.account.current)];
     }
     const key = `${profile.id}|${this.opts.accounts.currentId()}`;
@@ -63,7 +67,7 @@ export class ClaudeUsageTracker {
     return list.length ? [...list.filter((u) => u.account.current), ...list.filter((u) => !u.account.current)] : null;
   }
 
-  private async accountUsage(profile: ModelProfile, home: { id: string; dir: string; explicit: boolean; current: boolean }, refresh: boolean): Promise<AccountUsage> {
+  private async accountUsage(profile: ModelProfile, home: { id: string; dir: string; explicit: boolean; current: boolean }, refresh: boolean): Promise<AccountUsage | null> {
     const key = `${profile.id}|${home.id}`;
     const cached = this.account.get(key);
     if (cached && (!refresh || Date.now() - cached.at < 30_000)) return cached.value;
@@ -80,7 +84,10 @@ export class ClaudeUsageTracker {
         await this.renew(home);
         token = localAccessToken(home.dir);
       }
-      if (!token) throw new ClaudeUsageError(home.current || home.id === "default" ? "没找到本机 Claude Code 的登录：在终端运行 claude 登录一次" : "这个账号还没登录：在 设置 → 模型 → Claude 里登录");
+      if (!token) {
+        this.account.delete(key);
+        return null;
+      }
       const extra: ClaudeUsageExtra = { breakdown: null };
       const windows = await fetchClaudeUsage(this.opts.baseUrl(profile) || "https://api.anthropic.com", token, undefined, extra);
       // Claude 多账号的排查 (2026-11-12): where the week's use went (Claude Code, Chats…), into host.log when it changed —

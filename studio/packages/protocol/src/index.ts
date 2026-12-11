@@ -1,4 +1,6 @@
 export * from "./entities.js";
+export * from "./orchestrator.js";
+export * from "./branding.js";
 export * from "./session-tree.js";
 export * from "./examples.js";
 export * from "./api.js";
@@ -41,3 +43,4 @@ export * from "./tower.js";
 export * from "./whiteboard.js";
 export * from "./reviewprogress.js";
 export * from "./refs.js";
+export * from "./cage.js";

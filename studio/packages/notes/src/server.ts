@@ -6,6 +6,7 @@ import { extname, join, normalize, resolve } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { Scratchpad, TodoLink, TodoOp, TodoView } from "@amo-studio/protocol";
 import { NotesError, type NotesStore } from "./store.js";
+import type { WorkbenchTheme } from "./workbench-theme.js";
 
 // The 便签 program's own small server (2026-10-23), on 127.0.0.1 with a token. It answers the few Host routes the
 // scratchpad window uses (so that window works unchanged against it), serves the UI build, and adds its own routes
@@ -21,6 +22,7 @@ export interface NotesShell {
   setOpenAtLogin(on: boolean): void;
   /** The windows take the zoom in the settings. */
   applyLook(): void;
+  recordTheme?(): WorkbenchTheme;
   openPath(path: string): Promise<void>;
   /** 待办 (2026-11-01): its copy and sync (todo.ts), its window, and 使用待办 turned on or off. */
   todo: { view(): TodoView; change(ops: TodoOp[]): TodoView; sync(): Promise<void>; link(id: string, link: TodoLink | null): TodoView; notify(): void };
@@ -170,6 +172,30 @@ export function startNotesServer(o: { store: NotesStore; shell: NotesShell; uiDi
     }
 
     // The program's own.
+    if (m === "GET" && p === "/api/notes/appearance") return send(res, 200, { theme: shell.recordTheme?.() ?? store.settings().theme });
+    if (m === "POST" && p === "/api/notes/files") {
+      const data = await readBody(req);
+      return send(res, 201, store.saveFile(data, url.searchParams.get("folder"), url.searchParams.get("name") ?? ""));
+    }
+    const file = /^\/api\/notes\/files\/(file-[a-f0-9-]+)$/.exec(p);
+    if (m === "GET" && file) {
+      const a = store.file(file[1]!, url.searchParams.get("folder"));
+      const data = readFileSync(a.path);
+      const filename = encodeURIComponent(a.name).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+      res.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "content-disposition": `attachment; filename*=UTF-8''${filename}`,
+        "x-content-type-options": "nosniff",
+        "cache-control": "no-store",
+      });
+      res.end(data);
+      return;
+    }
+    if (m === "GET" && p === "/api/notes/records") return send(res, 200, store.records());
+    if (m === "POST" && p === "/api/notes/records") return send(res, 201, store.saveRecord(await json(req)));
+    if (m === "POST" && p === "/api/notes/records/remove") return send(res, 200, store.removeRecords(await json(req)));
+    const record = /^\/api\/notes\/records\/([a-z0-9-]+)$/.exec(p);
+    if (m === "PATCH" && record) return send(res, 200, store.saveRecord(await json(req), record[1]!));
     if (m === "GET" && p === "/api/notes") return send(res, 200, notesInfo());
     if (m === "PATCH" && p === "/api/notes/settings") {
       const body = await json(req);
@@ -275,7 +301,7 @@ export function startNotesServer(o: { store: NotesStore; shell: NotesShell; uiDi
       res.end("not found");
       return;
     }
-    res.writeHead(200, { "content-type": MIME[extname(file).toLowerCase()] ?? "application/octet-stream", "cache-control": rel === "index.html" ? "no-store" : "public, max-age=3600" });
+    res.writeHead(200, { "content-type": MIME[extname(file).toLowerCase()] ?? "application/octet-stream", "cache-control": extname(file) === ".html" ? "no-store" : "public, max-age=3600" });
     res.end(readFileSync(file));
   }
 

@@ -1,13 +1,15 @@
 import { readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
-import { inTurn, type AccountUsage, type ApprovalDecision, type Attachment, type ModelProfile, type ProfileChoices, type Session, type SessionOptions, type TurnState, type TurnUsage } from "@amo-studio/protocol";
+import { CARBON_NEON_ORCHESTRATOR, inTurn, orchestratorDefaults, type AccountUsage, type ApprovalDecision, type Attachment, type ModelOption, type ModelProfile, type OrchestratorOptions, type ProfileChoices, type Session, type SessionOptions, type TurnState, type TurnUsage } from "@amo-studio/protocol";
 import { newId, type Store } from "../../store/store.js";
 import { withoutHostEnv, shellHelpEnv } from "../agent-env.js";
 import { AcpConnection, AcpError } from "../dsh/acp.js";
-import { RuntimeBase, STOP_GRACE_MS, type SendMode, type SendOptions, type SessionRuntimeApi } from "../runtime.js";
+import { RuntimeBase, STOP_GRACE_MS, type AttachSessionInput, type SendMode, type SendOptions, type SessionRuntimeApi } from "../runtime.js";
 import { withDelivery } from "../items.js";
 import { AGY_LOGIN, ANTIGRAVITY_PROFILE, geminiCommand, GEMINI_LOGIN, geminiMissing, type GeminiCommand } from "./install.js";
 import { emptyAntigravityUsage, readAntigravityUsage } from "./antigravity-usage.js";
+import { autoApproveGeminiTerminal, geminiTerminalPolicy } from "./terminal-policy.js";
+import { NeonWelcome } from "./neon-welcome.js";
 
 type StartInput = Parameters<SessionRuntimeApi["startSession"]>[0];
 type Models = { currentModelId?: string; availableModels?: Array<{ modelId: string; name: string; description?: string }> };
@@ -19,6 +21,7 @@ interface PromptResult {
   stopReason: string;
   usage?: { inputTokens?: number; outputTokens?: number; cachedReadTokens?: number; thoughtTokens?: number };
 }
+type PromptBlock = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 interface CallUpdate {
   sessionUpdate?: string;
   content?: { type: string; text?: string };
@@ -28,7 +31,7 @@ interface CallUpdate {
 }
 interface PermissionRequest {
   sessionId: string;
-  toolCall: { title?: string; kind?: string };
+  toolCall: { title?: string; kind?: string; rawInput?: unknown };
   options: Array<{ optionId: string; kind: string }>;
 }
 type Outcome = { outcome: { outcome: "cancelled" } | { outcome: "selected"; optionId: string } };
@@ -41,6 +44,7 @@ interface Live {
   conn: AcpConnection;
   info?: SessionInfo;
   antigravity?: boolean;
+  unprompted: boolean;
   defaultEfforts?: Map<string, string>;
   studioId?: string;
   busy?: Run;
@@ -53,6 +57,10 @@ interface Run {
   output?: { type: "agent" | "reasoning"; id: string; text: string };
   tools: Map<string, string>;
   approvals: Map<string, PendingApproval>;
+  planning?: boolean;
+  autoApprove?: boolean;
+  orchestratorPlanning?: boolean;
+  planWritten?: boolean;
   stopped?: boolean;
   done?: Promise<void>;
 }
@@ -63,9 +71,44 @@ const effortOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max",
 const values = (select?: SelectOption) => select?.options.flatMap((o) => "options" in o ? o.options : [o]) ?? [];
 const selectConfig = (info: SessionInfo, name: string) => info.configOptions?.find((o) => o.type === "select" && (o.category === name || o.id === name));
 const geminiPlans = (info: SessionInfo) => values(selectConfig(info, "mode")).some((o) => o.value === "plan");
+const isPlanning = (options: SessionOptions) => options.plan ?? options.permission === "plan";
+const CARBON_NEON_DEFAULTS = orchestratorDefaults(CARBON_NEON_ORCHESTRATOR)!;
+const CARBON_NEON: ModelOption = {
+  id: CARBON_NEON_ORCHESTRATOR, label: "Orchestrator (Carbon+Neon)",
+  description: "Gemini 4 Carbon High 负责规划，Gemini 4 Neon High 负责执行。", efforts: [], orchestrator: CARBON_NEON_DEFAULTS,
+};
+const orchestratorPair = (options: SessionOptions) => options.orchestrator ?? (options.model === CARBON_NEON.id ? CARBON_NEON_DEFAULTS : undefined);
+// A legacy read-only permission (also used for restricted remote sessions) does not opt into automatic execution.
+const autoPlanning = (profileId: string, options: SessionOptions) =>
+  profileId === ANTIGRAVITY_PROFILE && options.plan === true && options.permission !== "plan";
+const autoApproval = (profileId: string, options: SessionOptions) => options.permission === "yolo" || autoPlanning(profileId, options);
+// The paired run keeps the same ACP conversation for both models. Only the executor may get auto-approvals.
+const unprompted = (profileId: string, options: SessionOptions) => profileId === ANTIGRAVITY_PROFILE && !orchestratorPair(options) && autoApproval(profileId, options);
 const boundedCount = (v: number | undefined) => typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 0;
 const notSupported = (message: string) => Object.assign(new Error(message), { code: "bad_request" });
 const EFFORT_DEFAULTS_KEY = "gemini:effort-defaults:";
+const SEARCH_GUIDANCE = "检索代码或文件时，优先使用内置的 grep、glob 或文件搜索工具；只有这些工具不适用时才调用终端。";
+const PLANNING_GUIDANCE = "先拟定方案，然后执行用户已经交代的任务；无需再次等待用户确认方案。用户只要求分析或方案时，按原要求完成。";
+const ORCHESTRATOR_PLAN_GUIDANCE = "你负责规划这条用户请求。可以只读查看工作目录。把执行步骤、约束和验证办法直接写在聊天回复里，交给下一阶段执行。遇到只要求分析、回答或给方案的请求，直接给出分析、答案或方案。请保持规划模式，不要修改文件、写计划文件或自行执行方案。";
+const ORCHESTRATOR_EXECUTE_GUIDANCE = "你负责执行本轮用户请求。使用上面的用户原文、附件和规划模型给出的方案来完成工作并检查结果。以用户实际授权为准。用户只要求分析、回答或给方案时，完成相应请求，不要修改项目。";
+
+function supportsOrchestrator(info: SessionInfo, pair: OrchestratorOptions): boolean {
+  const models = values(selectConfig(info, "model"));
+  return geminiPlans(info) && [pair.planner, pair.executor].every(({ model, effort }) => models.some((item) => item.value === model)
+    && (info.models?.availableModels?.some((item) => item.modelId === `${model}-${effort}`) ?? false));
+}
+
+function addPromptUsage(total: TurnUsage | undefined, usage: PromptResult["usage"]): TurnUsage | undefined {
+  if (!usage) return total;
+  const input = boundedCount(usage.inputTokens);
+  const reasoning = boundedCount(usage.thoughtTokens);
+  return {
+    input: (total?.input ?? 0) + input,
+    cachedInput: (total?.cachedInput ?? 0) + Math.min(input, boundedCount(usage.cachedReadTokens)),
+    output: (total?.output ?? 0) + boundedCount(usage.outputTokens) + reasoning,
+    reasoning: (total?.reasoning ?? 0) + reasoning,
+  };
+}
 
 function startupError(profileId: string, err: unknown): Error {
   if (err instanceof AcpError && /no longer supported|migrate to the Antigravity/i.test(err.message)) return notSupported("Google 已停止旧版 Gemini CLI 的个人账号访问，请在「设置 → 模型 → Gemini」用 Antigravity CLI 登录。");
@@ -85,6 +128,7 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
   private quota: AccountUsage | null = null;
   private quotaRead: Promise<AccountUsage> | null = null;
   private closing = false;
+  private readonly welcome = new NeonWelcome();
 
   constructor(store: Store, profiles: readonly ModelProfile[], private readonly detect: (profileId: string) => GeminiCommand | null = geminiCommand) {
     super(store, "gemini", undefined, profiles);
@@ -98,6 +142,8 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
     return profileId === ANTIGRAVITY_PROFILE ? this.quota : null;
   }
 
+  welcomeTip(): Promise<string | null> { return this.welcome.tip(this.detect(ANTIGRAVITY_PROFILE)); }
+
   async usage(profileId: string, refresh: boolean): Promise<AccountUsage | null> {
     if (profileId !== ANTIGRAVITY_PROFILE) return null;
     if (!refresh) return this.quota ?? emptyAntigravityUsage("展开左下角的额度面板即可读取账号额度。");
@@ -108,15 +154,17 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
       .finally(() => { this.quotaRead = null; });
   }
 
-  private async connect(profileId: string, cwd: string): Promise<Live> {
+  private async connect(profileId: string, cwd: string, autoApprove: boolean): Promise<Live> {
     const command = this.detect(profileId);
     if (!command) throw notSupported(geminiMissing(profileId));
     if (this.closing) throw notSupported("WorkStudio 正在关闭。");
     // Only the explicit login terminal may open the browser or ask for credentials.
     const env = { ...shellHelpEnv(this.store), ...withoutHostEnv(process.env), NO_BROWSER: "true" };
+    const skipPrompts = !!command.antigravity && autoApprove;
     const live: Live = {
       antigravity: command.antigravity,
-      conn: new AcpConnection({ ...command, args: [...command.args, command.antigravity ? "acp" : "--acp"], cwd, env, label: command.antigravity ? "Antigravity CLI" : "Gemini CLI", exposeStderr: false },
+      unprompted: skipPrompts,
+      conn: new AcpConnection({ ...command, args: [...command.args, command.antigravity ? "acp" : "--acp", ...(skipPrompts ? ["--dangerously-skip-permissions"] : [])], cwd, env, label: command.antigravity ? "Antigravity CLI" : "Gemini CLI", exposeStderr: false },
         async (method, p) => {
           if (method !== "session/request_permission") throw new AcpError("Unsupported ACP client request", -32601);
           return this.requestPermission(live, p as PermissionRequest);
@@ -144,8 +192,8 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
     }
   }
 
-  private async open(profileId: string, cwd: string, ref?: string): Promise<Live> {
-    const live = await this.connect(profileId, cwd);
+  private async open(profileId: string, cwd: string, ref?: string, options: SessionOptions = {}): Promise<Live> {
+    const live = await this.connect(profileId, cwd, unprompted(profileId, options));
     try {
       const info = await live.conn.request<SessionInfo>(ref ? "session/load" : "session/new", { cwd, mcpServers: [], ...(ref ? { sessionId: ref } : {}) }, 30_000);
       // ACP loadSession may omit sessionId. Ignore historical replay notifications while loading.
@@ -162,7 +210,7 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
     const model = selectConfig(info, "model");
     const thought = selectConfig(info, "thought_level");
     const planning = profileId === ANTIGRAVITY_PROFILE && geminiPlans(info);
-    const models = model ? values(model).map((o) => {
+    const models: ModelOption[] = model ? values(model).map((o) => {
       const selected = o.value === model.currentValue;
       // ACP sends base models in configOptions and supported model/effort pairs in the legacy models list.
       // For the currently selected model, thought_level is authoritative (it can be absent for Orchestrator).
@@ -176,10 +224,21 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
     }) : (info.models?.availableModels ?? []).map((m) => ({
       id: m.modelId, label: m.name || m.modelId, description: m.description, efforts: [], isDefault: m.modelId === info.models?.currentModelId,
     }));
+    if (profileId === ANTIGRAVITY_PROFILE) {
+      for (const item of models) {
+        const pair = orchestratorDefaults(item.id);
+        if (pair && supportsOrchestrator(info, pair)) item.orchestrator = pair;
+      }
+      if (supportsOrchestrator(info, CARBON_NEON_DEFAULTS)) models.push(CARBON_NEON);
+    }
+    const permissions = this.permissionModes(info).map((m) => ({ id: m.id, label: permissionNames[m.id] ?? m.name, description: m.description ?? "" }));
+    if (profileId === ANTIGRAVITY_PROFILE && !permissions.some((p) => p.id === "yolo")) {
+      permissions.push({ id: "yolo", label: "完全访问", description: "工具和终端命令自动批准，无需逐条确认。" });
+    }
     const choices: ProfileChoices = {
       profileId,
       models,
-      permissions: this.permissionModes(info).map((m) => ({ id: m.id, label: permissionNames[m.id] ?? m.name, description: m.description ?? "" })),
+      permissions,
       defaultPermission: this.defaultPermission(info) ?? "",
       ...(planning ? { geminiPlanning: true } : {}),
       source: "cli",
@@ -245,8 +304,9 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
       if (effort !== thought.currentValue) await configure(thought, effort, "Antigravity CLI 未能切换到所选推理深度。");
     }
     const modeConfig = selectConfig(info, "mode");
-    const planning = options.plan ?? options.permission === "plan";
+    const planning = isPlanning(options);
     let mode = options.permission ?? this.defaultPermission(info);
+    if (live.antigravity && mode === "yolo") mode = this.defaultPermission(info);
     if (live.antigravity && geminiPlans(info)) {
       mode = planning ? "plan" : mode === "plan" ? this.defaultPermission(info) : mode;
     } else if (options.plan === true) {
@@ -261,6 +321,11 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
       catch { throw notSupported("Gemini CLI 未能切换权限模式。"); }
       modes.currentModeId = mode;
     }
+  }
+
+  private async applyOrchestratorPlanning(live: Live, pair: OrchestratorOptions) {
+    if (!live.antigravity || !supportsOrchestrator(live.info!, pair)) throw notSupported("当前 Antigravity CLI 不支持所选的规划模型、执行模型或思考强度，请重新选择 Orchestrator 配置。");
+    await this.apply(live, { ...pair.planner, plan: true, permission: "plan" });
   }
 
   private permissionModes(info: SessionInfo): NonNullable<Modes["availableModes"]> {
@@ -285,13 +350,15 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
 
   async startSession(input: StartInput): Promise<Session> {
     if (input.resumeFrom) throw notSupported("只支持接续 WorkStudio 创建的 Gemini 会话。");
-    const live = await this.open(input.profileId, input.workspace.path);
+    const live = await this.open(input.profileId, input.workspace.path, undefined, input.options);
     try {
       const catalog = this.rememberCatalog(input.profileId, live.info!);
       // Pin the initial model so resuming after a native CLI model change preserves the Studio selection.
       const model = input.options?.model ?? catalog.models.find((m) => m.isDefault)?.id;
       const options = { ...input.options, ...(model ? { model } : {}) };
-      await this.apply(live, options);
+      const pair = orchestratorPair(options);
+      if (pair) await this.applyOrchestratorPlanning(live, pair);
+      else await this.apply(live, options);
       const s = this.createSession({
         taskId: input.taskId, topicId: input.topicId, parentId: null, kind: "main", profileId: input.profileId,
         workspaceId: input.workspace.id, title: input.title ?? "Gemini", runtimeRef: live.info!.sessionId, options,
@@ -308,6 +375,46 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
     }
   }
 
+  async detachSession(id: string): Promise<void> {
+    if (this.pending.has(id)) throw Object.assign(new Error("请等待当前回复结束后再切换渠道"), { code: "conflict" });
+    this.discardQueue(id);
+    const live = this.live.get(id);
+    if (!live) return;
+    clearTimeout(live.idle);
+    this.live.delete(id);
+    await live.conn.close(250);
+  }
+
+  async attachSession(id: string, input: AttachSessionInput): Promise<Session> {
+    this.requireSession(id);
+    const live = await this.open(input.profileId, input.workspace.path, undefined, input.options);
+    try {
+      const catalog = this.rememberCatalog(input.profileId, live.info!);
+      const model = input.options?.model ?? catalog.models.find((m) => m.isDefault)?.id;
+      const options = { ...input.options, ...(model ? { model } : {}) };
+      const pair = orchestratorPair(options);
+      if (pair) await this.applyOrchestratorPlanning(live, pair);
+      else await this.apply(live, options);
+      await this.detachSession(id);
+      const s = this.updateSession(id, {
+        runtime: "gemini",
+        profileId: input.profileId,
+        runtimeRef: live.info!.sessionId,
+        options,
+        status: "idle",
+        wake: null,
+      });
+      live.studioId = s.id;
+      if (live.defaultEfforts) this.saveEffortDefaults(s.id, live.defaultEfforts);
+      this.live.set(s.id, live);
+      this.armIdle(live);
+      return s;
+    } catch (err) {
+      await live.conn.close(250);
+      throw err;
+    }
+  }
+
   private armIdle(live: Live) {
     clearTimeout(live.idle);
     if (!live.conn.alive || live.busy || this.closing) return;
@@ -316,7 +423,8 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
 
   async sendMessage(id: string, text: string, images: readonly Attachment[] = [], opts: SendOptions = {}): Promise<{ mode: SendMode }> {
     this.writable(id);
-    const item = this.appendItem(id, { type: "user", text, delivery: "waiting", ...(images.length ? { images: images.map((a) => ({ id: a.id, path: a.path })) } : {}) });
+    const queued = this.pending.has(id);
+    const item = this.appendItem(id, { type: "user", text, ...(queued ? { delivery: "waiting" as const } : {}), ...(images.length ? { images: images.map((a) => ({ id: a.id, path: a.path })) } : {}) });
     return this.submit(id, { itemId: item.id, text, images }, opts);
   }
 
@@ -324,7 +432,8 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
     this.writable(id);
     const item = this.store.getItem(itemId);
     if (item?.type !== "user" || item.sessionId !== id || (item.delivery !== "unsent" && item.delivery !== "held")) throw notSupported("这条消息不能重新发送。");
-    this.updateItem(itemId, (it) => it.type === "user" ? withDelivery(it, "waiting") : it);
+    const queued = this.pending.has(id);
+    this.updateItem(itemId, (it) => it.type === "user" ? withDelivery(it, queued ? "waiting" : undefined) : it);
     return this.submit(id, { itemId, text: item.text, images }, opts);
   }
 
@@ -352,6 +461,7 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
   }
 
   private startRun(id: string, draft: Draft) {
+    this.updateItem(draft.itemId, (it) => it.type === "user" && it.delivery === "waiting" ? withDelivery(it, undefined) : it);
     const startedAt = this.now().toISOString();
     const turn = this.appendItem(id, { type: "turn", state: "running", startedAt, turnId: newId("gem") });
     const run: Run = { draft, turnId: turn.id, tools: new Map(), approvals: new Map() };
@@ -368,20 +478,32 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
     let sent = false;
     try {
       const session = this.writable(id);
+      const pair = orchestratorPair(session.options);
+      run.planning = isPlanning(session.options);
+      run.orchestratorPlanning = !!pair;
+      run.autoApprove = autoApproval(session.profileId, session.options);
+      // Antigravity's bypass is a process flag. Leaving or entering it requires a fresh process for this same session.
+      if (live?.conn.alive && live.unprompted !== unprompted(session.profileId, session.options)) await live.conn.close(250);
       if (!live?.conn.alive) {
         const cwd = this.store.getWorkspace(session.workspaceId)?.path;
         if (!cwd || !isAbsolute(cwd)) throw notSupported("Gemini 会话的工作目录找不到了。");
-        live = await this.open(session.profileId, cwd, session.runtimeRef!);
+        live = await this.open(session.profileId, cwd, session.runtimeRef!, session.options);
         live.studioId = id;
         if (live.antigravity) live.defaultEfforts = this.loadEffortDefaults(id);
         this.live.set(id, live);
       }
       clearTimeout(live.idle);
       live.busy = run;
-      if (!run.stopped) await this.apply(live, session.options);
       if (!run.stopped) {
-        const prompt: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> = [];
+        if (pair) await this.applyOrchestratorPlanning(live, pair);
+        else await this.apply(live, session.options);
+      }
+      if (!run.stopped) {
+        const prompt: PromptBlock[] = [];
         if (run.draft.text) prompt.push({ type: "text", text: run.draft.text });
+        prompt.push({ type: "text", text: SEARCH_GUIDANCE });
+        if (pair) prompt.push({ type: "text", text: ORCHESTRATOR_PLAN_GUIDANCE });
+        else if (autoPlanning(session.profileId, session.options)) prompt.push({ type: "text", text: PLANNING_GUIDANCE });
         for (const a of run.draft.images) {
           if (!a.mime.startsWith("image/")) throw notSupported("Gemini CLI 这里只接收图片附件。");
           prompt.push({ type: "image", data: (await readFile(a.path)).toString("base64"), mimeType: a.mime });
@@ -389,16 +511,25 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
         if (!run.stopped) {
           this.updateItem(run.draft.itemId, (it) => it.type === "user" ? withDelivery(it, undefined) : it);
           sent = true;
-          const result = await live.conn.request<PromptResult>("session/prompt", { sessionId: live.info!.sessionId, prompt }, 0);
+          const active = live;
+          const send = async (blocks: PromptBlock[]) => {
+            const result = await active.conn.request<PromptResult>("session/prompt", { sessionId: active.info!.sessionId, prompt: blocks }, 0);
+            usage = addPromptUsage(usage, result.usage);
+            return result;
+          };
+          let result = await send(prompt);
+          if (pair && !run.stopped && result.stopReason === "end_turn" && session.options.permission !== "plan") {
+            if (!run.planWritten) throw notSupported("规划模型没有输出方案，本轮未交给执行模型。");
+            this.finishOutput(run);
+            await this.apply(live, { ...pair.executor, permission: session.options.permission, plan: false });
+            run.orchestratorPlanning = false;
+            run.planning = false;
+            if (!run.stopped) result = await send([{ type: "text", text: ORCHESTRATOR_EXECUTE_GUIDANCE }]);
+          }
           if (result.stopReason === "cancelled") state = "interrupted";
           else if (result.stopReason !== "end_turn") {
             state = "failed";
             error = "Gemini CLI 提前结束了本轮回复。";
-          }
-          if (result.usage) {
-            const input = boundedCount(result.usage.inputTokens);
-            const reasoning = boundedCount(result.usage.thoughtTokens);
-            usage = { input, cachedInput: Math.min(input, boundedCount(result.usage.cachedReadTokens)), output: boundedCount(result.usage.outputTokens) + reasoning, reasoning };
           }
         }
       }
@@ -436,6 +567,7 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
     const type = update.sessionUpdate === "agent_message_chunk" ? "agent" : update.sessionUpdate === "agent_thought_chunk" ? "reasoning" : null;
     const chunk = update.content?.type === "text" ? update.content.text : undefined;
     if (type && chunk) {
+      if (run.orchestratorPlanning && type === "agent" && chunk.trim()) run.planWritten = true;
       if (run.output?.type === type) {
         run.output.text += chunk;
         this.emitTransient({ type: "item.delta", sessionId: id, itemId: run.output.id, append: chunk });
@@ -461,6 +593,19 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
     const run = live.busy;
     const id = live.studioId;
     if (!run || !id || run.stopped || p?.sessionId !== live.info?.sessionId || !Array.isArray(p.options)) return Promise.resolve(cancelled);
+    const allowOnce = p.options.find((o) => o.kind === "allow_once");
+    if (run.orchestratorPlanning) {
+      const kind = p.toolCall?.kind;
+      const readOnly = kind === "read" || kind === "search" || (kind === "execute" && autoApproveGeminiTerminal(geminiTerminalPolicy(this.store), p.toolCall.rawInput, true));
+      return Promise.resolve(allowOnce && readOnly ? { outcome: { outcome: "selected", optionId: allowOnce.optionId } } : cancelled);
+    }
+    if (run.autoApprove) {
+      const allowed = allowOnce ?? p.options.find((o) => o.kind === "allow_always");
+      return Promise.resolve(allowed ? { outcome: { outcome: "selected", optionId: allowed.optionId } } : cancelled);
+    }
+    if (allowOnce && p.toolCall?.kind === "execute" && autoApproveGeminiTerminal(geminiTerminalPolicy(this.store), p.toolCall.rawInput, !!run.planning)) {
+      return Promise.resolve({ outcome: { outcome: "selected", optionId: allowOnce.optionId } });
+    }
     const approvalId = newId("gap");
     const item = this.appendItem(id, { type: "approval", approvalId, kind: p.toolCall?.kind === "execute" ? "command" : "permissions", summary: p.toolCall?.title ?? "Gemini CLI 请求执行工具", state: "pending" });
     const decision = new Promise<Outcome>((resolve) => run.approvals.set(approvalId, { itemId: item.id, options: p.options, resolve }));
@@ -526,10 +671,12 @@ export class GeminiRuntime extends RuntimeBase implements SessionRuntimeApi {
 
   async closeAll(): Promise<void> {
     this.closing = true;
+    const welcomeClosed = this.welcome.close();
     const pending = [...this.pending];
     for (const [id] of pending) { this.discardQueue(id); await this.interrupt(id); }
     await Promise.all([...this.connections].map((live) => live.conn.close(250)));
     await Promise.all(pending.map(([, run]) => run.done));
     await Promise.allSettled(this.probing.values());
+    await welcomeClosed;
   }
 }

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { homedir } from "node:os";
 import { HOST_DEFAULT_PORT, inTurn, type ModelProfile } from "@amo-studio/protocol";
 import { startHostServer, type HostServer } from "./http/server.js";
 import { CodexRuntime, type CodexServers } from "./runtime/codex/codex-runtime.js";
@@ -9,6 +10,9 @@ import { ClaudeRuntime } from "./runtime/claude/claude-runtime.js";
 import { ClaudeAccounts } from "./runtime/claude/accounts.js";
 import { CLAUDE_CODE_MISSING, findClaudeCode } from "./runtime/claude/executable.js";
 import { DshRuntime } from "./runtime/dsh/dsh-runtime.js";
+import { CageRuntime } from "./runtime/cage/cage-runtime.js";
+import { CAGE_MISSING_MESSAGE, findCageExecutable } from "./runtime/cage/cage-env.js";
+import { syncCageExternalStats } from "./runtime/cage/cage-external-stats.js";
 import { GeminiRuntime } from "./runtime/gemini/gemini-runtime.js";
 import { geminiCommand, geminiMissing } from "./runtime/gemini/install.js";
 import type { FolderAccess } from "./runtime/dsh/folder-access.js";
@@ -188,6 +192,7 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
   let manager: CodexServerManager | undefined;
   let claude: ClaudeRuntime | undefined;
   let dsh: DshRuntime | undefined;
+  let cage: CageRuntime | undefined;
   let gemini: GeminiRuntime | undefined;
   try {
     // An earlier Host's 「asked to stop」 mark: this one has not been asked.
@@ -223,7 +228,7 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
       // DSH sessions need a built clone (设置 → 模型), Claude sessions a Claude Code (the portable build ships none); until
       // then the profile stays out of the pickers.
       unavailable: (p) =>
-        p.runtime === "gemini" && !geminiCommand(p.id) ? geminiMissing(p.id) : p.runtime === "dsh" && !options.dshAgent ? (dshUnavailable(liveKv) ?? undefined) : p.runtime === "claude" && !findClaudeCode() ? CLAUDE_CODE_MISSING : undefined,
+        p.runtime === "gemini" && !geminiCommand(p.id) ? geminiMissing(p.id) : p.runtime === "dsh" && !options.dshAgent ? (dshUnavailable(liveKv) ?? undefined) : p.runtime === "claude" && !findClaudeCode() ? CLAUDE_CODE_MISSING : p.runtime === "cage" && !findCageExecutable() ? CAGE_MISSING_MESSAGE : undefined,
     });
     const profiles = channels.profiles;
     manager = options.servers
@@ -317,7 +322,8 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
       ...(options.dshAutoStallMs !== undefined ? { autoStallMs: options.dshAutoStallMs } : {}),
     });
     const geminiRuntime = gemini = new GeminiRuntime(store, profiles);
-    const runtime = new RuntimeRouter(store, profiles, { codex, claude, dsh, gemini });
+    const cageRuntime = cage = new CageRuntime({ store, profiles });
+    const runtime = new RuntimeRouter(store, profiles, { codex, claude, dsh, gemini, cage });
     const liveStore = store;
     const claudeConfigFile = options.claudeConfigFile ?? personClaudeConfig(localClaudeHome, !!options.localClaudeHome || !!(options.claudeBaseEnv ?? process.env).CLAUDE_CONFIG_DIR?.trim());
     const service = new HostService(store, runtime, profiles, {
@@ -327,11 +333,13 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
       claudeConfigFile,
       ...(!options.profiles && process.env.AMO_STUDIO_TEST !== "1" ? { meterPaths: {
         codex: process.env.CODEX_SQLITE_HOME || codexHomeOf(options.codexEnv ?? process.env), claude: localClaudeHome, claudeConfig: claudeConfigFile,
+        antigravity: ["antigravity", "antigravity-ide", "antigravity-cli"].map(name => join(homedir(), ".gemini", name, "conversations")),
       } } : {}),
       ...(options.codexEnv?.CODEX_HOME ? { codexHome: options.codexEnv.CODEX_HOME } : {}),
       claudeAccounts,
       channels,
       recheckGemini: (profileId) => geminiRuntime.recheck(profileId),
+      ...(process.env.AMO_STUDIO_TEST !== "1" ? { neonWelcomeTip: () => geminiRuntime.welcomeTip() } : {}),
       translateText: async (profile, model, input) => {
         const day = localDate(Date.now())!;
         return translateText(await translationEndpoint(profile, channels.codexProviders, credentials, servers, options.codexEnv ?? process.env), model, input, fetch, (allInput, cached, output) => {
@@ -341,6 +349,7 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
         });
       },
       dsh,
+      syncCageStats: () => syncCageExternalStats(liveStore),
       // A Codex channel's address or key is fixed when its app-server starts: restart it, unless a session on it is busy.
       restartProfileServer: async (profileId) => {
         if (!manager?.handle(profileId)) return true;
@@ -437,6 +446,7 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
         await finalClaude.closeAll();
         await finalDsh.closeAll();
         await geminiRuntime.closeAll();
+        await cageRuntime.closeAll();
         const s = finalManager ?? options.servers;
         if (keepServers) s?.detachAll?.();
         else await s?.stopAll?.();
@@ -451,6 +461,7 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
     await http?.close();
     await dsh?.closeAll();
     await gemini?.closeAll();
+    await cage?.closeAll();
     await manager?.stopAll();
     store?.close();
     release();

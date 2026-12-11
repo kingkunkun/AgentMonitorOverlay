@@ -77,10 +77,30 @@ describe("open in", () => {
     expect(service.openIn.launches).toEqual([]);
   });
 
-  it("tells whether VS Code is there", async () => {
-    const r = await api<{ vscode: boolean }>("GET", "/api/open-in/apps");
+  it("tells which editors are installed", async () => {
+    const r = await api<{ vscode: boolean; antigravity: boolean }>("GET", "/api/open-in/apps");
     expect(r.status).toBe(200);
     expect(typeof r.data.vscode).toBe("boolean");
+    expect(typeof r.data.antigravity).toBe("boolean");
+  });
+
+  it.skipIf(process.platform !== "win32")("opens a project file in Antigravity IDE at its line and column", async () => {
+    vi.stubEnv("LOCALAPPDATA", root);
+    const install = join(root, "Programs", "Antigravity IDE");
+    const exe = join(install, "Antigravity IDE.exe");
+    const cli = join(install, "resources", "app", "out", "cli.js");
+    mkdirSync(join(install, "resources", "app", "out"), { recursive: true });
+    writeFileSync(exe, "");
+    writeFileSync(cli, "");
+    const ws = (await api<Workspace>("POST", "/api/workspaces", { path: makeProject() })).data;
+    const path = join(ws.path, "Assets", "Player.cs");
+    expect((await api("GET", "/api/open-in/apps")).data).toMatchObject({ antigravity: true });
+    const opened = await api<OpenInResult>("POST", "/api/open-in", {
+      app: "antigravity", workspaceId: ws.id, path: "Assets/Player.cs", line: 7, column: 3,
+    });
+    expect(opened.status).toBe(200);
+    expect(opened.data).toEqual({ app: "antigravity", path, dryRun: true });
+    expect(service.openIn.launches.at(-1)).toEqual({ command: exe, args: [cli, "--goto", `${path}:7:3`], env: { ELECTRON_RUN_AS_NODE: "1" } });
   });
 
   it("finds VS Code's CLI script through bin/code.cmd", () => {

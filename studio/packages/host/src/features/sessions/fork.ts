@@ -49,7 +49,9 @@ export function forkTurns(items: readonly SessionItem[], runtime: SessionRuntime
     const why =
       runtime === "dsh"
         ? "DeepSeek 会话不能分支：DSH 不支持"
-        : turn.state === "running"
+        : runtime === "cage"
+          ? "安全隔离限制：Cage 会话不支持分支"
+          : turn.state === "running"
           ? "这一轮还在跑，等它结束再分支"
           : runtime === "claude" && !turn.forkPoint && !latest
             ? "这一轮是 Studio 开始记录分支位置之前跑的，只能从最新一轮分支"

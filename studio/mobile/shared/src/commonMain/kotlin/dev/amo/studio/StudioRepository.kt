@@ -564,7 +564,7 @@ class StudioRepository(private val platform: Platform) {
         val identity = listOf(state.value.account?.server, state.value.account?.name, task.peer.identity, task.id, row.str("id")).joinToString("\n")
         drafts.put("draft-" + identity.encodeUtf8().sha256().hex(), draft)
         val previousIdentity = listOf(state.value.account?.server, state.value.account?.name, task.peer.identity, task.id, oldSession.id).joinToString("\n")
-        drafts.remove("draft-" + previousIdentity.encodeUtf8().sha256().hex())
+        if (previousIdentity != identity) drafts.remove("draft-" + previousIdentity.encodeUtf8().sha256().hex())
         fetchTask(task.peer, task.id)
         if (state.value.selectedTask?.key == task.key) selectSession(state.value.sessions.find { it.id == row.str("id") } ?: session(row, null, task.project))
         if (options != null) command(task.peer, "rt.options", JSONObject().put("sessionId", row.str("id")).put("options", options))

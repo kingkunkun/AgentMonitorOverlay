@@ -15,6 +15,7 @@ electron.contextBridge.exposeInMainWorld("amo", {
   },
   /** The 便签 program (2026-10-23): it is not inside Studio. */
   notes: {
+    openAttachment: (id: string, folder: string): Promise<void> => electron.ipcRenderer.invoke("amo:notes-open-attachment", id, folder),
     openSettings: (): Promise<void> => electron.ipcRenderer.invoke("amo:notes-open-settings"),
     closeSettings: (): void => electron.ipcRenderer.send("amo:notes-close-settings"),
     pickFolder: (start?: string | null): Promise<string | null> => electron.ipcRenderer.invoke("amo:notes-pick-folder", start ?? undefined),

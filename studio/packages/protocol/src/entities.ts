@@ -1,6 +1,7 @@
 // Core entities shared by Host, app and UI. See docs/next-gen-vision-architecture-2026-10.md and
 // studio/design/interaction-notes.md for the meaning of each state.
 import type { QuestionFields } from "./questions.js";
+import type { OrchestratorOptions } from "./orchestrator.js";
 
 export type Id = string;
 /** ISO-8601 timestamp. */
@@ -85,9 +86,9 @@ export interface Topic {
  * (远程, step 2, 2026-10-29): this computer's copy of a session that runs on a paired device; what is sent to it goes
  * there through the team server (features/remote/).
  */
-export type SessionRuntime = "codex" | "claude" | "dsh" | "gemini" | "remote";
+export type SessionRuntime = "codex" | "claude" | "dsh" | "gemini" | "cage" | "remote";
 /** How the runtime is named next to a profile ("Codex · DeepSeek", "DSH · DeepSeek"). */
-export const RUNTIME_LABELS: Record<SessionRuntime, string> = { codex: "Codex", claude: "Claude", dsh: "DSH", gemini: "Gemini CLI", remote: "远程" };
+export const RUNTIME_LABELS: Record<SessionRuntime, string> = { codex: "Codex", claude: "Claude", dsh: "DSH", gemini: "Gemini CLI", cage: "Cage", remote: "远程" };
 export type SessionKind = "main" | "fork" | "sub";
 
 /**
@@ -140,6 +141,8 @@ export interface ModelProfile {
 export interface SessionOptions {
   model?: string;
   effort?: string;
+  /** Overrides the two roles of an Antigravity Orchestrator preset for this session. */
+  orchestrator?: OrchestratorOptions;
   permission?: string;
   /** Explicit Codex collaboration mode or Antigravity Planning workflow; applies on the next turn. */
   plan?: boolean;

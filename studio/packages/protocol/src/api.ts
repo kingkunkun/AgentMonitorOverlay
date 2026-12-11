@@ -10,6 +10,7 @@ import type { FileRoutes } from "./files.js";
 import type { GitReviewRoutes } from "./gitreview.js";
 import type { MaintenanceRoutes } from "./maintenance.js";
 import type { MarkRoutes } from "./marks.js";
+import type { OrchestratorOptions } from "./orchestrator.js";
 import type { McpRoutes } from "./mcp.js";
 import type { OpenInRoutes } from "./openin.js";
 import type { PromptTemplateRoutes } from "./prompt-templates.js";
@@ -141,6 +142,8 @@ export interface ModelOption {
   /** Reasoning efforts this model takes (CLI values: low, medium, high, xhigh, max…); empty when it has none. */
   efforts: string[];
   defaultEffort?: string;
+  /** Initial choices shown in the Antigravity Orchestrator editor. */
+  orchestrator?: OrchestratorOptions;
   /** What the profile runs when no model is chosen. */
   isDefault?: boolean;
   /**
@@ -160,6 +163,12 @@ export interface PermissionOption {
 }
 
 /** What a profile offers: its models (with efforts) and its permission settings. */
+export const GEMINI_TERMINAL_READERS = ["Get-ChildItem", "Select-String"] as const;
+export interface GeminiTerminalPolicy {
+  mode: "ask" | "read-only" | "always";
+  allowlist: Array<(typeof GEMINI_TERMINAL_READERS)[number]>;
+}
+
 export interface ProfileChoices {
   profileId: Id;
   models: ModelOption[];
@@ -642,7 +651,7 @@ export interface DshCheck {
 }
 
 /** Only counters from the Host computer. Account quotas (GET /api/usage) have a different scope and unit. */
-export type TokenSource = "studio" | "codex" | "claude" | "claude-shared";
+export type TokenSource = "studio" | "codex" | "claude" | "claude-shared" | "gemini-antigravity";
 export interface TokenSourceReport {
   source: TokenSource;
   status: "available" | "partial" | "unavailable";
@@ -757,6 +766,9 @@ export interface HostRoutes
   "GET /api/settings": { req: void; res: StudioSettings };
   "POST /api/gemini/check": { req: { profileId: string } | void; res: ProfileChoices };
   "POST /api/gemini/login": { req: { profileId: string } | void; res: { ok: true } };
+  "POST /api/new-chat/welcome-tip": { req: void; res: { text: string | null } };
+  "GET /api/gemini/terminal-policy": { req: void; res: GeminiTerminalPolicy };
+  "PUT /api/gemini/terminal-policy": { req: GeminiTerminalPolicy; res: GeminiTerminalPolicy };
   /** The Claude Code that Claude sessions run on (2026-10-24). */
   "GET /api/claude-code": { req: void; res: ClaudeCodeStatus };
   /** Looks for it again (e.g. just installed); the channels on Claude Code follow (`profiles.updated`). */
@@ -947,7 +959,7 @@ export interface HostRoutes
   /** Renames the session in its runtime too (Codex thread name, Claude session title). */
   "PATCH /api/sessions/:id": { req: { title: string }; res: Session };
   /** Switches the session's model, effort or permissions (null clears back to the default). Codex: from the next turn. */
-  "PATCH /api/sessions/:id/options": { req: { model?: string | null; effort?: string | null; permission?: string | null; fast?: boolean | null; plan?: boolean }; res: Session };
+  "PATCH /api/sessions/:id/options": { req: { model?: string | null; effort?: string | null; permission?: string | null; fast?: boolean | null; plan?: boolean; orchestrator?: OrchestratorOptions | null }; res: Session };
   "POST /api/sessions/:id/continue": { req: { profileId: string; model?: string | null }; res: Session };
   /** Archives the session together with its forks and subagents; returns every session changed. */
   "POST /api/sessions/:id/archive": { req: void; res: Session[] };

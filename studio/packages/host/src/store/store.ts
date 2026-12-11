@@ -293,7 +293,7 @@ export class Store extends DocumentStore {
   }
 
   /** `wake: null` (or one with neither part) clears it. */
-  updateSession(id: Id, patch: Partial<Pick<Session, "title" | "status" | "writer" | "runtimeRef" | "profileId" | "options" | "wake">>): Session {
+  updateSession(id: Id, patch: Partial<Pick<Session, "title" | "status" | "writer" | "runtime" | "runtimeRef" | "profileId" | "options" | "wake">>): Session {
     const s = this.getSession(id);
     if (!s) throw new Error(`session ${id} not found`);
     const at = this.timestamp();
@@ -303,8 +303,8 @@ export class Store extends DocumentStore {
     const wake = patch.wake === undefined ? s.wake : patch.wake;
     const next: Session = { ...rest, ...(wake && (wake.loop || wake.limit) ? { wake } : {}) };
     this.db
-      .prepare("UPDATE sessions SET title = ?, status = ?, writer = ?, runtime_ref = ?, profile_id = ?, options = ?, wake = ?, updated_at = ?, ended_at = ? WHERE id = ?")
-      .run(next.title, next.status, next.writer, next.runtimeRef, next.profileId, JSON.stringify(next.options), next.wake ? JSON.stringify(next.wake) : null, next.updatedAt, next.endedAt ?? null, id);
+      .prepare("UPDATE sessions SET title = ?, status = ?, writer = ?, runtime = ?, runtime_ref = ?, profile_id = ?, options = ?, wake = ?, updated_at = ?, ended_at = ? WHERE id = ?")
+      .run(next.title, next.status, next.writer, next.runtime, next.runtimeRef, next.profileId, JSON.stringify(next.options), next.wake ? JSON.stringify(next.wake) : null, next.updatedAt, next.endedAt ?? null, id);
     return next;
   }
 
@@ -580,10 +580,11 @@ export class Store extends DocumentStore {
   /** Items still under way: a pending approval or question, a reply streaming, a tool, command, turn or compaction running. */
   /** Every turn that recorded usage, with only what 设置 → 统计 needs (SQLite reads the JSON; nothing else is parsed). */
   listTurnUsage() {
-    type MeterTurn = { profileId: string; runtime: string; ref: string | null; startedAt: string; input: number; cached: number; output: number };
+    type MeterTurn = { profileId: string; runtime: string; ref: string | null; startedAt: string; endedAt: string | null; input: number; cached: number; output: number };
     return this.db
       .prepare(
         `SELECT s.profile_id AS profileId, s.runtime, s.runtime_ref AS ref, COALESCE(json_extract(body, '$.startedAt'), i.created_at) AS startedAt,
+                json_extract(body, '$.endedAt') AS endedAt,
                 COALESCE(json_extract(body, '$.usage.input'), 0) AS input, COALESCE(json_extract(body, '$.usage.cachedInput'), 0) AS cached,
                 COALESCE(json_extract(body, '$.usage.output'), 0) AS output
            FROM items i JOIN sessions s ON s.id=i.session_id WHERE i.type='turn' AND s.runtime!='remote' AND json_extract(body, '$.usage') IS NOT NULL`,

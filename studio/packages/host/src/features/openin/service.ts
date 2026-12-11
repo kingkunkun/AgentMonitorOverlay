@@ -7,12 +7,12 @@ import { MAX_TEXT_FILE_BYTES, PAGE_ASSET_TYPES, PREVIEW_IMAGE_TYPES, type Id, ty
 import { HostError } from "../../core/shared.js";
 import { Feature } from "../../core/feature.js";
 
-const APPS: readonly OpenInApp[] = ["vscode", "explorer", "default"];
+const APPS: readonly OpenInApp[] = ["vscode", "antigravity", "explorer", "default"];
 /** Bytes looked at to tell a binary file (a NUL among them). */
 const SNIFF_BYTES = 8000;
 
-/** How VS Code is started: its own CLI script when the install has one (what `code` runs), else Code.exe itself. */
-interface VsCode {
+/** Launch the editor's CLI script, or the executable itself when it accepts file arguments. */
+interface Editor {
   exe: string;
   cli: string | null;
 }
@@ -25,13 +25,14 @@ export interface OpenInLaunch {
 }
 
 /**
- * Opens files outside Studio (stage 12): in VS Code at a line, in Explorer with the file selected, or in its default
+ * Opens files outside Studio: in an editor at a line, in Explorer with the file selected, or in its default
  * program; and reads one for a quick look. Programs start detached through execFile/spawn, never a shell.
  */
 export class OpenInFeature extends Feature {
   /** Test runs (AMO_STUDIO_TEST=1) only record launches. */
   readonly launches: OpenInLaunch[] = [];
-  private vscode: Promise<VsCode | null> | null = null;
+  private vscode: Promise<Editor | null> | null = null;
+  private antigravity: Promise<Editor | null> | null = null;
   /** 页面旁边的文件: key → the folder it serves, and the way back (lowercased: Windows paths). */
   private readonly pageRoots = new Map<string, string>();
   private readonly pageKeyOf = new Map<string, string>();
@@ -41,7 +42,8 @@ export class OpenInFeature extends Feature {
   }
 
   async apps(): Promise<OpenInApps> {
-    return { vscode: (await this.findVsCode()) !== null };
+    const [vscode, antigravity] = await Promise.all([this.findEditor("vscode"), this.findEditor("antigravity")]);
+    return { vscode: vscode !== null, antigravity: antigravity !== null };
   }
 
   async open(input: Partial<OpenInRequest>): Promise<OpenInResult> {
@@ -50,10 +52,11 @@ export class OpenInFeature extends Feature {
     const path = this.resolve(input.path, input.workspaceId);
     if (!existsSync(path)) throw new HostError("not_found", `${path} does not exist`);
     const isDir = (await stat(path)).isDirectory();
+    const editor = app === "vscode" || app === "antigravity";
     let launch: OpenInLaunch;
-    if (app === "vscode") {
-      const code = await this.findVsCode();
-      if (!code) throw new HostError("not_found", "VS Code was not found on this machine");
+    if (editor) {
+      const code = await this.findEditor(app);
+      if (!code) throw new HostError("not_found", app === "vscode" ? "VS Code was not found on this machine" : "没有找到 Antigravity IDE。");
       const line = positive(input.line);
       const column = positive(input.column);
       const target = isDir ? [path] : line ? ["--goto", `${path}:${line}${column ? `:${column}` : ""}`] : [path];
@@ -64,7 +67,7 @@ export class OpenInFeature extends Feature {
     } else {
       launch = { command: "explorer.exe", args: [`"${path}"`] };
     }
-    this.launch(launch, app !== "vscode");
+    this.launch(launch, !editor);
     return { app, path, dryRun: this.dryRun };
   }
 
@@ -156,9 +159,8 @@ export class OpenInFeature extends Feature {
     child.unref();
   }
 
-  private findVsCode(): Promise<VsCode | null> {
-    this.vscode ??= locateVsCode();
-    return this.vscode;
+  private findEditor(app: "vscode" | "antigravity"): Promise<Editor | null> {
+    return app === "vscode" ? (this.vscode ??= locateVsCode()) : (this.antigravity ??= locateAntigravity());
   }
 }
 
@@ -193,7 +195,7 @@ export function decode(data: Buffer): string | null {
 }
 
 /** Windows: App Paths (user, then machine), the usual install folders, then `code` on PATH. */
-async function locateVsCode(): Promise<VsCode | null> {
+async function locateVsCode(): Promise<Editor | null> {
   if (process.platform !== "win32") return null;
   const candidates: string[] = [];
   for (const hive of ["HKCU", "HKLM"]) {
@@ -208,18 +210,46 @@ async function locateVsCode(): Promise<VsCode | null> {
   return exe ? { exe, cli: cliScript(exe) } : null;
 }
 
-/** The CLI script `bin/code.cmd` runs (`<install>\<commit>\resources\app\out\cli.js` in current installs). */
-export function cliScript(exe: string): string | null {
+/** Prefer the current IDE. The older Antigravity.exe is an editor only if it ships its editor CLI. */
+async function locateAntigravity(): Promise<Editor | null> {
+  if (process.platform !== "win32") return null;
+  const env = process.env;
+  const roots = [env.LOCALAPPDATA && join(env.LOCALAPPDATA, "Programs"), env.ProgramFiles, env["ProgramFiles(x86)"]].filter((p): p is string => !!p);
+  const pathDirs = (env.PATH ?? "").split(";").map((p) => p.trim().replace(/^"|"$/g, "")).filter(isAbsolute);
+  for (const [folder, name, shim] of [
+    ["Antigravity IDE", "Antigravity IDE.exe", "antigravity-ide.cmd"],
+    ["Antigravity", "Antigravity.exe", "antigravity.cmd"],
+  ] as const) {
+    const find = (candidates: string[]): Editor | null => {
+      for (const c of candidates) {
+        const exe = normalize(c.replace(/^"|"$/g, ""));
+        if (!isAbsolute(exe) || !existsSync(exe)) continue;
+        const cli = cliScript(exe, shim);
+        if (cli) return { exe, cli };
+      }
+      return null;
+    };
+    const installed = find([...roots.map((root) => join(root, folder, name)), ...pathDirs.flatMap((dir) => [join(dir, name), join(dir, "..", name)])]);
+    if (installed) return installed;
+    const registered = await Promise.all(["HKCU", "HKLM"].map((hive) => regDefault(`${hive}\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${name}`)));
+    const found = find(registered.filter((value): value is string => value !== null));
+    if (found) return found;
+  }
+  return null;
+}
+
+/** The CLI script the editor's bin shim runs, including versioned resource folders. */
+export function cliScript(exe: string, shim = "code.cmd"): string | null {
   const root = dirname(exe);
   try {
-    const cmd = readFileSync(join(root, "bin", "code.cmd"), "utf8");
+    const cmd = readFileSync(join(root, "bin", shim), "utf8");
     const m = /%~dp0\.\.\\([^"\r\n]*cli\.js)/i.exec(cmd);
     if (m) {
       const cli = join(root, m[1]!);
       if (existsSync(cli)) return cli;
     }
   } catch {
-    // no bin/code.cmd: fall through
+    // No bin shim: check the standard script location.
   }
   const flat = join(root, "resources", "app", "out", "cli.js");
   return existsSync(flat) ? flat : null;

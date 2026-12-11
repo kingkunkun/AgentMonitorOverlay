@@ -3,19 +3,21 @@ import type { Id } from "./entities.js";
 // Files outside Studio (stage 12, S12-0): open one in an editor or the file manager, and read one for a quick look.
 // Paths are absolute, or relative to a project when `workspaceId` is given.
 
-/** Where a file opens: VS Code (at a line), the file manager with it selected, or its default program. */
-export type OpenInApp = "vscode" | "explorer" | "default";
+/** Where a file opens: an editor, the file manager with it selected, or its default program. */
+export type OpenInApp = "vscode" | "antigravity" | "explorer" | "default";
 
 export interface OpenInApps {
   /** VS Code was found on this machine (registry App Paths, its usual install folders, or `code` on PATH). */
   vscode: boolean;
+  /** The Antigravity IDE (not the agent CLI) was found on this machine. */
+  antigravity: boolean;
 }
 
 export interface OpenInRequest {
   path: string;
   workspaceId?: Id;
   app: OpenInApp;
-  /** 1-based; VS Code only. */
+  /** 1-based; editors only. */
   line?: number;
   column?: number;
 }

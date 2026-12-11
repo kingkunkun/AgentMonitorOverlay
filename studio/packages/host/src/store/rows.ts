@@ -1,5 +1,5 @@
 import type { SQLInputValue } from "node:sqlite";
-import type { Id, Session, SessionItem, SessionOptions, SessionWake, Task, TaskColumn, TaskRemote, Topic, Workspace } from "@amo-studio/protocol";
+import { readOrchestratorOptions, type Id, type Session, type SessionItem, type SessionOptions, type SessionWake, type Task, type TaskColumn, type TaskRemote, type Topic, type Workspace } from "@amo-studio/protocol";
 
 // Rows of the store's tables as entities (stage 16 split out of store.ts).
 
@@ -126,6 +126,8 @@ function parseOptions(v: unknown): SessionOptions {
     for (const k of ["model", "effort", "permission"] as const) if (typeof o[k] === "string" && o[k]) out[k] = o[k] as string;
     if (typeof o.fast === "boolean") out.fast = o.fast;
     if (typeof o.plan === "boolean") out.plan = o.plan;
+    const orchestrator = readOrchestratorOptions(o.orchestrator, out.model);
+    if (orchestrator) out.orchestrator = orchestrator;
     // MCP 设置 (2026-11-04): the session's own choices by server name.
     if (o.mcp && typeof o.mcp === "object" && !Array.isArray(o.mcp)) {
       const mcp = Object.fromEntries(Object.entries(o.mcp as Record<string, unknown>).filter(([, x]) => typeof x === "boolean")) as Record<string, boolean>;

@@ -37,9 +37,21 @@ export interface RuntimeEvents {
   log: [string];
 }
 
+export interface AttachSessionInput {
+  profileId: Id;
+  workspace: Workspace;
+  options?: SessionOptions;
+}
+
 export interface SessionRuntimeApi {
   /** `resumeFrom` (Claude only, 接续已有会话 2026-11-05): an outside Claude session the new one goes on from (a copy of it). */
   startSession(input: { taskId: Id | null; topicId: Id | null; profileId: Id; workspace: Workspace; title?: string; text?: string; options?: SessionOptions; resumeFrom?: string }): Promise<Session>;
+  /** Binds an existing session in-place to a fresh backend thread/process on `profileId`, preserving its id and history. */
+  attachSession?(sessionId: Id, input: AttachSessionInput): Promise<Session>;
+  /** Releases live runtime resources for an existing session after it switched to another runtime in-place. */
+  detachSession?(sessionId: Id): Promise<void>;
+  /** Switches an existing session in-place across profiles or runtimes (router coordinates attach + detach). */
+  switchSession?(sessionId: Id, input: AttachSessionInput): Promise<Session>;
   /** Claude only (接续已有会话, 2026-11-05): sessions started outside Studio that a new task can go on from. */
   outsideSessions?(): Promise<OutsideSessionList>;
   /** Claude only: the end of one of those, to recognise it; null when it has no conversation. */
@@ -199,6 +211,18 @@ export class RuntimeRouter extends EventEmitter<RuntimeEvents> implements Sessio
 
   startSession(input: Parameters<SessionRuntimeApi["startSession"]>[0]) {
     return this.requireProfileRuntime(input.profileId).startSession(input);
+  }
+  async switchSession(sessionId: Id, input: AttachSessionInput): Promise<Session> {
+    const current = this.store.getSession(sessionId);
+    if (!current) throw new Error(`session ${sessionId} not found`);
+    const oldRuntime = this.byRuntime(current.runtime);
+    const newRuntime = this.requireProfileRuntime(input.profileId);
+    if (!newRuntime.attachSession) throw Object.assign(new Error("目标渠道不支持在当前对话直接切换"), { code: "bad_request" });
+    const updated = await newRuntime.attachSession(sessionId, input);
+    if (oldRuntime !== newRuntime) {
+      await oldRuntime.detachSession?.(sessionId).catch((err: unknown) => this.emit("log", `detach ${current.runtime} for ${sessionId} failed: ${String(err)}`));
+    }
+    return updated;
   }
   sendMessage(sessionId: Id, text: string, images: readonly Attachment[] = [], options: SendOptions = {}) {
     return this.forSession(sessionId).sendMessage(sessionId, text, images, options);

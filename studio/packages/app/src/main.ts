@@ -3,7 +3,7 @@ import { app, BrowserWindow, clipboard, crashReporter, dialog, ipcMain, Menu, na
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { connectHost, HostStartError, keepHostAlive, putHostJson, readHostJson, requestShutdown, stopHost, waitForExit, type HostConnection, type HostLinkOptions } from "./host-link.js";
-import { remoteInUse, remoteQuitNote, type RemoteState } from "@amo-studio/protocol";
+import { remoteInUse, remoteQuitNote, STUDIO_DISPLAY_NAME, type RemoteState } from "@amo-studio/protocol";
 import { createFocusWindow, displays, focusResizer, letTitleDragsMove, mainBounds, pagePressed, recoverLostClicks, refitFocusWindow, rescaleFocusWindow, setFocusActivatable, ShellPrefs, UI_SCALES, uiScaleOk } from "./focus-window.js";
 import { centreIn, displayFor } from "./placement.js";
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -97,7 +97,7 @@ const focusMouseSet = new WeakMap<Electron.WebContents, boolean>();
 /** 界面大小 one step (Ctrl + = / - / 0), set up with the IPC handlers. */
 let stepUiScaleRef: (dir: 1 | -1 | 0) => void = () => undefined;
 const prefs = new ShellPrefs(dataDir);
-const breakReminder = setupBreakReminder({ image: join(here, "..", "assets", "break-reminder.png"), testMode, enabled: () => prefs.breakReminder(), owner: () => mainWindow });
+const breakReminder = setupBreakReminder({ imageDir: join(studioRoot, "packages", "ui", "dist", "shin-chan"), testMode, enabled: () => prefs.breakReminder(), owner: () => mainWindow });
 // 崩溃转储 (2026-11-10): Crashpad minidumps in <data>\electron\Crashpad, on by default on the platform's test channel;
 // 设置 → 维护 turns it on or off (from the next start). Tests leave it off unless AMO_CRASH_DUMPS says otherwise.
 const crashDumps = dataChoice.firstRun ? null : startCrashDumps({ app, crashReporter }, "AMO Studio", crashDumpsChoice(prefs.crashDumps()), testMode);
@@ -196,7 +196,7 @@ async function ask(options: { message: string; detail: string; yes: string }): P
     (g.__amoQuitAsked ??= []).push(options);
     return g.__amoQuitAnswers?.shift() ?? false;
   }
-  const r = await dialog.showMessageBox({ type: "warning", title: "完全退出 WorkStudio", message: options.message, detail: options.detail, buttons: [options.yes, "取消"], defaultId: 1, cancelId: 1, noLink: true });
+  const r = await dialog.showMessageBox({ type: "warning", title: `完全退出${STUDIO_DISPLAY_NAME}`, message: options.message, detail: options.detail, buttons: [options.yes, "取消"], defaultId: 1, cancelId: 1, noLink: true });
   return r.response === 0;
 }
 
@@ -252,7 +252,7 @@ async function quitCompletely(): Promise<void> {
       stopKeepAlive?.();
       mainWindow?.hide();
       focusWindow?.hide();
-      tray?.setToolTip("WorkStudio · 正在退出…");
+      tray?.setToolTip(`${STUDIO_DISPLAY_NAME} · 正在退出…`);
       trace?.note("host", `完全退出: the Host is stopping${answer.running ? ` (${answer.running} sessions interrupted)` : ""}`);
       if (conn.pid && !(await waitForExit(conn.pid, 30_000))) trace?.note("host", "完全退出: the Host still runs after 30 s; quitting anyway");
     }
@@ -291,7 +291,7 @@ function watchRemoteUse(): void {
 }
 
 function trayItems(devUi = false): Array<{ label: string; click: () => void } | { type: "separator" }> {
-  return [{ label: "打开 Studio", click: showMain }, ...(devUi ? [{ label: "恢复安装版界面", click: () => void leaveDevUi() }] : []), { type: "separator" as const }, { label: "完全退出", click: () => void quitCompletely() }];
+  return [{ label: `打开${STUDIO_DISPLAY_NAME}`, click: showMain }, ...(devUi ? [{ label: "恢复安装版界面", click: () => void leaveDevUi() }] : []), { type: "separator" as const }, { label: "完全退出", click: () => void quitCompletely() }];
 }
 
 /**
@@ -311,9 +311,9 @@ async function leaveDevUi(): Promise<void> {
 }
 
 /** The menu on a right-click (2026-10-29, the user: like 便签's, not Windows' own; @amo-studio/traymenu). */
-const trayWindow = new TrayMenu({ label: "WorkStudio 菜单" });
+const trayWindow = new TrayMenu({ label: `${STUDIO_DISPLAY_NAME} 菜单` });
 async function openTrayMenu(): Promise<void> {
-  const entries: MenuEntry[] = [{ kind: "title", label: "WorkStudio" }];
+  const entries: MenuEntry[] = [{ kind: "title", label: STUDIO_DISPLAY_NAME }];
   for (const i of trayItems(await devUiOn())) entries.push("label" in i ? { kind: "item", label: i.label, strong: i.click === showMain, run: i.click } : { kind: "rule" });
   trayWindow.open(entries);
 }
@@ -335,7 +335,7 @@ function trayImage(): Electron.NativeImage {
 
 function createTray(): void {
   tray = new Tray(trayImage());
-  tray.setToolTip("WorkStudio");
+  tray.setToolTip(STUDIO_DISPLAY_NAME);
   tray.on("click", showMain);
   tray.on("right-click", () => void openTrayMenu());
 }
@@ -742,7 +742,7 @@ if (!app.requestSingleInstanceLock() || quitAsked(process.argv)) {
       if (!testMode) {
         const detail = err instanceof Error ? err.message : String(err);
         const text = err instanceof HostStartError ? (err.forPerson ?? `Studio 的后台（Host）没能启动：${detail}\n\n记录在 ${join(dataDir, "host.log")}。`) : `启动时出错：${detail}`;
-        dialog.showErrorBox("WorkStudio 没能启动", text);
+        dialog.showErrorBox(`${STUDIO_DISPLAY_NAME}没能启动`, text);
       }
       app.exit(1);
     });
@@ -816,7 +816,7 @@ function createMainWindow(conn: HostConnection): BrowserWindow {
     ...bounds,
     // The smallest size: kept by the resize handler below, not by the window (2026-10-15 flicker; see there).
     ...(windowMinSize ? { minWidth: MAIN_MIN.width, minHeight: MAIN_MIN.height } : {}),
-    title: "WorkStudio",
+    title: STUDIO_DISPLAY_NAME,
     icon: APP_ICON,
     // Before the page paints: the light (editorial) theme is the default.
     backgroundColor: "#efede8",

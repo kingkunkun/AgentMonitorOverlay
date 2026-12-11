@@ -1,4 +1,4 @@
-import { inTurn, type SessionOptions, type HostErrorCode, type HostEvent, type Session } from "@amo-studio/protocol";
+import { inTurn, readOrchestratorOptions, type SessionOptions, type HostErrorCode, type HostEvent, type Session } from "@amo-studio/protocol";
 
 /** Env var that carries the app-server token into an attached terminal; never put the token itself on a command line. */
 export const TERMINAL_TOKEN_ENV = "AMO_STUDIO_CODEX_TOKEN";
@@ -65,6 +65,11 @@ export function sessionOptions(v: unknown): SessionOptions {
   if (permission) out.permission = permission;
   if (typeof o.fast === "boolean") out.fast = o.fast;
   if (typeof o.plan === "boolean") out.plan = o.plan;
+  if (o.orchestrator != null) {
+    const pair = readOrchestratorOptions(o.orchestrator, model);
+    if (!pair) throw new HostError("bad_request", "请选择 Orchestrator，并设置有效的规划模型、执行模型和思考强度。");
+    out.orchestrator = pair;
+  }
   if (o.mcp && typeof o.mcp === "object" && !Array.isArray(o.mcp)) {
     const mcp = Object.fromEntries(Object.entries(o.mcp).filter(([, v]) => typeof v === "boolean")) as Record<string, boolean>;
     if (Object.keys(mcp).length) out.mcp = mcp;

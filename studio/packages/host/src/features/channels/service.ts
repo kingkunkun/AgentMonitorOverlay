@@ -17,7 +17,7 @@ import { Feature } from "../../core/feature.js";
  * 设置 → 模型 (2026-10-15): the person's own channels (a third-party Claude or Codex endpoint), hiding any channel from
  * the model pickers, and asking a channel's site for its balance. Changes go out as `profiles.updated`.
  */
-export class ChannelsFeature extends Feature {
+export class ChannelsFeature extends Feature<"stats"> {
   private readonly balances = new Map<string, { at: number; value: ChannelBalance; template?: string }>();
 
   private get registry(): ChannelRegistry {
@@ -75,13 +75,14 @@ export class ChannelsFeature extends Feature {
     }
   }
 
-  loginGemini(profileId: unknown): { ok: true } {
+  async loginGemini(profileId: unknown): Promise<{ ok: true }> {
     const id = this.geminiProfile(profileId);
     const cli = geminiCommand(id);
     if (!cli) throw new HostError("bad_request", geminiMissing(id));
     const launcher = this.options.launcher;
     const title = cli.antigravity ? "Antigravity CLI" : "Gemini CLI";
     if (!launcher || process.platform !== "win32") throw new HostError("bad_request", `请在本机终端运行 ${cli.antigravity ? "agy" : "gemini"} 并登录。`);
+    if (cli.antigravity) await this.f.stats.checkpointGemini().catch(() => this.log("切换 Gemini 登录前未能更新本机 Token 统计"));
     const command = "& " + [cli.command, ...cli.args, ...(cli.antigravity ? ["acp", "--login"] : [])].map((p) => `'${p.replace(/'/g, "''")}'`).join(" ");
     const env = Object.fromEntries(Object.entries(withoutHostEnv(process.env)).flatMap(([k, v]) => v === undefined ? [] : [[k, v]]));
     launcher.launch({ command, cwd: homedir(), env, envMode: "replace", title: `${title} 登录` });

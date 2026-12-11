@@ -5,7 +5,7 @@ import { codexThreadParams, profileGone, type CodexConfig } from "../profiles.js
 import { McpIdentities } from "../../mcp/identity.js";
 import { codexAutoCompactConfig } from "../compact.js";
 import { CODEX_DEFAULT_PERMISSION, codexPermission, codexPermissions } from "../choices.js";
-import { RuntimeBase, STOP_GRACE_MS, type ForkSpec, type RuntimeEvents, type SendOptions } from "../runtime.js";
+import { RuntimeBase, STOP_GRACE_MS, type AttachSessionInput, type ForkSpec, type RuntimeEvents, type SendOptions } from "../runtime.js";
 import { withDelivery } from "../items.js";
 import type { CodexServerHandle } from "./server-manager.js";
 import { codexUsage, isTokenExpired, reviewTarget, STANDARD_TIER, toModelOption, type CodexModel, type CodexSkill, type GetAccountRateLimitsResponse } from "./account.js";
@@ -15,6 +15,7 @@ import { newSessionState, type CodexCore, type SessionState } from "./state.js";
 import { mcpSkippedNotice } from "../mcp-launch.js";
 import { CodexCompanyTools, companyToolsUnavailable } from "./company-tools.js";
 import { RpcError } from "./rpc-client.js";
+import { LOCAL_CODEX_PROXY } from "./local-proxy.js";
 
 export { codexRetry, codexUsage, fastTier, reviewTarget } from "./account.js";
 export { describePlan, describeReview, describeTool, inputQuestions } from "./describe.js";
@@ -160,6 +161,43 @@ export class CodexRuntime extends RuntimeBase {
    * message shows at once as `waiting` (2026-11-02: before, it showed only once read, and a 停止 before that lost it
    * unseen); `now` (立即发送) then makes the turn give way to it.
    */
+  async detachSession(sessionId: Id): Promise<void> {
+    if (this.state.get(sessionId)?.activeTurnId || this.startingTurns.has(sessionId) || this.modeEdits.has(sessionId)) {
+      throw Object.assign(new Error("请等待当前回复或模式切换结束后再切换渠道"), { code: "conflict" });
+    }
+    this.state.delete(sessionId);
+  }
+
+  async attachSession(sessionId: Id, input: AttachSessionInput): Promise<Session> {
+    const current = this.requireSession(sessionId);
+    const profile = this.profile(input.profileId);
+    const handle = await this.handleFor(profile.id);
+    const token = this.options.identities?.issue();
+    const options = input.options ?? {};
+    const developerInstructions = token ? this.options.roleInstructions?.({ taskId: current.taskId, topicId: current.topicId, workspaceId: input.workspace.id }) : undefined;
+    const started = await handle.client.request("thread/start", {
+      cwd: input.workspace.path,
+      ...this.permissions(options),
+      ...this.threadParams(profile, token),
+      ...(options.model ? { model: options.model } : {}),
+      ...(developerInstructions ? { developerInstructions } : {}),
+    });
+    this.state.delete(sessionId);
+    const session = this.updateSession(sessionId, {
+      runtime: "codex",
+      profileId: profile.id,
+      runtimeRef: started.thread.id,
+      options,
+      status: "idle",
+      wake: null,
+    });
+    if (token) this.options.identities!.bind(token, session.id);
+    if (developerInstructions) this.options.roleGiven?.(session.id);
+    const skipped = this.options.servers.unsupportedMcp?.() ?? [];
+    if (skipped.length) this.appendItem(session.id, { type: "notice", level: "warning", message: mcpSkippedNotice(skipped, "Codex") });
+    return session;
+  }
+
   async sendMessage(sessionId: Id, text: string, images: readonly Attachment[] = [], options: SendOptions = {}): Promise<{ mode: "start" | "steer" }> {
     return this.send(sessionId, text, images, [], options);
   }
@@ -322,16 +360,24 @@ export class CodexRuntime extends RuntimeBase {
   }
 
   /**
-   * The ChatGPT login's quota (the profile with no provider of its own): `account/rateLimits/read`, kept up to date by
-   * `account/rateLimits/updated`. Without `refresh` only what was read before (no app-server is started for it).
+   * This app-server RPC reads the local ChatGPT login even when the built-in profile routes model requests to OpenCodex.
+   * A plain read uses the cache and never starts an app-server.
    */
   async usage(profileId: Id, refresh: boolean): Promise<AccountUsage | null> {
     const profile = this.profile(profileId);
-    if (profile.provider !== null) return null;
+    const localProxy = profile.id === "codex-default" && profile.provider === LOCAL_CODEX_PROXY;
+    if (profile.provider !== null && !localProxy) return null;
     if (refresh) {
       try {
         const handle = await this.handleFor(profileId);
-        const read = async () => (await handle.client.request("account/rateLimits/read", { excludeResetCreditDetails: true })) as unknown as GetAccountRateLimitsResponse;
+        const read = async () => {
+          try {
+            return await handle.client.request("account/rateLimits/read", { excludeResetCreditDetails: true }) as GetAccountRateLimitsResponse;
+          } catch (err) {
+            if (!(err instanceof RpcError) || !/expected unit/i.test(err.message)) throw err;
+            return await handle.client.request("account/rateLimits/read", undefined) as GetAccountRateLimitsResponse;
+          }
+        };
         let r: GetAccountRateLimitsResponse;
         try {
           r = await read();
@@ -345,7 +391,8 @@ export class CodexRuntime extends RuntimeBase {
         }
         this.usageCache.set(profileId, codexUsage(profile, r.rateLimits));
       } catch (err) {
-        this.usageCache.set(profileId, { profileId, label: profile.label, windows: [], note: `读不到用量：${String((err as Error).message ?? err)}`, updatedAt: new Date().toISOString() });
+        const previous = this.usageCache.get(profileId);
+        this.usageCache.set(profileId, { profileId, label: profile.label, windows: previous?.windows ?? [], note: "暂时无法读取 Codex 额度，请确认本机 Codex 已登录 ChatGPT 后刷新。", updatedAt: previous?.updatedAt ?? null });
       }
     }
     return this.usageCache.get(profileId) ?? { profileId, label: profile.label, windows: [], note: "展开刷新后显示", updatedAt: null };
@@ -353,6 +400,7 @@ export class CodexRuntime extends RuntimeBase {
 
   /** 远程额度 (2026-11-06): only what was read before (account/rateLimits/updated, or a refresh). */
   cachedUsage(profileId: Id): AccountUsage | null {
+    if (profileId === "codex-default" && this.options.profiles.some((p) => p.id === profileId && p.provider === LOCAL_CODEX_PROXY)) return null;
     return this.usageCache.get(profileId) ?? null;
   }
 

@@ -1,13 +1,15 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Attachment, HostEvent, ModelProfile, Session, SessionItem, Workspace } from "@amo-studio/protocol";
 import { Store } from "../../store/store.js";
 import { describeReview, CodexRuntime } from "./codex-runtime.js";
 import { FakeServers } from "./fake-servers.test-support.js";
-import { CodexRpcClient } from "./rpc-client.js";
+import { CodexRpcClient, RpcError } from "./rpc-client.js";
+import { LOCAL_CODEX_PROXY } from "./local-proxy.js";
 
 const PROFILES: ModelProfile[] = [
   { id: "p-ds", label: "DS", runtime: "codex", provider: "amo-ds", model: "ds-model" },
   { id: "p-default", label: "Default", runtime: "codex", provider: null, model: null },
+  { id: "codex-default", label: "GPT", runtime: "codex", provider: LOCAL_CODEX_PROXY, model: null },
 ];
 
 let store: Store;
@@ -342,6 +344,15 @@ describe("CodexRuntime", () => {
     expect(usage).toMatchObject({ note: null, windows: [{ label: "5 小时", usedPercent: 32 }, { label: "每周", usedPercent: 8 }] });
     expect(fake.calls.map((c) => c.method).filter((m) => m.startsWith("account/"))).toEqual(["account/rateLimits/read", "account/read", "account/rateLimits/read"]);
     expect(fake.calls.find((c) => c.method === "account/read")!.params).toEqual({ refreshToken: true });
+  });
+
+  it("reads the local ChatGPT quota with an older CLI when the model uses OpenCodex", async () => {
+    const { client } = await servers.ensure("codex-default");
+    const request = vi.spyOn(client, "request").mockRejectedValueOnce(new RpcError("account/rateLimits/read", -32600, "invalid type: map, expected unit"));
+    expect(await runtime.usage("codex-default", true)).toMatchObject({ windows: [{ usedPercent: 32 }, { usedPercent: 8 }] });
+    expect(request).toHaveBeenLastCalledWith("account/rateLimits/read", undefined);
+    expect(runtime.cachedUsage("codex-default")).toBeNull();
+    expect(await runtime.usage("p-ds", true)).toBeNull();
   });
 });
 

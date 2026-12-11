@@ -7,7 +7,7 @@ import { readChatSettings } from "../chat-settings.js";
 import { CLAUDE_BUILTIN_MODELS, CLAUDE_DEFAULT_PERMISSION, CLAUDE_PERMISSIONS, claudePermissionMode } from "../choices.js";
 import type { Store } from "../../store/store.js";
 import type { CredentialReader } from "../credentials.js";
-import { RuntimeBase, STOP_GRACE_MS, type ForkSpec, type NewItemBody, type SendMode, type SendOptions, type SessionRuntimeApi } from "../runtime.js";
+import { RuntimeBase, STOP_GRACE_MS, type AttachSessionInput, type ForkSpec, type NewItemBody, type SendMode, type SendOptions, type SessionRuntimeApi } from "../runtime.js";
 import { withDelivery } from "../items.js";
 import { claudeEnv, type ClaudeHome, type ClaudeProviderDef } from "./claude-env.js";
 import { claudeAutoCompactEnv } from "../compact.js";
@@ -230,6 +230,30 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
     return this.store.getSession(session.id)!;
   }
 
+  async detachSession(sessionId: Id): Promise<void> {
+    if (this.live.get(sessionId)?.running) throw Object.assign(new Error("请等待当前回复结束后再切换渠道"), { code: "conflict" });
+    this.lastCommand.delete(sessionId);
+    await this.close(sessionId);
+  }
+
+  async attachSession(sessionId: Id, input: AttachSessionInput): Promise<Session> {
+    this.requireSession(sessionId);
+    const profile = this.profile(input.profileId);
+    const home = this.newHome(profile);
+    claudeEnv(profile, this.options.providers, this.options.credentials, home, this.options.baseEnv);
+    await this.detachSession(sessionId);
+    const session = this.updateSession(sessionId, {
+      runtime: "claude",
+      profileId: profile.id,
+      runtimeRef: randomUUID(),
+      options: input.options ?? {},
+      status: "idle",
+      wake: null,
+    });
+    rememberSessionLogin(this.store, session.id, home.login);
+    return session;
+  }
+
   /** Native history import is disabled in this fork, before any native directory lookup. */
   async outsideSessions(): Promise<OutsideSessionList> {
     return { sessions: [], unavailable: "隐私规则禁止读取原生客户端已有对话" };
@@ -436,7 +460,7 @@ export class ClaudeRuntime extends RuntimeBase implements SessionRuntimeApi {
   }
 
   /** Claude 多账号的排查 (2026-11-12): each account's quota into host.log whenever it changed (only with several accounts). */
-  private logUsage(answer: AccountUsage | AccountUsage[]): void {
+  private logUsage(answer: AccountUsage | AccountUsage[] | null): void {
     if (!Array.isArray(answer)) return;
     for (const u of answer) {
       if (!u.account) continue;
