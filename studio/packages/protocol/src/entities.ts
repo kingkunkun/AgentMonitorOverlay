@@ -85,9 +85,9 @@ export interface Topic {
  * (远程, step 2, 2026-10-29): this computer's copy of a session that runs on a paired device; what is sent to it goes
  * there through the team server (features/remote/).
  */
-export type SessionRuntime = "codex" | "claude" | "dsh" | "remote";
+export type SessionRuntime = "codex" | "claude" | "dsh" | "cage" | "remote";
 /** How the runtime is named next to a profile ("Codex · DeepSeek", "DSH · DeepSeek"). */
-export const RUNTIME_LABELS: Record<SessionRuntime, string> = { codex: "Codex", claude: "Claude", dsh: "DSH", remote: "远程" };
+export const RUNTIME_LABELS: Record<SessionRuntime, string> = { codex: "Codex", claude: "Claude", dsh: "DSH", cage: "Cage", remote: "远程" };
 export type SessionKind = "main" | "fork" | "sub";
 
 /**

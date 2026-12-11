@@ -598,6 +598,21 @@
       "next": ["studio/plans/done/resume-cli-sessions.md", "studio/plans/done/remote-page-and-new-task.md"]
     },
     {
+      "id": "runtime.cage",
+      "label": "Cage runtime（隔离调用 Cage 内置 Claude Code）",
+      "aliases": ["Cage", "CageRuntime", "cage-claude", "Claude-Cage", "防封", "Cage统计"],
+      "category": "runtime",
+      "purpose": "通过 D:\\Cage\\resources\\cage.exe 指挥 Cage 虚拟机内的 Claude Code 干活：最小环境变量白名单隔离 Windows 的 Claude/语言/时区/网络信息，零触碰 Cage 凭据与账号，并把 Cage 内全部 Claude Code 的脱敏纯数字 Token 用量合并计入设置 → 统计的 Claude。",
+      "anchors": [
+        { "label": "CageRuntime", "path": "studio/packages/host/src/runtime/cage/cage-runtime.ts", "anchor": "export class CageRuntime" },
+        { "label": "环境隔离白名单", "path": "studio/packages/host/src/runtime/cage/cage-env.ts", "anchor": "export function buildCageEnv" },
+        { "label": "流式解析", "path": "studio/packages/host/src/runtime/cage/cage-stream.ts", "anchor": "export class CageTurnStream" },
+        { "label": "Cage全量Token汇总", "path": "studio/packages/host/src/runtime/cage/cage-external-stats.ts", "anchor": "export async function syncCageExternalStats" }
+      ],
+      "related": ["runtime.common", "studio.sessions", "studio.settingsMisc"],
+      "next": ["studio/plans/cage-claude-chat.md"]
+    },
+    {
       "id": "ui.panorama",
       "label": "全景（userlayer）",
       "aliases": ["全景", "panorama", "userlayer", "datalayer", "地形岛", "地铁"],

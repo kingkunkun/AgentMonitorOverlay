@@ -137,6 +137,8 @@ export class HostService extends EventEmitter<HostServiceEvents> {
       translateText?: (profile: ModelProfile, model: string, input: import("@amo-studio/protocol").TranslationRequest) => Promise<string>;
       /** DeepSeek on a DSH clone (stage 17): 设置 → 模型 →「检查」 runs through it. */
       dsh?: DshRuntime;
+      /** Refreshes Cage-wide anonymized Claude Code token usage when 设置 → 统计 opens (never touches Cage credentials). */
+      syncCageStats?: () => Promise<unknown>;
       /** Restarts a Codex profile's app-server so it picks up a channel's new address or key; false while it is busy. */
       restartProfileServer?: (profileId: Id) => Promise<boolean>;
     } = {},

@@ -5,7 +5,7 @@ export interface ComposerModelGroup { profileId: string; label: string; models: 
 function rank(group: ComposerModelGroup, model?: ModelOption): number {
   if (/^gorilla(?:[-/]|$)/i.test(model?.id ?? "") || /\bgorilla\b/i.test(group.label)) return 2;
   if (group.profileId === "codex-default" && (!model || !model.id.includes("/") || model.id.startsWith("openai/"))) return 0;
-  if (group.profileId === "claude-subscription") return 1;
+  if (group.profileId === "claude-subscription" || group.profileId === "cage-claude") return 1;
   return 3;
 }
 

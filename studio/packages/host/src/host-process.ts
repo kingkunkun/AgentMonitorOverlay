@@ -9,6 +9,9 @@ import { ClaudeRuntime } from "./runtime/claude/claude-runtime.js";
 import { ClaudeAccounts } from "./runtime/claude/accounts.js";
 import { CLAUDE_CODE_MISSING, findClaudeCode } from "./runtime/claude/executable.js";
 import { DshRuntime } from "./runtime/dsh/dsh-runtime.js";
+import { CageRuntime } from "./runtime/cage/cage-runtime.js";
+import { CAGE_MISSING_MESSAGE, findCageExecutable } from "./runtime/cage/cage-env.js";
+import { syncCageExternalStats } from "./runtime/cage/cage-external-stats.js";
 import type { FolderAccess } from "./runtime/dsh/folder-access.js";
 import { dshUnavailable } from "./runtime/dsh/install.js";
 import { localClaudeHome as localClaudeHomeOf } from "./runtime/claude/claude-login.js";
@@ -185,6 +188,7 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
   let manager: CodexServerManager | undefined;
   let claude: ClaudeRuntime | undefined;
   let dsh: DshRuntime | undefined;
+  let cage: CageRuntime | undefined;
   try {
     // An earlier Host's 「asked to stop」 mark: this one has not been asked.
     rmSync(paths.exit, { force: true });
@@ -219,7 +223,7 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
       // DSH sessions need a built clone (设置 → 模型), Claude sessions a Claude Code (the portable build ships none); until
       // then the profile stays out of the pickers.
       unavailable: (p) =>
-        p.runtime === "dsh" && !options.dshAgent ? (dshUnavailable(liveKv) ?? undefined) : p.runtime === "claude" && !findClaudeCode() ? CLAUDE_CODE_MISSING : undefined,
+        p.runtime === "dsh" && !options.dshAgent ? (dshUnavailable(liveKv) ?? undefined) : p.runtime === "claude" && !findClaudeCode() ? CLAUDE_CODE_MISSING : p.runtime === "cage" && !findCageExecutable() ? CAGE_MISSING_MESSAGE : undefined,
     });
     const profiles = channels.profiles;
     manager = options.servers
@@ -311,7 +315,8 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
       ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
       ...(options.dshAutoStallMs !== undefined ? { autoStallMs: options.dshAutoStallMs } : {}),
     });
-    const runtime = new RuntimeRouter(store, profiles, { codex, claude, dsh });
+    cage = new CageRuntime({ store, profiles });
+    const runtime = new RuntimeRouter(store, profiles, { codex, claude, dsh, cage });
     const liveStore = store;
     const service = new HostService(store, runtime, profiles, {
       launcher: options.launcher ?? new WindowsTerminalLauncher(),
@@ -323,6 +328,7 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
       channels,
       translateText: async (profile, model, input) => translateText(await translationEndpoint(profile, channels.codexProviders, credentials, servers, options.codexEnv ?? process.env), model, input),
       dsh,
+      syncCageStats: () => syncCageExternalStats(liveStore),
       // A Codex channel's address or key is fixed when its app-server starts: restart it, unless a session on it is busy.
       restartProfileServer: async (profileId) => {
         if (!manager?.handle(profileId)) return true;
@@ -379,6 +385,7 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
     const finalManager = manager;
     const finalClaude = claude;
     const finalDsh = dsh;
+    const finalCage = cage;
     // 2026-10-27: DSH turns that ended without their tokens and speed get them from DSH's logs, once the Host settled.
     setTimeout(() => {
       if (stopped) return;
@@ -416,6 +423,7 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
         await finalHttp.close();
         await finalClaude.closeAll();
         await finalDsh.closeAll();
+        await finalCage.closeAll();
         const s = finalManager ?? options.servers;
         if (keepServers) s?.detachAll?.();
         else await s?.stopAll?.();
@@ -429,6 +437,7 @@ export async function startHost(options: StartHostOptions): Promise<RunningHost>
     await downloads?.close();
     await http?.close();
     await dsh?.closeAll();
+    await cage?.closeAll();
     await manager?.stopAll();
     store?.close();
     release();

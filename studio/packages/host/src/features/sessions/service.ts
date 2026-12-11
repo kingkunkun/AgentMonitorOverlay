@@ -35,9 +35,9 @@ export class SessionsFeature extends Feature<"attachments" | "collab" | "config"
 
   /** Team inbox text is displayed immediately, but never starts an agent turn without a person's send. */
   async receiveTeamInbox(taskId: Id, text: string, title: string): Promise<void> {
-    let session = this.store.listSessions({ taskId }).find((s) => !s.archivedAt && s.kind === "main" && s.runtime !== "remote");
+    let session = this.store.listSessions({ taskId }).find((s) => !s.archivedAt && s.kind === "main" && s.runtime !== "remote" && s.runtime !== "cage");
     if (!session) {
-      const profile = this.profiles.find((p) => !p.hidden && !p.unavailable && p.runtime !== "remote");
+      const profile = this.profiles.find((p) => !p.hidden && !p.unavailable && p.runtime !== "remote" && p.runtime !== "cage");
       if (!profile) return;
       session = await this.f.tasks.addSession(taskId, { profileId: profile.id });
     }
@@ -55,6 +55,9 @@ export class SessionsFeature extends Feature<"attachments" | "collab" | "config"
     if (sessionMoving(source) || this.switchingModels.has(id)) throw new HostError("conflict", "请等待当前回复、审批或循环结束后再切换其他渠道");
     if (!this.host.cooperation.taskAllowed(source.taskId)) throw new HostError("read_only", "禁止向其他渠道接续原生客户端导入的历史");
     const target = this.requireProfile(profileId);
+    if (profileId !== source.profileId && (source.runtime === "cage" || target.runtime === "cage")) {
+      throw new HostError("read_only", "安全隔离限制：禁止在本机渠道与 Cage 之间跨渠道接续历史对话");
+    }
     if (target.hidden || target.unavailable) throw new HostError("bad_request", "这个渠道当前不可用");
     this.switchingModels.add(id);
     try {
@@ -226,7 +229,7 @@ export class SessionsFeature extends Feature<"attachments" | "collab" | "config"
     const none = { lines: [], told: () => undefined };
     const s = this.store.getSession(sessionId);
     // A copy of a remote session (远程 step 2): its own computer tells it what changed there.
-    if (!s || s.kind === "sub" || s.archivedAt || isRemoteCopy(s)) return none;
+    if (!s || s.kind === "sub" || s.archivedAt || isRemoteCopy(s) || s.runtime === "cage") return none;
     try {
       return roleUpdate(this.host, sessionId);
     } catch {
@@ -257,7 +260,12 @@ export class SessionsFeature extends Feature<"attachments" | "collab" | "config"
   async fork(sessionId: Id, profileId?: Id): Promise<Session> {
     const s = this.requireSession(sessionId);
     if (s.archivedAt) throw new HostError("read_only", "archived sessions cannot be forked");
-    if (profileId) this.requireProfile(profileId);
+    if (profileId) {
+      const target = this.requireProfile(profileId);
+      if (s.runtime === "cage" || target.runtime === "cage") throw new HostError("read_only", "安全隔离限制：禁止在本机渠道与 Cage 之间分支会话");
+    } else if (s.runtime === "cage") {
+      throw new HostError("read_only", "安全隔离限制：Cage 会话不支持分支，请直接新建 Cage 对话");
+    }
     return this.wrap(() => this.runtime.fork(sessionId, profileId));
   }
 
@@ -316,6 +324,7 @@ export class SessionsFeature extends Feature<"attachments" | "collab" | "config"
     const s = this.requireSession(sessionId);
     if (s.archivedAt) throw new HostError("read_only", "archived sessions cannot be opened in a terminal");
     if (s.runtime === "claude") return this.handToTerminal(s, launch);
+    if (s.runtime === "cage") throw new HostError("bad_request", "Cage 会话请在 Cage 工作台内查看，不支持在 Windows 终端接管");
     const info = await this.wrap(() => this.runtime.attachInfo(sessionId));
     const command = `codex --remote ${info.url} --remote-auth-token-env ${TERMINAL_TOKEN_ENV} resume ${info.threadId}`;
     if (launch) {
@@ -713,12 +722,14 @@ const PERMISSIONS: Record<PeerRuntime, Record<PermissionLevel, string>> = {
   // 帮我审批 and than Codex's and DSH's write, which run commands in their folder without asking.
   claude: { "read-only": "plan", write: "auto", full: "bypassPermissions" },
   dsh: { "read-only": "read-only", write: "workspace-write", full: "full-access" },
+  cage: { "read-only": "cage-default", write: "cage-default", full: "cage-default" },
 };
 /** Each runtime's permission options, narrowest first (for 「不比开它的会话宽」 on the same CLI). */
 const PERMISSION_ORDER: Record<PeerRuntime, string[]> = {
   codex: ["read-only", "ask", "workspace-write", "auto-review", "on-request", "full-auto"],
   claude: ["plan", "default", "acceptEdits", "auto", "bypassPermissions"],
   dsh: ["read-only", "workspace-write", "full-access"],
+  cage: ["cage-default"],
 };
 
 function isPeerRuntime(runtime: string): runtime is PeerRuntime {

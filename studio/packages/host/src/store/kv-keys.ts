@@ -65,6 +65,7 @@ export const KV_KEYS: readonly KvKey[] = [
   { key: "dsh:check", scope: "global", owner: "runtime/dsh/install.ts", what: "DSH 上次「检查」的结果" },
   { key: "dsh:config-options", scope: "global", owner: "runtime/dsh/install.ts", what: "DSH 上次给的模型和选项（API Key）" },
   { key: "dsh:config-options:account", scope: "global", owner: "runtime/dsh/install.ts", what: "同上，用桌面版账号时" },
+  { key: "cage.external-stats", scope: "global", owner: "runtime/cage/cage-external-stats.ts", what: "Cage 内全部 Claude Code 的按日脱敏纯数字 Token 汇总缓存（不含凭据和对话内容）" },
   { key: "duty.items", scope: "global", owner: "features/duty/service.ts", what: "值守项" },
   { key: "duty.runs", scope: "global", owner: "features/duty/service.ts", what: "值守的运行记录" },
   { key: "duty.found", scope: "global", owner: "features/duty/service.ts", what: "值守检查上次找到的" },

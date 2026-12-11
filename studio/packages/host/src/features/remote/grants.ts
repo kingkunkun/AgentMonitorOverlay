@@ -64,6 +64,7 @@ export const PERMISSION_OF: Record<Exclude<ModelProfile["runtime"], "remote">, R
   codex: { "read-only": "read-only", write: "workspace-write", full: "full-auto" },
   claude: { "read-only": "plan", write: "acceptEdits", full: "bypassPermissions" },
   dsh: { "read-only": "read-only", write: "workspace-write", full: "full-access" },
+  cage: { "read-only": "cage-default", write: "cage-default", full: "cage-default" },
 };
 
 /** An item small enough for one frame: its long texts cut, saying so. */

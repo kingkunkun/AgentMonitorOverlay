@@ -223,7 +223,7 @@ export function StatsPage({ link }: { link: HostLink }) {
         </>
       )}
       <span className="settings-hint">
-        按每一轮开始的那天算（本机时间）。输入不含缓存命中；子 agent 和委派会话算在它们自己用的模型下。只算 Studio 记下用量的轮次：Studio 开始记之前的、和中途被打断没回报用量的不在里面。
+        按每一轮开始的那天算（本机时间）。输入不含缓存命中；子 agent 和委派会话算在它们自己用的模型下；Cage 内全部 Claude Code 用量（含工作台与手机端，已自动去重且不读凭据与正文）会一并计入 Claude。只算 Studio 记下用量的轮次：Studio 开始记之前的、和中途被打断没回报用量的不在里面。
       </span>
     </section>
   );

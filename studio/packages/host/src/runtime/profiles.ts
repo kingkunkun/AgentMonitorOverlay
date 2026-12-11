@@ -33,6 +33,10 @@ export const AMO_MCP_TOKEN_ENV = "AMO_STUDIO_MCP_TOKEN";
 
 /** Credential Manager entry for the Claude subscription token, the only one Studio itself writes (设置 → 模型凭据). */
 export const CLAUDE_SUBSCRIPTION_CREDENTIAL = "claude-subscription";
+/** Built-in Claude subscription profile id (stats also fold Cage Claude Code usage into this bucket). */
+export const CLAUDE_SUBSCRIPTION_PROFILE_ID = "claude-subscription";
+/** Built-in isolated Cage Claude profile id (Lee-xeo/Claude-Cage VM bridge; never touches Cage credentials/accounts). */
+export const CAGE_CLAUDE_PROFILE_ID = "cage-claude";
 
 export const BUILTIN_PROFILES: readonly ModelProfile[] = [
   // The person's own Codex login and default model (a ChatGPT subscription: GPT).
@@ -40,7 +44,9 @@ export const BUILTIN_PROFILES: readonly ModelProfile[] = [
   // Claude Code routed to GLM (old AMO's glm-5.3 preset; the key is the Coding Plan key stored as glm-5.2).
   { id: "claude-glm", label: "GLM", runtime: "claude", provider: "glm", model: "glm-5.3[1m]", credentialId: "glm-5.2" },
   // The person's Claude subscription, on their own Claude Code login (no token since 2026-10-27).
-  { id: "claude-subscription", label: "Claude", runtime: "claude", provider: "anthropic", model: null },
+  { id: CLAUDE_SUBSCRIPTION_PROFILE_ID, label: "Claude", runtime: "claude", provider: "anthropic", model: null },
+  // Claude Code running inside Lee-xeo/Claude-Cage VM (2026-12-03): chat command bridge only; zero credential/host-env leakage.
+  { id: CAGE_CLAUDE_PROFILE_ID, label: "Cage · Claude", runtime: "cage", provider: null, model: null },
   // DeepSeek on DSH's own harness (stage 17): the DSH desktop app or a source clone (设置 → 模型). It signs in with the
   // DeepSeek account of the desktop app or with this key (2026-11-03, dsh/install.ts DSH_AUTH_KEY). Sessions of the
   // retired `codex-deepseek-flash` (DeepSeek on Codex, removed 2026-11-03) stay readable but cannot go on.
